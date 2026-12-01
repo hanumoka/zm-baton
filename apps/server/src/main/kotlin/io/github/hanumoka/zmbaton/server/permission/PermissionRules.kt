@@ -130,8 +130,9 @@ enum class Act(
 	ACCOUNTS("accounts", "AI 계정 관리", setOf(Role.OPERATOR), personOnly = true),
 	DEVICE("device", "기기 저장소 관리", relation = Relation.INVOLVED, override = Role.OPERATOR),
 	ORG_MANAGE("org.manage", "조직 구조 관리", setOf(Role.OPERATOR), personOnly = true),
-	// The target is the organisation: SELF means its owner, not the member whose password is being set.
+	// The target is the organisation: SELF means its owner, not the member whose password or admin authority is changed.
 	LOGIN_MANAGE("login.manage", "구성원 로그인 관리", relation = Relation.SELF, personOnly = true),
+	ADMIN_MANAGE("admin.manage", "관리자 역할·정지 관리", relation = Relation.SELF, personOnly = true),
 	AUDIT_READ("audit.read", "감사 기록 보기", setOf(Role.OPERATOR), personOnly = true),
 	EXPORT("export", "내보내기", setOf(Role.OPERATOR), personOnly = true),
 	IMPORT("import", "zm-docs 가져오기", setOf(Role.OPERATOR)),
@@ -235,7 +236,8 @@ object PermissionRules {
 				if (involved(a, t) || (act.override != null && act.override in a.roles)) Verdict(true, null)
 				else no("이 일(${act.label})은 그 기록의 책임자·담당·받는 사람${act.override?.let { "이나 ${it.label}" } ?: ""}만 한다")
 			Relation.SELF ->
-				if (owns(a, t)) Verdict(true, null) else no("이 일(${act.label})은 본인만 한다")
+				if (owns(a, t)) Verdict(true, null)
+				else no(if (t.kind == "org") "이 일(${act.label})은 조직 소유자만 한다" else "이 일(${act.label})은 본인만 한다")
 		}
 	}
 

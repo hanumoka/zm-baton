@@ -170,13 +170,15 @@ function Body({ org, id, kind, run, refusal, onOpen }: { org: OrgView; id: strin
 }
 
 function PersonSections({ org, person, can, run, refusal, onOpen }: { org: OrgView; person: OrgPerson; can: boolean; run: Run; refusal: Refusal; onOpen: (id: string) => void }) {
+  const canManageAdmins = org.can_manage_admins ?? org.can_manage;
+  const isAdmin = !person.owner && person.roles.includes('operator');
   return (
     <>
       {org.can_manage_logins && <PersonLoginControl personId={person.id} name={person.display_name} />}
       <section className="dt-sec">
         <h3>역할</h3>
         {can ? (
-          <RolesControl roles={person.roles} owner={person.owner} canManage={can} run={run} refusal={refusal} />
+          <RolesControl roles={person.roles} owner={person.owner} canManage={can} canManageAdmins={canManageAdmins} run={run} refusal={refusal} />
         ) : (
           <ul className="org-chips">
             {(person.owner ? ROLE_ORDER : sortRoles(person.roles)).map((r) => (
@@ -191,7 +193,7 @@ function PersonSections({ org, person, can, run, refusal, onOpen }: { org: OrgVi
       {can && (
         <section className="dt-sec">
           <h3>상태</h3>
-          <StatusControl status={person.status} owner={person.owner} run={run} refusal={refusal} />
+          <StatusControl status={person.status} owner={person.owner} isAdmin={isAdmin} canManageAdmins={canManageAdmins} run={run} refusal={refusal} />
           {person.owner && <p className="org-note">조직 소유자는 늘 활동 중이다.</p>}
         </section>
       )}

@@ -118,6 +118,11 @@ class PermissionRulesTests {
 		assertTrue(PermissionRules.check(person("usr_a"), Act.NOTICE_JUDGE, notice).allowed, "a recipient")
 		assertFalse(PermissionRules.check(person("usr_op", Role.OPERATOR), Act.NOTICE_JUDGE, notice).allowed, "operator is not the override")
 		assertTrue(PermissionRules.check(person("usr_ma", Role.MASTER_ADMIN), Act.NOTICE_JUDGE, notice).allowed, "master admin")
+		val orgTarget = Target("org", org, org, owner = "usr_owner")
+		assertTrue(PermissionRules.check(owner, Act.ADMIN_MANAGE, orgTarget).allowed, "owner may manage admins")
+		val nonOwnerAdmin = PermissionRules.check(person("usr_op", Role.OPERATOR), Act.ADMIN_MANAGE, orgTarget)
+		assertFalse(nonOwnerAdmin.allowed, "operator is not owner")
+		assertEquals("이 일(관리자 역할·정지 관리)은 조직 소유자만 한다", nonOwnerAdmin.reason)
 	}
 
 	@Test
@@ -128,7 +133,7 @@ class PermissionRulesTests {
 			assertFalse(review.allowed, kind.name)
 			assertEquals("사람 검토 요청은 사람만 승인하거나 반려한다. AI는 닫을 수 없다", review.reason)
 			for (act in listOf(Act.DECISION_APPROVE, Act.DOCUMENT_APPROVE, Act.RELAY_ANSWER, Act.NOTICE_JUDGE, Act.SETTINGS,
-				Act.ACCOUNTS, Act.ORG_MANAGE, Act.AUDIT_READ, Act.EXPORT)) {
+				Act.ACCOUNTS, Act.ORG_MANAGE, Act.LOGIN_MANAGE, Act.ADMIN_MANAGE, Act.AUDIT_READ, Act.EXPORT)) {
 				assertFalse(PermissionRules.check(ai, act, work(Visibility.ORG, owner = "usr_owner")).allowed, "${kind.name} ${act.name}")
 			}
 			assertTrue(PermissionRules.check(ai, Act.READ, work(Visibility.ORG)).allowed, "${kind.name} still reads what its person may")

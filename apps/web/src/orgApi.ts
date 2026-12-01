@@ -50,6 +50,7 @@ export type OrgView = {
   /** Whether I may change the structure (role operator). */
   can_manage: boolean;
   can_manage_logins?: boolean;
+  can_manage_admins?: boolean;
 };
 
 export type PersonLogin = { login: string | null; pending_until: string | null; can_issue: boolean; reason: string | null };

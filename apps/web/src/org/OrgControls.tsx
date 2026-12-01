@@ -74,7 +74,21 @@ export function NameControl({ name, label, locked, run, refusal }: { name: strin
 }
 
 /** A person's roles as checks with what each lets them do. The owner's are all checked and locked. */
-export function RolesControl({ roles, owner, canManage, run, refusal }: { roles: string[]; owner: boolean; canManage: boolean; run: Run; refusal: Refusal }) {
+export function RolesControl({
+  roles,
+  owner,
+  canManage,
+  canManageAdmins = true,
+  run,
+  refusal,
+}: {
+  roles: string[];
+  owner: boolean;
+  canManage: boolean;
+  canManageAdmins?: boolean;
+  run: Run;
+  refusal: Refusal;
+}) {
   const [picked, setPicked] = useState<string[]>(owner ? ROLE_ORDER : roles);
   const { busy, go } = useBusy(run);
   const locked = owner || !canManage;
@@ -86,19 +100,22 @@ export function RolesControl({ roles, owner, canManage, run, refusal }: { roles:
         <legend id={legendId} className="sr">
           역할
         </legend>
-        {ROLE_ORDER.map((r) => (
-          <label key={r} className="check">
-            <input
-              type="checkbox"
-              checked={picked.includes(r)}
-              disabled={locked || busy}
-              onChange={(e) => setPicked(e.target.checked ? [...picked, r] : picked.filter((x) => x !== r))}
-            />
-            <span>
-              {ROLE_LABELS[r]} <small>{ROLE_NOTES[r]}</small>
-            </span>
-          </label>
-        ))}
+        {ROLE_ORDER.map((r) => {
+          const adminRoleLocked = !owner && r === 'operator' && !canManageAdmins;
+          return (
+            <label key={r} className="check">
+              <input
+                type="checkbox"
+                checked={picked.includes(r)}
+                disabled={locked || adminRoleLocked || busy}
+                onChange={(e) => setPicked(e.target.checked ? [...picked, r] : picked.filter((x) => x !== r))}
+              />
+              <span>
+                {ROLE_LABELS[r]} <small>{ROLE_NOTES[r]}</small>
+              </span>
+            </label>
+          );
+        })}
       </fieldset>
       {canManage && !owner && (
         <div className="wd-acts">
@@ -107,24 +124,41 @@ export function RolesControl({ roles, owner, canManage, run, refusal }: { roles:
           </button>
         </div>
       )}
+      {canManage && !owner && !canManageAdmins && <Locked>운영자 역할 부여·해제는 조직 소유자만 한다</Locked>}
       {owner && <Locked>조직 소유자는 늘 모든 역할을 갖는다. 소유자의 역할과 상태는 바꾸지 않는다</Locked>}
       <Refused refusal={refusal} where="roles" />
     </>
   );
 }
 
-/** Active or inactive; the owner stays active. */
-export function StatusControl({ status, owner, run, refusal }: { status: 'active' | 'inactive'; owner: boolean; run: Run; refusal: Refusal }) {
+/** Active or inactive; the owner stays active and only the owner changes an operator's status. */
+export function StatusControl({
+  status,
+  owner,
+  isAdmin = false,
+  canManageAdmins = true,
+  run,
+  refusal,
+}: {
+  status: 'active' | 'inactive';
+  owner: boolean;
+  isAdmin?: boolean;
+  canManageAdmins?: boolean;
+  run: Run;
+  refusal: Refusal;
+}) {
   const { busy, go } = useBusy(run);
   const next = status === 'active' ? 'inactive' : 'active';
+  const adminLocked = !owner && isAdmin && !canManageAdmins;
   return (
     <>
       <div className="wd-acts">
-        <button type="button" className="btn" disabled={owner || busy} aria-busy={busy || undefined} onClick={() => go({ kind: 'status', status: next })}>
+        <button type="button" className="btn" disabled={owner || adminLocked || busy} aria-busy={busy || undefined} onClick={() => go({ kind: 'status', status: next })}>
           {status === 'active' ? '비활성으로 바꾸기' : '다시 활동 중으로'}
         </button>
       </div>
-      {!owner && status === 'active' && <p className="org-note">비활성으로 바꿔도 그 사람의 기록은 남는다. 그 사람은 조직의 일을 할 수 없다.</p>}
+      {adminLocked && <Locked>관리자의 활동 상태는 조직 소유자만 바꾼다</Locked>}
+      {!owner && !adminLocked && status === 'active' && <p className="org-note">비활성으로 바꿔도 그 사람의 기록은 남는다. 그 사람은 조직의 일을 할 수 없다.</p>}
       <Refused refusal={refusal} where="status" />
     </>
   );

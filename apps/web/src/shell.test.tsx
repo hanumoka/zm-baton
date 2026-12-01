@@ -41,6 +41,8 @@ describe('screens', () => {
     expect(FOOT_ITEMS).toEqual(['me', 'org', 'accounts', 'audit']);
     expect(inNav).not.toContain('kit');
     expect(TAB_ITEMS.every((id) => inNav.includes(id))).toBe(true);
+    // DEC-0093 §3: no terminal/ADE screen is exposed in the shared default navigation before role-gated ADE.
+    expect(SCREENS.some((s) => s.id === ('ade' as string) || s.label.includes('터미널'))).toBe(false);
   });
 });
 

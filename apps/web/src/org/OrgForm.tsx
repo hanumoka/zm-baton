@@ -5,6 +5,7 @@ import { draftProblem, ENV_LABELS, KIND_LABELS, ROLE_LABELS, ROLE_NOTES, ROLE_OR
 type Props = {
   start: NewDraft;
   envKinds: string[];
+  canManageAdmins?: boolean;
   onSubmit: (draft: NewDraft) => Promise<void>;
   onCancel: () => void;
   error: string | null;
@@ -23,7 +24,7 @@ const LEADS: Record<NewDraft['kind'], string> = {
 };
 
 /** Adding a person or an item to the organisation (FN-0101). The kind decides the fields. */
-export function OrgForm({ start, envKinds, onSubmit, onCancel, error, inSheet = false }: Props) {
+export function OrgForm({ start, envKinds, canManageAdmins = true, onSubmit, onCancel, error, inSheet = false }: Props) {
   const [d, setD] = useState(start);
   const [busy, setBusy] = useState(false);
   const titleId = useId();
@@ -67,21 +68,33 @@ export function OrgForm({ start, envKinds, onSubmit, onCancel, error, inSheet = 
         <input className="field" value={d.name} maxLength={100} onChange={(e) => setD({ ...d, name: e.target.value })} required />
       </label>
       {d.kind === 'person' && (
-        <fieldset className="hf-tools org-roles">
-          <legend>역할</legend>
-          {ROLE_ORDER.map((r) => (
-            <label key={r} className="check">
-              <input
-                type="checkbox"
-                checked={d.roles.includes(r)}
-                onChange={(e) => setD({ ...d, roles: e.target.checked ? [...d.roles, r] : d.roles.filter((x) => x !== r) })}
-              />
-              <span>
-                {ROLE_LABELS[r]} <small>{ROLE_NOTES[r]}</small>
-              </span>
-            </label>
-          ))}
-        </fieldset>
+        <>
+          <fieldset className="hf-tools org-roles">
+            <legend>역할</legend>
+            {ROLE_ORDER.map((r) => {
+              const adminRoleLocked = r === 'operator' && !canManageAdmins;
+              return (
+                <label key={r} className="check">
+                  <input
+                    type="checkbox"
+                    checked={d.roles.includes(r)}
+                    disabled={adminRoleLocked}
+                    onChange={(e) => setD({ ...d, roles: e.target.checked ? [...d.roles, r] : d.roles.filter((x) => x !== r) })}
+                  />
+                  <span>
+                    {ROLE_LABELS[r]} <small>{ROLE_NOTES[r]}</small>
+                  </span>
+                </label>
+              );
+            })}
+          </fieldset>
+          {!canManageAdmins && (
+            <p className="wd-why">
+              <Icon name="lock" />
+              <span>운영자 역할 부여는 조직 소유자만 한다</span>
+            </p>
+          )}
+        </>
       )}
       {d.kind === 'repository' && (
         <>
