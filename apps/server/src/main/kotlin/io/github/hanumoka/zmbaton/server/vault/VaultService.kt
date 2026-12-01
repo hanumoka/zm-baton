@@ -1,6 +1,5 @@
 package io.github.hanumoka.zmbaton.server.vault
 
-import com.fasterxml.jackson.annotation.JsonProperty
 import io.github.hanumoka.zmbaton.server.BadRequestException
 import io.github.hanumoka.zmbaton.server.ConflictException
 import io.github.hanumoka.zmbaton.server.ForbiddenException
@@ -18,86 +17,6 @@ import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import java.time.OffsetDateTime
-
-/** Metadata view of one vault item. Never contains plaintext, ciphertext or wrapped DEK. */
-data class VaultItemView(
-	val id: String,
-	@JsonProperty("org_id") val orgId: String,
-	val scope: String,
-	@JsonProperty("team_id") val teamId: String?,
-	@JsonProperty("owner_user_id") val ownerUserId: String?,
-	@JsonProperty("item_kind") val itemKind: String,
-	val name: String,
-	@JsonProperty("secret_ref") val secretRef: String,
-	val status: String,
-	val description: String,
-	@JsonProperty("current_version_no") val currentVersionNo: Int,
-	@JsonProperty("kek_key_id") val kekKeyId: String,
-	@JsonProperty("created_by_user_id") val createdByUserId: String,
-	@JsonProperty("created_at") val createdAt: OffsetDateTime,
-	@JsonProperty("updated_at") val updatedAt: OffsetDateTime,
-	@JsonProperty("retired_at") val retiredAt: OffsetDateTime?,
-	@JsonProperty("revoked_at") val revokedAt: OffsetDateTime?,
-	@JsonProperty("can_manage") val canManage: Boolean,
-	@JsonProperty("can_revoke") val canRevoke: Boolean,
-)
-
-data class VaultVersionMetaView(
-	val id: String,
-	@JsonProperty("version_no") val versionNo: Int,
-	@JsonProperty("kek_key_id") val kekKeyId: String,
-	@JsonProperty("created_by_user_id") val createdByUserId: String,
-	@JsonProperty("created_at") val createdAt: OffsetDateTime,
-	@JsonProperty("verified_at") val verifiedAt: OffsetDateTime?,
-)
-
-data class VaultSecurityStaffView(
-	val id: String,
-	@JsonProperty("user_id") val userId: String,
-	@JsonProperty("display_name") val displayName: String,
-	@JsonProperty("granted_by_owner_id") val grantedByOwnerId: String,
-	@JsonProperty("granted_at") val grantedAt: OffsetDateTime,
-)
-
-data class VaultAccessRequestView(
-	val id: String,
-	@JsonProperty("requester_user_id") val requesterUserId: String,
-	val action: String,
-	val reason: String,
-	@JsonProperty("approved_by_user_id") val approvedByUserId: String?,
-	@JsonProperty("created_at") val createdAt: OffsetDateTime,
-)
-
-data class VaultListView(
-	@JsonProperty("can_manage_org_vault") val canManageOrgVault: Boolean,
-	@JsonProperty("active_kek_id") val activeKekId: String,
-	val items: List<VaultItemView>,
-)
-
-data class VaultItemDetailView(
-	val item: VaultItemView,
-	val versions: List<VaultVersionMetaView>,
-	@JsonProperty("security_staff") val securityStaff: List<VaultSecurityStaffView>,
-	@JsonProperty("access_requests") val accessRequests: List<VaultAccessRequestView>,
-)
-
-/** Returned only by the audited `POST /api/vault/items/{id}/reveal` endpoint with `Cache-Control: no-store`. */
-data class VaultRevealView(
-	val id: String,
-	@JsonProperty("secret_ref") val secretRef: String,
-	@JsonProperty("version_no") val versionNo: Int,
-	val plaintext: String,
-)
-
-data class CreateVaultItemInput(
-	val scope: String,
-	val teamId: String? = null,
-	val itemKind: String = "secret",
-	val name: String,
-	val secretRef: String,
-	val description: String = "",
-	val secretValue: String,
-)
 
 /**
  * Built-in AES-256-GCM vault service (DEC-0247, DEC-0219, DEC-0228, DEC-0230):
@@ -119,29 +38,9 @@ class VaultService(
 		private val SCOPES = setOf("org", "team", "personal")
 		private val KINDS = setOf("secret", "file", "account_pair")
 		private val SECRET_REF = Regex("^[a-z0-9][a-z0-9._:-]{1,99}$")
-		private val FORBIDDEN_SETUP_TOKEN = Regex("(?i)(^sk-ant-oat01-|setup[_-]?token)")
+		private val FORBIDDEN_SETUP_TOKEN = Regex("(?i)(sk-ant-oat[0-9]{2}-|setup[_-]?token)")
 		private const val MAX_SECRET_CHARS = 65536
 	}
-
-	private data class ItemRow(
-		val id: String,
-		val orgId: String,
-		val scope: String,
-		val teamId: String?,
-		val ownerUserId: String?,
-		val itemKind: String,
-		val name: String,
-		val secretRef: String,
-		val status: String,
-		val description: String,
-		val currentVersionNo: Int,
-		val kekKeyId: String,
-		val createdByUserId: String,
-		val createdAt: OffsetDateTime,
-		val updatedAt: OffsetDateTime,
-		val retiredAt: OffsetDateTime?,
-		val revokedAt: OffsetDateTime?,
-	)
 
 	fun list(actorId: String): VaultListView {
 		val actor = facts.person(actorId)
@@ -554,10 +453,10 @@ class VaultService(
 		return clean
 	}
 
-	private fun loadItem(id: String): ItemRow? =
+	private fun loadItem(id: String): VaultItemRow? =
 		jdbc.sql("$SELECT_ITEM where v.id = :id").param("id", id).query(::mapItem).optional().orElse(null)
 
-	private fun mapItem(rs: java.sql.ResultSet, @Suppress("UNUSED_PARAMETER") rowNum: Int) = ItemRow(
+	private fun mapItem(rs: java.sql.ResultSet, @Suppress("UNUSED_PARAMETER") rowNum: Int) = VaultItemRow(
 		id = rs.getString(1), orgId = rs.getString(2), scope = rs.getString(3), teamId = rs.getString(4),
 		ownerUserId = rs.getString(5), itemKind = rs.getString(6), name = rs.getString(7),
 		secretRef = rs.getString(8), status = rs.getString(9), description = rs.getString(10),
@@ -566,7 +465,7 @@ class VaultService(
 		retiredAt = rs.getObject(16, OffsetDateTime::class.java), revokedAt = rs.getObject(17, OffsetDateTime::class.java),
 	)
 
-	private fun toView(row: ItemRow, actorId: String, isOwner: Boolean, isScopedSecurityStaff: Boolean): VaultItemView {
+	private fun toView(row: VaultItemRow, actorId: String, isOwner: Boolean, isScopedSecurityStaff: Boolean): VaultItemView {
 		val canManage = if (row.scope == "personal") row.ownerUserId == actorId else isOwner
 		val canRevoke = canManage || isScopedSecurityStaff
 		return VaultItemView(

@@ -107,7 +107,7 @@ data class SealedEnvelope(
  * 1. Generate a fresh 32-byte DEK per version.
  * 2. Encrypt plaintext with DEK + fresh 12-byte IV + AAD bound to `(vaultItemId, versionNo)`.
  * 3. Wrap DEK with KEK + fresh 12-byte IV + AAD bound to `(vaultItemId, versionNo, kekKeyId)`.
- * Plaintext and DEK buffers are zeroed immediately after use.
+ * Working DEK and plaintext byte arrays are zeroed in finally blocks; JVM String/SecretKeySpec copies remain subject to GC.
  */
 @Component
 class VaultCrypto(private val settings: VaultSettings) {

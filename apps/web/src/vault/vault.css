@@ -20,8 +20,8 @@
 }
 
 .vlt-status-active {
-  background: var(--c-accent-tint);
-  color: var(--c-accent);
+  background: var(--c-canvas-2);
+  color: var(--c-ink);
 }
 
 .vlt-status-retired {

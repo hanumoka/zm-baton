@@ -58,6 +58,7 @@ describe('vault screen', () => {
       />,
     );
     expect(html).toContain('OpenAI 조직 키');
+    expect(html).toContain('data-row="vlt_1"');
     expect(html).toContain('openai.api_key');
     expect(html).toContain('사용 중');
     expect(html).toContain('폐기됨');

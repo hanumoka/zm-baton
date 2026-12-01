@@ -30,7 +30,7 @@ $bytes = New-Object byte[] 32
 
 ### 설정 적용
 1. 생성한 문자열을 `deploy/compose/.env`(Git 제외 대상) 또는 운영 환경변수 `ZM_BATON_VAULT_KEK`에 넣는다.
-2. 필요하면 `ZM_BATON_VAULT_KEK_ID`(기본값 `kek-v1`, 영숫자·`._-` 1~64자)로 키 식별자를 지정한다.
+2. 필요하면 `ZM_BATON_VAULT_KEK_ID`(기본값 `kek-v1`, 영숫자·`._-` 1~64자)로 키 식별자를 지정한다. **주의**: `ZM_BATON_VAULT_KEK_ID`는 암호화 AAD에 묶이므로 이미 항목이 저장된 뒤 ID만 임의로 바꾸면 기존 판본 복호화가 거절된다.
 3. 같은 문자열과 `ZM_BATON_VAULT_KEK_ID`를 **DB 백업과 물리적으로 분리된 개인 비밀번호 관리자 또는 오프라인 금고**에 즉시 기록한다.
 
 완료 확인:

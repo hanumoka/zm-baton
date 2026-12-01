@@ -92,13 +92,17 @@ class VaultApiTests @Autowired constructor(
 		assertFalse(opCreateBody.contains(secretV1))
 		assertEquals(beforeRefused + 1, refusedAudits(opId), "permission.refused audit must survive 403")
 
-		// DEC-0076: setup-token values are refused.
+		// DEC-0076: setup-token values are refused, even when prefixed or embedded.
 		val (setupTokStatus, setupTokBody) = owner.call(
 			"POST", "/api/vault/items",
 			"""{"scope":"org","name":"Bad Token","secret_ref":"claude.key","secret_value":"sk-ant-oat01-synthetic-token"}""",
 		)
 		assertEquals(400, setupTokStatus, setupTokBody)
 		assertContains(setupTokBody, "DEC-0076")
+		assertEquals(
+			400,
+			owner.call("POST", "/api/vault/items", """{"scope":"org","name":"Bad Token 2","secret_ref":"claude.key2","secret_value":"Bearer sk-ant-oat02-synthetic-token"}""").first,
+		)
 
 		// Owner creates org vault item; response must not contain plaintext.
 		val (createStatus, createBody) = owner.call(

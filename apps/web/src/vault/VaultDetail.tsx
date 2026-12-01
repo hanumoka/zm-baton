@@ -119,7 +119,8 @@ export function VaultDetail({ detail, busy, actionError, onRotate, onRetire, onR
           <ul className="vlt-list">
             {versions.map((v) => (
               <li key={v.id}>
-                <span>v{v.version_no} · KEK {v.kek_key_id}</span>
+                <span>v{v.version_no}</span>
+                <span className="vlt-ref">KEK {v.kek_key_id}</span>
                 <span className="vlt-ref">{v.created_at}</span>
               </li>
             ))}
@@ -152,7 +153,8 @@ export function VaultDetail({ detail, busy, actionError, onRotate, onRetire, onR
             <ul className="vlt-list">
               {requests.map((r) => (
                 <li key={r.id}>
-                  <span>{r.action === 'revoke' ? '긴급 철회' : '원문 열람'} · {r.reason}</span>
+                  <span>{r.action === 'revoke' ? '긴급 철회' : '원문 열람'}</span>
+                  <span>{r.reason}</span>
                   <span className="vlt-ref">{r.requester_user_id}</span>
                 </li>
               ))}

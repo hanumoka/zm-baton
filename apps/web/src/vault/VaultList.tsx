@@ -25,6 +25,7 @@ export function VaultList({ items, selected, onSelect }: Props) {
         <li key={item.id}>
           <button
             type="button"
+            data-row={item.id}
             className={item.id === selected ? 'row is-on' : 'row'}
             aria-current={item.id === selected ? 'true' : undefined}
             onClick={() => onSelect(item.id)}

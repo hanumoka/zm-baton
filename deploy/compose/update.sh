@@ -48,6 +48,15 @@ stop() {
 
 load_model
 project=$(project_name)
+kek_value=${ZM_BATON_VAULT_KEK:-}
+if [ -z "$kek_value" ] && [ -f "$HERE/.env" ]; then
+	kek_value=$(grep -E '^[[:space:]]*ZM_BATON_VAULT_KEK=' "$HERE/.env" | tail -n 1 | sed -E 's/^[[:space:]]*ZM_BATON_VAULT_KEK=//; s/^[[:space:]]+//; s/[[:space:]]+$//; s/^["'\'']//; s/["'\'']$//')
+fi
+case "$kek_value" in
+'' | *replace-with-*)
+	stop 'ZM_BATON_VAULT_KEK is missing or still a placeholder in deploy/compose/.env. Generate a 32-byte key (docs/stage1/vault-kek-runbook.md), save it in deploy/compose/.env and a separate backup, then run update.sh again.'
+	;;
+esac
 commit=$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD) || stop "$REPO_ROOT is not a Git checkout"
 if [ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]; then
 	commit="$commit-dirty"

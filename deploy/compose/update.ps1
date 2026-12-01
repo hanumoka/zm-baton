@@ -56,6 +56,15 @@ function Show-Rollback([string] $Reason) {
 
 try {
 	$project = Get-ProjectName
+	$envFile = Join-Path $PSScriptRoot '.env'
+	$kekValue = $env:ZM_BATON_VAULT_KEK
+	if ([string]::IsNullOrWhiteSpace($kekValue) -and (Test-Path $envFile)) {
+		$kekLine = Get-Content -Path $envFile | Where-Object { $_ -match '^\s*ZM_BATON_VAULT_KEK\s*=' } | Select-Object -Last 1
+		if ($kekLine) { $kekValue = ($kekLine -replace '^\s*ZM_BATON_VAULT_KEK\s*=\s*', '').Trim().Trim('"', "'") }
+	}
+	if ([string]::IsNullOrWhiteSpace($kekValue) -or $kekValue -like '*replace-with-*') {
+		throw 'ZM_BATON_VAULT_KEK is missing or still a placeholder in deploy/compose/.env. Generate a 32-byte key (docs/stage1/vault-kek-runbook.md), save it in deploy/compose/.env and a separate backup, then run update.ps1 again.'
+	}
 	$commit = (& git -C $script:RepoRoot rev-parse --short=12 HEAD)
 	if ($LASTEXITCODE -ne 0) { throw "$script:RepoRoot is not a Git checkout" }
 	if (& git -C $script:RepoRoot status --porcelain) { $commit += '-dirty'; Write-Host 'note: the checkout has uncommitted changes; they are built too' -ForegroundColor Yellow }

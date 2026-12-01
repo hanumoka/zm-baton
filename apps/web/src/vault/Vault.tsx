@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import { useNarrow } from '../shell/useNarrow';
 import { DetailPane } from '../ui/DetailPane';
 import { EmptyState } from '../ui/EmptyState';
+import { RowSkeleton } from '../ui/Group';
 import { ListPane } from '../ui/ListPane';
 import { focusRow } from '../ui/rowKeys';
 import { usePoll } from '../usePoll';
@@ -150,7 +151,7 @@ export function Vault({ onError, onRead }: Props) {
         }
       >
         {data === null ? (
-          <p className="vlt-ref">금고 목록을 불러오는 중…</p>
+          <RowSkeleton rows={3} />
         ) : items.length === 0 ? (
           <EmptyState kind="unused" title="등록된 금고 항목이 없다">
             상용·로컬 LLM API 키와 검색 API 키를 AES-256-GCM 봉투 암호화로 저장한다.
