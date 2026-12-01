@@ -100,6 +100,7 @@ data class OrgView(
 	/** Whether the person asking may change the structure (role operator). */
 	@JsonProperty("can_manage") val canManage: Boolean,
 	@JsonProperty("can_manage_logins") val canManageLogins: Boolean = false,
+	@JsonProperty("can_manage_admins") val canManageAdmins: Boolean = false,
 )
 
 data class PersonIn(@JsonProperty("display_name") val displayName: String, val roles: List<String> = emptyList())
@@ -109,8 +110,13 @@ data class MembersIn(@JsonProperty("user_ids") val userIds: List<String>)
 data class LinkIn(@JsonProperty("from_id") val fromId: String, @JsonProperty("to_id") val toId: String)
 
 @Service
-class OrgService(private val jdbc: JdbcClient, private val facts: PermissionFacts, private val sessions: SessionService,
-	private val administration: ServerAdministration) {
+class OrgService(
+	private val jdbc: JdbcClient,
+	private val facts: PermissionFacts,
+	private val sessions: SessionService,
+	private val administration: ServerAdministration,
+	private val permissions: Permissions,
+) {
 
 	companion object {
 		const val NAME_MAX = 100
@@ -176,11 +182,13 @@ class OrgService(private val jdbc: JdbcClient, private val facts: PermissionFact
 			}.list()
 		val links = jdbc.sql("select from_kind, from_id, to_kind, to_id from org_links where org_id = :org order by created_at, from_id, to_id")
 			.param("org", orgId).query { rs, _ -> OrgLinkView(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4)) }.list()
+		val orgTarget = Target("org", orgId, orgId, owner = owner)
 		return OrgView(
 			orgId, name, owner, people.count { it.status == "active" } <= 1,
 			Role.entries.map { LabelView(it.wire, it.label) }, Visibility.entries.map { LabelView(it.wire, it.label) }, ENVIRONMENT_KINDS,
 			people, teams, products, projects, repositories, environments, links, canManage,
-			actor != null && PermissionRules.check(actor, Act.LOGIN_MANAGE, Target("org", orgId, orgId, owner = owner)).allowed,
+			actor != null && PermissionRules.check(actor, Act.LOGIN_MANAGE, orgTarget).allowed,
+			actor != null && PermissionRules.check(actor, Act.ADMIN_MANAGE, orgTarget).allowed,
 		)
 	}
 
@@ -197,10 +205,13 @@ class OrgService(private val jdbc: JdbcClient, private val facts: PermissionFact
 	}
 
 	/** A new person in [actor]'s organisation, with their roles and their manager record (FN-0402). */
-	@Transactional
+	@Transactional(noRollbackFor = [ForbiddenException::class])
 	fun addPerson(actor: String, body: PersonIn): String {
 		val org = facts.orgOf(actor)
 		val roles = roles(body.roles)
+		if (Role.OPERATOR.wire in roles) {
+			permissions.require(facts.person(actor), Act.ADMIN_MANAGE, Target("org", org, org, owner = facts.ownerOf(org)))
+		}
 		val id = Ids.user()
 		jdbc.sql("insert into users (id, display_name) values (:id, :name)").param("id", id).param("name", name(body.displayName)).update()
 		jdbc.sql("insert into memberships (org_id, user_id, roles) values (:org, :id, cast(:roles as text[]))")
@@ -212,37 +223,59 @@ class OrgService(private val jdbc: JdbcClient, private val facts: PermissionFact
 
 	/**
 	 * Changes a person's name, roles or status (`active`, `inactive`). The organisation's owner keeps
-	 * every role and stays active: what the owner could do, the owner can still do.
+	 * every role and stays active; only the owner may grant or revoke the `operator` role (DEC-0146)
+	 * or suspend/unsuspend an `operator` (DEC-0169, DEC-0173).
 	 */
-	@Transactional
+	@Transactional(noRollbackFor = [ForbiddenException::class])
 	fun updatePerson(actor: String, id: String, patch: Map<String, Any?>) {
-		if ("status" in patch) administration.guardPersonStatus(id, patch["status"] as? String)
 		val org = facts.orgOf(actor)
 		val unknown = patch.keys - setOf("display_name", "roles", "status")
 		if (unknown.isNotEmpty()) throw BadRequestException("unknown fields $unknown")
-		val member = jdbc.sql("select count(*) from memberships where org_id = :org and user_id = :id").param("org", org).param("id", id)
-			.query(Long::class.javaObjectType).single() > 0
-		if (!member) throw NotFoundException("no person $id in this organisation")
-		val owner = facts.ownerOf(org) == id
-		if (owner && ("roles" in patch || "status" in patch)) throw ConflictException("조직 소유자의 역할과 상태는 바꾸지 않는다. 소유자는 늘 모든 역할을 갖는다")
-		val changed = linkedMapOf<String, Any?>()
-		if ("display_name" in patch) {
-			val n = name(patch["display_name"] as? String ?: throw BadRequestException("display_name must be text"))
-			jdbc.sql("update users set display_name = :n where id = :id").param("n", n).param("id", id).update()
-			changed["display_name"] = n
+		val currentRoles = jdbc.sql("select roles from memberships where org_id = :org and user_id = :id for update")
+			.param("org", org).param("id", id)
+			.query { rs, _ ->
+				@Suppress("UNCHECKED_CAST")
+				(rs.getArray(1).array as Array<String>).toSet()
+			}.optional().orElseThrow { NotFoundException("no person $id in this organisation") }
+		val ownerId = facts.ownerOf(org)
+		if (id == ownerId && ("roles" in patch || "status" in patch)) {
+			throw ConflictException("조직 소유자의 역할과 상태는 바꾸지 않는다. 소유자는 늘 모든 역할을 갖는다")
 		}
-		if ("roles" in patch) {
+		val targetIsAdmin = Role.OPERATOR.wire in currentRoles
+		val orgTarget = Target("org", org, org, owner = ownerId)
+
+		val nextName = if ("display_name" in patch) {
+			name(patch["display_name"] as? String ?: throw BadRequestException("display_name must be text"))
+		} else null
+		val nextRoles = if ("roles" in patch) {
 			val list = (patch["roles"] as? List<*>)?.map { it.toString() } ?: throw BadRequestException("roles must be a list")
-			val roles = roles(list)
-			jdbc.sql("update memberships set roles = cast(:roles as text[]) where org_id = :org and user_id = :id")
-				.param("roles", pgArray(roles)).param("org", org).param("id", id).update()
-			changed["roles"] = roles
-		}
-		if ("status" in patch) {
+			roles(list).also { parsed ->
+				if (targetIsAdmin != (Role.OPERATOR.wire in parsed)) {
+					permissions.require(facts.person(actor), Act.ADMIN_MANAGE, orgTarget)
+				}
+			}
+		} else null
+		val nextStatus = if ("status" in patch) {
 			val status = patch["status"] as? String
 			if (status !in setOf("active", "inactive")) throw BadRequestException("status must be active or inactive")
-			jdbc.sql("update users set status = :s where id = :id").param("s", status).param("id", id).update()
-			if (status == "inactive") {
+			if (targetIsAdmin) permissions.require(facts.person(actor), Act.ADMIN_MANAGE, orgTarget)
+			administration.guardPersonStatus(id, status)
+			status
+		} else null
+
+		val changed = linkedMapOf<String, Any?>()
+		if (nextName != null) {
+			jdbc.sql("update users set display_name = :n where id = :id").param("n", nextName).param("id", id).update()
+			changed["display_name"] = nextName
+		}
+		if (nextRoles != null) {
+			jdbc.sql("update memberships set roles = cast(:roles as text[]) where org_id = :org and user_id = :id")
+				.param("roles", pgArray(nextRoles)).param("org", org).param("id", id).update()
+			changed["roles"] = nextRoles
+		}
+		if (nextStatus != null) {
+			jdbc.sql("update users set status = :s where id = :id").param("s", nextStatus).param("id", id).update()
+			if (nextStatus == "inactive") {
 				jdbc.sql("update web_logins set ended_at = now() where user_id = :id and ended_at is null").param("id", id).update()
 				jdbc.sql("update setup_tokens set dropped_at = now() where user_id = :id and used_at is null and dropped_at is null").param("id", id).update()
 				// Reactivation never restores an old device or session credential. A person must
@@ -253,7 +286,7 @@ class OrgService(private val jdbc: JdbcClient, private val facts: PermissionFact
 					.param("id", id).update()
 				changed["ended_sessions"] = sessions.endForPerson(id)
 			}
-			changed["status"] = status
+			changed["status"] = nextStatus
 		}
 		if (changed.isEmpty()) throw BadRequestException("nothing to change")
 		sessions.audit("person", actor, "org.person_changed", "usr", id, changed)

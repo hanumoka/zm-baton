@@ -141,6 +141,33 @@ describe('organisation detail', () => {
     expect(teamHtml).toContain('보관하기');
   });
 
+  it('locks operator role changes and admin status controls for a non-owner operator', () => {
+    const withAdmin: OrgView = {
+      ...team(),
+      can_manage: true,
+      can_manage_admins: false,
+      people: [
+        ...team().people,
+        { id: 'usr_op2', display_name: '김운영', status: 'active', roles: ['operator'], manager_id: 'mgr_op2', teams: [], projects: [], owner: false },
+      ],
+    };
+    const adminHtml = detail(withAdmin, 'usr_op2');
+    expect(adminHtml).toContain('운영자 역할 부여·해제는 조직 소유자만 한다');
+    expect(adminHtml).toContain('관리자의 활동 상태는 조직 소유자만 바꾼다');
+    expect(adminHtml).toMatch(/<button type="button" class="btn" disabled="">비활성으로 바꾸기<\/button>/);
+
+    const memberHtml = detail(withAdmin, 'usr_b');
+    expect(memberHtml).toContain('운영자 역할 부여·해제는 조직 소유자만 한다');
+    expect(memberHtml).not.toContain('관리자의 활동 상태는 조직 소유자만 바꾼다');
+    expect(memberHtml).toMatch(/<button type="button" class="btn">비활성으로 바꾸기<\/button>/);
+
+    const addForm = renderToStaticMarkup(
+      <OrgForm start={newDraft('person')} envKinds={[]} canManageAdmins={false} onSubmit={async () => {}} onCancel={() => {}} error={null} />,
+    );
+    expect(addForm).toContain('운영자 역할 부여는 조직 소유자만 한다');
+    expect(addForm).toMatch(/type="checkbox" disabled=""/);
+  });
+
   it('reads the structure without controls for someone who is not an operator', () => {
     const html = detail({ ...team(), can_manage: false }, 'usr_b');
     expect(html).toContain('조직 구조는 운영자 역할만 바꾼다');

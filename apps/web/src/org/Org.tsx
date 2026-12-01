@@ -130,7 +130,15 @@ export function Org({ onError, onRead }: Props) {
   const kind = org && shownId ? kindOf(org, shownId) : null;
   const body =
     pane.kind === 'new' && org ? (
-      <OrgForm start={pane.start} envKinds={org.environment_kinds} onSubmit={add} onCancel={closeNew} error={formError} inSheet={narrow} />
+      <OrgForm
+        start={pane.start}
+        envKinds={org.environment_kinds}
+        canManageAdmins={org.can_manage_admins ?? org.can_manage}
+        onSubmit={add}
+        onCancel={closeNew}
+        error={formError}
+        inSheet={narrow}
+      />
     ) : org && shownId ? (
       <OrgDetail org={org} id={shownId} run={run} refusal={refusal} titleRef={titleRef} inSheet={narrow} onOpen={open} />
     ) : state.kind === 'rows' ? (
