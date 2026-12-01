@@ -4,19 +4,21 @@ Updates the running zm-baton to the code checked out here, after a backup (FN-14
 
 .DESCRIPTION
 It never rolls back on its own; when something fails it stops and prints how to roll back.
-1. Shows the commit it builds and the migrations the server will apply: the ones in this checkout
+1. Checks that ZM_BATON_VAULT_KEK is present and not a placeholder before taking backups or rebuilding
+   (32-byte format and length are validated fail-closed when the server starts).
+2. Shows the commit it builds and the migrations the server will apply: the ones in this checkout
    that the database has not applied yet. Stops if the database has migrations this checkout does
    not know (the checkout is older than the database).
-2. Stops if a run is still alive, unless -IgnoreLiveRuns: update between runs (G30.2).
-3. Takes a backup: zm-baton-before-update-<UTC time>.dump. Stops if that fails.
-4. Tags the image of the running server as <image>:before-update-<UTC time>, to roll back to.
-5. Rebuilds and restarts the server and the daily backup (`--profile app up -d --build`, then
+3. Stops if a run is still alive, unless -IgnoreLiveRuns: update between runs (G30.2).
+4. Takes a backup: zm-baton-before-update-<UTC time>.dump. Stops if that fails.
+5. Tags the image of the running server as <image>:before-update-<UTC time>, to roll back to.
+6. Rebuilds and restarts the server and the daily backup (`--profile app up -d --build`, then
    `restart backup` so it runs this checkout's script). The database volume stays: neither `down`
    nor `-v` is used.
-6. Waits until /actuator/health answers UP and the database has every migration of this
+7. Waits until /actuator/health answers UP and the database has every migration of this
    checkout. The server applies migrations before it answers.
 
-Prerequisites: Docker running, deploy/compose/.env with ZM_BATON_DB_PASSWORD, Git, PowerShell 7.
+Prerequisites: Docker running, deploy/compose/.env with ZM_BATON_DB_PASSWORD and ZM_BATON_VAULT_KEK (docs/stage1/vault-kek-runbook.md), Git, PowerShell 7.
 Get the code first (for example `git pull --ff-only`); this script does not change the checkout.
 
 .EXAMPLE

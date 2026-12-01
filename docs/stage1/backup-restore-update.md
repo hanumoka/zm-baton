@@ -28,7 +28,7 @@
 ## 전제조건
 
 - Docker Desktop이 실행 중이다.
-- `deploy/compose/.env`에 `ZM_BATON_DB_PASSWORD`가 있다([sessions.md](sessions.md) 1단계).
+- `deploy/compose/.env`에 `ZM_BATON_DB_PASSWORD`와 32바이트 `ZM_BATON_VAULT_KEK`가 있다([sessions.md](sessions.md) 1단계, [vault-kek-runbook.md](vault-kek-runbook.md)).
 - PowerShell 7(`pwsh`)이 있다. 업데이트에는 Git도 필요하다.
 - 명령은 PowerShell에서 실행하고, `$repo`에 이 저장소의 경로를 담는다. 예: `$repo = 'C:/work/zm-baton'`. 스크립트는 어느 폴더에서 실행해도 된다.
 
@@ -130,7 +130,7 @@ pwsh "$repo/deploy/compose/backup.ps1"
 ### 주의
 
 - 복원한 데이터베이스는 백업 시점의 보존 상태다. 보존 기간을 설정했다면, 그 사이에 지운 기록이 돌아왔다가, 보존 점검이 하루 한 번 돌 때(늦어도 하루 안) 다시 지워진다([audit-retention-export.md](audit-retention-export.md)).
-- 백업에는 PostgreSQL 사용자와 비밀번호가 들어 있지 않다. 새 PC에서 새 `.env` 비밀번호로 데이터베이스를 처음 띄운 뒤에도 같은 절차로 복원된다.
+- 백업에는 PostgreSQL 사용자와 비밀번호가 들어 있지 않다. 새 PC에서 새 `.env` 비밀번호로 데이터베이스를 처음 띄운 뒤에도 같은 절차로 복원된다. 단, V17 이후 내장 금고 항목을 복호화해 복구하려면 백업 시점과 동일한 `ZM_BATON_VAULT_KEK`와 `ZM_BATON_VAULT_KEK_ID`가 함께 필요하다([vault-kek-runbook.md](vault-kek-runbook.md)).
 
 ## 업데이트하기
 
@@ -140,7 +140,7 @@ pwsh "$repo/deploy/compose/backup.ps1"
 
 **V17(내장 금고) 이후 첫 업데이트 전 준비**:
 1. `deploy/compose/.env`에 32바이트 `ZM_BATON_VAULT_KEK`가 설정되어 있는지 확인한다. 없으면 [내장 금고 KEK 분리 백업·복구 런북](vault-kek-runbook.md)의 명령으로 키를 생성해 `.env`에 추가하고, DB 백업 폴더 바깥(개인 비밀번호 관리자·오프라인 금고 등)에 따로 보관한다.
-2. `update.ps1`(및 `update.sh`)은 백업과 재빌드를 시작하기 전에 `ZM_BATON_VAULT_KEK`가 비어 있거나 `.env.example` 자리 표시 값인지 먼저 확인해, 누락 시 기존 서버를 멈추지 않고 즉시 중단한다.
+2. `update.ps1`(및 `update.sh`)은 백업과 재빌드를 시작하기 전에 `ZM_BATON_VAULT_KEK`가 비어 있거나 `.env.example` 자리 표시 값인지 먼저 확인해, 누락 시 기존 서버를 멈추지 않고 즉시 중단한다(32바이트 Base64/16진수 형식과 길이는 서버 기동 시 Fail-Closed로 검증한다).
 
 ```powershell
 cd $repo
@@ -150,7 +150,7 @@ pwsh deploy/compose/update.ps1
 
 ### 스크립트가 하는 일
 
-1. `ZM_BATON_VAULT_KEK`가 `deploy/compose/.env`(또는 환경변수)에 유효한 값으로 설정되어 있는지 먼저 확인한다. 비어 있거나 자리 표시 값이면 백업과 재빌드 전에 멈춘다.
+1. `ZM_BATON_VAULT_KEK`가 `deploy/compose/.env`(또는 환경변수)에 비어 있거나 자리 표시 값(`replace-with-...`)인지 먼저 확인한다. 비어 있거나 자리 표시 값이면 백업과 재빌드 전에 멈춘다(형식·길이는 서버 기동 시 검증한다).
 2. 빌드할 커밋을 보이고(고치지 않은 파일이 있으면 `-dirty`), 서버가 적용할 마이그레이션, 즉 저장소에는 있고 데이터베이스는 아직 적용하지 않은 것을 보인다. 이것이 FN-1403의 「호환 확인」의 시작판이다.
 3. 데이터베이스에 저장소가 모르는 마이그레이션이 있으면(저장소가 더 옛 판이면) 멈춘다.
 4. 끝나지 않은 실행 시도가 있으면 멈춘다. 끝난 뒤 다시 하거나 `-IgnoreLiveRuns`를 붙인다(G30.2).

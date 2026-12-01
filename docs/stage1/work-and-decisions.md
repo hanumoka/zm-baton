@@ -63,10 +63,12 @@ zm-docs에서 가져온 작업과 결정은 **정본이 Git 파일인 복사본*
 
 ### 1. 서버와 웹을 새 판으로 다시 띄운다
 
+> V17(내장 금고) 이후 첫 갱신 전에는 `deploy/compose/.env`에 32바이트 `ZM_BATON_VAULT_KEK`를 설정하고 DB 백업과 분리 보관한다([vault-kek-runbook.md](vault-kek-runbook.md)). 기존 설치는 KEK 사전 점검과 `before-update` 백업을 수행하는 `pwsh deploy/compose/update.ps1`(또는 `sh deploy/compose/update.sh`, [backup-restore-update.md](backup-restore-update.md)) 사용을 권장한다.
+
 ```powershell
 cd $repo
 git pull --ff-only
-docker compose -f deploy/compose/compose.yaml --profile app up -d --build
+pwsh deploy/compose/update.ps1
 ```
 
 서버가 뜰 때 데이터베이스 구조 변경 `V3`(표와 칸 추가만, 지우는 것 없음)이 한 번 적용된다. 이미 있던 세션·알림 기록은 그대로다. `work/decisions-write`가 들어간 판이면 `V5`(결정 칸·결정과 작업 잇기 표·승인 기록 표·번호 순서 추가, 지우는 것 없음)도 한 번 적용된다. 가져온 결정은 그대로다.

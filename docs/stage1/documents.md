@@ -36,10 +36,12 @@
 
 ### 1. 서버와 웹을 새 판으로 다시 띄운다
 
+> V17(내장 금고) 이후 첫 갱신 전에는 `deploy/compose/.env`에 32바이트 `ZM_BATON_VAULT_KEK`를 설정하고 DB 백업과 분리 보관한다([vault-kek-runbook.md](vault-kek-runbook.md)). 기존 설치는 KEK 사전 점검과 `before-update` 백업을 수행하는 `pwsh deploy/compose/update.ps1`(또는 `sh deploy/compose/update.sh`, [backup-restore-update.md](backup-restore-update.md)) 사용을 권장한다.
+
 ```powershell
 cd $repo
 git pull --ff-only
-docker compose -f deploy/compose/compose.yaml --profile app up -d --build
+pwsh deploy/compose/update.ps1
 ```
 
 서버가 뜰 때 데이터베이스 구조 변경 `V6`(문서·문서판·문서와 작업 잇기·문서와 결정 잇기 표 추가, 승인 기록이 문서판도 받게 검사 넓힘, 지우는 것 없음)이 한 번 적용된다. 앞의 `V5`(결정 쓰기)가 아직이면 함께 적용된다.

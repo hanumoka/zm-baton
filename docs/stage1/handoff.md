@@ -33,10 +33,12 @@
 
 ### 1. 서버와 웹을 새 판으로 다시 띄운다
 
+> V17(내장 금고) 이후 첫 갱신 전에는 `deploy/compose/.env`에 32바이트 `ZM_BATON_VAULT_KEK`를 설정하고 DB 백업과 분리 보관한다([vault-kek-runbook.md](vault-kek-runbook.md)). 기존 설치는 KEK 사전 점검과 `before-update` 백업을 수행하는 `pwsh deploy/compose/update.ps1`(또는 `sh deploy/compose/update.sh`, [backup-restore-update.md](backup-restore-update.md)) 사용을 권장한다.
+
 ```powershell
 cd $repo
 git pull --ff-only
-docker compose -f deploy/compose/compose.yaml --profile app up -d --build
+pwsh deploy/compose/update.ps1
 ```
 
 서버가 뜰 때 데이터베이스 구조 변경이 한 번 적용된다. 셋째 판의 `V9`는 [accounts.md](accounts.md) 1단계에 있다. `V4`는 표 둘(`device_repositories`, `delegations`)과 `runs`의 칸 다섯을 더하고 `run_events`의 종류 검사에 `git_changes`를 넣는다. `V7`은 `runs`에 이어 간 실행(`resumed_from_run_id`)과 이어 가는 이유(`continue_reason`) 칸을, 표 `run_inputs`(사람이 실행 중에 보낸 지시)를 더한다. 지우는 것은 없고 이미 있던 기록은 그대로다.
