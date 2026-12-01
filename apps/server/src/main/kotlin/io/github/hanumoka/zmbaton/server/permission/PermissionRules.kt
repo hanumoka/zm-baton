@@ -133,6 +133,11 @@ enum class Act(
 	// The target is the organisation: SELF means its owner, not the member whose password or admin authority is changed.
 	LOGIN_MANAGE("login.manage", "구성원 로그인 관리", relation = Relation.SELF, personOnly = true),
 	ADMIN_MANAGE("admin.manage", "관리자 역할·정지 관리", relation = Relation.SELF, personOnly = true),
+	// Built-in vault (DEC-0247, DEC-0228, DEC-0230): org/team vault management is owner-only,
+	// personal vault is self-only, and emergency revocation allows the owner or scoped security staff.
+	VAULT_ORG_MANAGE("vault.org.manage", "조직 금고 관리", relation = Relation.SELF, personOnly = true),
+	VAULT_PERSONAL_MANAGE("vault.personal.manage", "개인 금고 관리", relation = Relation.SELF, personOnly = true),
+	VAULT_REVOKE("vault.revoke", "금고 긴급 철회", relation = Relation.INVOLVED, personOnly = true),
 	AUDIT_READ("audit.read", "감사 기록 보기", setOf(Role.OPERATOR), personOnly = true),
 	EXPORT("export", "내보내기", setOf(Role.OPERATOR), personOnly = true),
 	IMPORT("import", "zm-docs 가져오기", setOf(Role.OPERATOR)),
@@ -237,7 +242,10 @@ object PermissionRules {
 				else no("이 일(${act.label})은 그 기록의 책임자·담당·받는 사람${act.override?.let { "이나 ${it.label}" } ?: ""}만 한다")
 			Relation.SELF ->
 				if (owns(a, t)) Verdict(true, null)
-				else no(if (t.kind == "org") "이 일(${act.label})은 조직 소유자만 한다" else "이 일(${act.label})은 본인만 한다")
+				else no(
+					if (t.kind == "org" || (t.kind == "vlt" && t.visibility != Visibility.PERSONAL)) "이 일(${act.label})은 조직 소유자만 한다"
+					else "이 일(${act.label})은 본인만 한다",
+				)
 		}
 	}
 

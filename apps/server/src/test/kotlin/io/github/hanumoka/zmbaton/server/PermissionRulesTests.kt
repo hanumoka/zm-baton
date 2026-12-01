@@ -123,6 +123,16 @@ class PermissionRulesTests {
 		val nonOwnerAdmin = PermissionRules.check(person("usr_op", Role.OPERATOR), Act.ADMIN_MANAGE, orgTarget)
 		assertFalse(nonOwnerAdmin.allowed, "operator is not owner")
 		assertEquals("이 일(관리자 역할·정지 관리)은 조직 소유자만 한다", nonOwnerAdmin.reason)
+		val orgVault = Target("vlt", "vlt_1", org, Visibility.ORG, owner = "usr_owner", people = setOf("usr_sec"))
+		assertTrue(PermissionRules.check(owner, Act.VAULT_ORG_MANAGE, orgVault).allowed)
+		val opVault = PermissionRules.check(person("usr_op", Role.OPERATOR), Act.VAULT_ORG_MANAGE, orgVault)
+		assertFalse(opVault.allowed)
+		assertEquals("이 일(조직 금고 관리)은 조직 소유자만 한다", opVault.reason)
+		assertTrue(PermissionRules.check(person("usr_sec"), Act.VAULT_REVOKE, orgVault).allowed, "scoped ACT-SEC may revoke")
+		assertFalse(PermissionRules.check(person("usr_op", Role.OPERATOR), Act.VAULT_REVOKE, orgVault).allowed, "unassigned operator may not revoke")
+		val personalVault = Target("vlt", "vlt_2", org, Visibility.PERSONAL, owner = "usr_a")
+		assertTrue(PermissionRules.check(person("usr_a"), Act.VAULT_PERSONAL_MANAGE, personalVault).allowed)
+		assertTrue(PermissionRules.check(owner, Act.VAULT_PERSONAL_MANAGE, personalVault).hidden, "owner cannot see another person's personal vault")
 	}
 
 	@Test
@@ -133,7 +143,8 @@ class PermissionRulesTests {
 			assertFalse(review.allowed, kind.name)
 			assertEquals("사람 검토 요청은 사람만 승인하거나 반려한다. AI는 닫을 수 없다", review.reason)
 			for (act in listOf(Act.DECISION_APPROVE, Act.DOCUMENT_APPROVE, Act.RELAY_ANSWER, Act.NOTICE_JUDGE, Act.SETTINGS,
-				Act.ACCOUNTS, Act.ORG_MANAGE, Act.LOGIN_MANAGE, Act.ADMIN_MANAGE, Act.AUDIT_READ, Act.EXPORT)) {
+				Act.ACCOUNTS, Act.ORG_MANAGE, Act.LOGIN_MANAGE, Act.ADMIN_MANAGE, Act.VAULT_ORG_MANAGE,
+				Act.VAULT_PERSONAL_MANAGE, Act.VAULT_REVOKE, Act.AUDIT_READ, Act.EXPORT)) {
 				assertFalse(PermissionRules.check(ai, act, work(Visibility.ORG, owner = "usr_owner")).allowed, "${kind.name} ${act.name}")
 			}
 			assertTrue(PermissionRules.check(ai, Act.READ, work(Visibility.ORG)).allowed, "${kind.name} still reads what its person may")

@@ -24,6 +24,7 @@ import { TabBar } from './shell/TabBar';
 import { usePoll } from './usePoll';
 import { Work } from './work/Work';
 import { ServerManagement } from './server/ServerManagement';
+import { Vault } from './vault/Vault';
 
 const currentHash = () => (typeof window === 'undefined' ? '' : window.location.hash);
 
@@ -82,6 +83,7 @@ export function Shell({ auth = LOCAL_FALLBACK, onAuthChanged = () => {} }: { aut
       if (next !== 'documents') cleared('documents');
       if (next !== 'risk') cleared('risk');
       if (next !== 'accounts') cleared('accounts');
+      if (next !== 'vault') cleared('vault');
       if (next !== 'me') cleared('me');
       if (next !== 'org') cleared('org');
       if (next !== 'audit') cleared('audit');
@@ -303,6 +305,7 @@ export function Shell({ auth = LOCAL_FALLBACK, onAuthChanged = () => {} }: { aut
           {screen === 'me' && <Me onError={failed('me')} onRead={() => cleared('me')} auth={auth} onAuthChanged={onAuthChanged} />}
           {screen === 'org' && <Org onError={failed('org')} onRead={() => cleared('org')} />}
           {screen === 'accounts' && <Accounts onError={failed('accounts')} onRead={() => cleared('accounts')} />}
+          {screen === 'vault' && <Vault onError={failed('vault')} onRead={() => cleared('vault')} />}
           {screen === 'audit' && <Audit onError={failed('audit')} onRead={() => cleared('audit')} chipHost={chipHost} />}
           {screen === 'runs' && <RunTest />}
           {screen === 'kit' && <Kit />}

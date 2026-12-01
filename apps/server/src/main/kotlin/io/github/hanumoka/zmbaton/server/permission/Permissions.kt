@@ -85,6 +85,8 @@ class Permissions(val facts: PermissionFacts, private val requester: Requester, 
 		facts.device(id.trim()) ?: throw NotFoundException("no device $id; register it with zm-baton login")
 
 	fun note(id: String): Target = facts.note(id) ?: throw NotFoundException("no note $id")
+
+	fun vaultItem(id: String): Target = facts.vaultItem(id) ?: throw NotFoundException("no vault item $id")
 }
 
 /**
@@ -274,6 +276,24 @@ class PermissionFacts(private val jdbc: JdbcClient) {
 		jdbc.sql("select m.org_id, m.user_id from manager_notes n join managers m on m.id = n.manager_id where n.id = :id").param("id", id)
 			.query { rs, _ -> Target("mnt", id, rs.getString(1), Visibility.PERSONAL, rs.getString(2), missing = "no note $id") }
 			.optional().orElse(null)
+
+	/**
+	 * A built-in vault item (DEC-0247): personal items are visible only to their owner (`PERSONAL`),
+	 * while org/team items belong to the organisation's owner with designated security staff in `people`
+	 * so emergency revocation (`VAULT_REVOKE`) checks explicit scope and refuses others with 403.
+	 */
+	fun vaultItem(id: String): Target? {
+		data class Row(val orgId: String, val scope: String, val ownerUserId: String?)
+		val row = jdbc.sql("select org_id, scope, owner_user_id from vault_items where id = :id").param("id", id)
+			.query { rs, _ -> Row(rs.getString(1), rs.getString(2), rs.getString(3)) }
+			.optional().orElse(null) ?: return null
+		if (row.scope == "personal") {
+			return Target("vlt", id, row.orgId, Visibility.PERSONAL, row.ownerUserId, missing = "no vault item $id")
+		}
+		val securityStaff = jdbc.sql("select user_id from vault_security_staff_scopes where vault_item_id = :id")
+			.param("id", id).query(String::class.java).list().filterNotNull().toSet()
+		return Target("vlt", id, row.orgId, Visibility.ORG, ownerOf(row.orgId), people = securityStaff, missing = "no vault item $id")
+	}
 
 	private fun orgOfOrNull(personId: String): String? =
 		jdbc.sql("select org_id from memberships where user_id = :p order by created_at, org_id limit 1").param("p", personId)

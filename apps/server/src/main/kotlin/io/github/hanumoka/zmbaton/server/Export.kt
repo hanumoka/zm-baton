@@ -66,6 +66,8 @@ class ExportService(
 			"setup_tokens" to "한 번 쓰는 설정 토큰의 해시다. 비밀값은 내보내지 않는다(G13.3)",
 			"device_logins" to "기기 로그인 코드의 해시다. 10분 뒤 쓸모가 없고 비밀값은 내보내지 않는다(G13.3)",
 			"server_installation" to "서버 운영 권한과 초기 설정이다. 조직 업무 내보내기에는 넣지 않고 서버 백업으로 보존한다",
+			"vault_item_versions" to "AES-256-GCM 봉투 암호화된 금고 비밀값 판본과 암호화 DEK다. 내보내지 않고 DB 백업과 분리 보관한 KEK로 복구한다(DEC-0247)",
+			"vault_security_staff_scopes" to "금고 긴급 철회 지정 보안 담당자 권한 범위다. 보안 권한 매핑은 내보내지 않는다(DEC-0247)",
 		)
 
 		/** Collection name, table, order. The names are the export's, the tables the database's. */
@@ -124,6 +126,9 @@ class ExportService(
 			Triple("usage_signals", "usage_signals", "received_at, id"),
 			// Questions with their answers and routing: what people and runs asked, in their own words.
 			Triple("questions", "questions", "created_at, id"),
+			// Built-in vault metadata and reveal/revoke audit ledger (DEC-0247). Never holds secrets or DEKs.
+			Triple("vault_items", "vault_items", "created_at, id"),
+			Triple("vault_access_requests", "vault_access_requests", "created_at, id"),
 			Triple("audit_log", "audit_log", "at, id"),
 		)
 

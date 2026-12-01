@@ -67,6 +67,11 @@ services:
       # master with the owner's own Claude Code login. Put the key only in deploy/compose/.env
       # (git-ignored), never in this file; the server reads it per request and stores it nowhere.
       ZM_BATON_MASTER_API_KEY: ${ZM_BATON_MASTER_API_KEY:-}
+      # Built-in AES-256-GCM vault KEK (DEC-0247, docs/stage1/vault-kek-runbook.md).
+      # Required 32-byte key (Base64 with optional `base64:` prefix or 64 hex chars).
+      # Back it up separately from pg_dump; the server fails closed if missing or invalid.
+      ZM_BATON_VAULT_KEK: ${ZM_BATON_VAULT_KEK:-}
+      ZM_BATON_VAULT_KEK_ID: ${ZM_BATON_VAULT_KEK_ID:-kek-v1}
     ports:
       - "127.0.0.1:${ZM_BATON_HTTP_PORT:-18081}:18081"
     depends_on:
