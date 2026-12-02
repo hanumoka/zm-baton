@@ -129,6 +129,20 @@
 | H-79 | `VaultService`의 `setup-token` 차단이 `setup[_-]?token` 낱말을 값 전체에서도 거절해 `file`·`account_pair` 종류에서 오탐이 생길 수 있다 | API 키 등록에는 영향이 없으나 일반 텍스트 비밀값에 해당 낱말이 있으면 거절된다 | `setup[_-]?token` 낱말 검사는 `secret_ref`에만 적용하고 값은 토큰 패턴(`sk-ant-oat\d{2}-`) 위주로 좁힌다 | Slice 1 2·3차 검토 지적 5, 고도화 3 | `file`·`account_pair` 금고 항목을 실사용할 때 | 열림 |
 | H-80 | `VaultService`가 `noRollbackFor = [ForbiddenException]`을 쓰며 행 잠금(`for update`)을 권한 판정보다 먼저 잡는다 | 현재 모든 거절이 DB 쓰기보다 먼저 나므로 부분 커밋은 없으나, 후속 변경 시 주의가 필요하다 | 거절 감사를 `REQUIRES_NEW`로 분리하거나 권한 판정 후 잠금으로 순서를 정비한다 | Slice 1 1·3차 검토 고도화 5 | 금고 서비스 변경 경로를 확장할 때 | 열림 |
 | H-81 | `retired` 금고 항목의 소유자 원문 열람 허용 여부, `vault_access_requests.approved_by_user_id`의 본인 기록, `team` 범위 UI·테스트, 조직 항목 상세의 403/404 구분이 미확정이다 | 현재 소유자 1인 운영에서는 안전하며, `revoked` 항목은 열람·내부 복호화가 모두 차단된다 | 팀 금고(V1.1) 및 2인 이상 운영 착수 시 소유자 정책으로 확정하고 웹 원문 열람·보안 담당자 지정 UI와 2차 확인을 추가한다 | Slice 1 1·2차 지적 3·4·5·6, 고도화 5 | 팀 금고·보안 담당자 운영을 시작할 때 | 열림 |
-| H-82 | `VaultService.resolveActiveSecret`에 잠금과 호출 범위 검증이 없었다 | Slice 1에는 내부 호출부가 없었다 | `for share` 잠금과 스코프 일치(`org`/`personal`) 검증을 강제하는 `resolveActiveSecretForScope`를 추가한다 | Slice 1 1·3차 고도화 5 | Slice 2 LLM·검색 게이트웨이 연동 시 | 고치는 중(Slice 2) |
+| H-82 | `VaultService.resolveActiveSecret`에 잠금과 호출 범위 검증이 없었다 | Slice 1에는 내부 호출부가 없었다 | `for share` 잠금과 스코프 일치(`org`/`personal`) 검증을 강제하는 `resolveActiveSecretForScope`를 추가한다 | Slice 1 1·3차 고도화 5 | Slice 2 LLM·검색 게이트웨이 연동 시 | 고침 |
+
+## 2026-12-02 V1.0 Slice 2 LLM·경량 웹 검색 게이트웨이 검토 후속
+
+근거는 [Slice 2 1차 독립 검토](reviews/2026-12-02-work-slice-2-llm-search-gateway.md)다.
+
+| 번호 | 무엇이 문제인가 | 지금 영향 | 고칠 방향 | 출처 | 언제 당기나 | 상태 |
+|---|---|---|---|---|---|---|
+| H-83 | `SsrfGuard`의 DNS 해석과 `HttpClient`의 실제 연결이 DNS를 따로 해석해 TTL 0 DNS rebinding 틈이 이론상 남는다 | JVM 기본 성공 캐시(30초)와 `127.0.0.1` 바인딩 환경에서는 틈이 매우 좁으나 `networkaddress.cache.ttl=0` 설정 시 열린다 | `VerifiedEgressTarget.resolvedAddresses`의 검증된 IP로 직접 연결(TLS SNI·`Host` 헤더 유지)하거나 연결 시점 소켓 계층에서 IP를 재검증한다 | Slice 2 1차 검토 지적 1, 고도화 1 | 서버를 이 PC 밖으로 열기 전(우선 당김) | 열림 |
+| H-84 | `SsrfGuard` IPv6 차단 목록에 NAT64(`64:ff9b::/96`·`64:ff9b:1::/48`)·6to4(`2002::/16`)·IPv4 호환(`::/96`)·문서용(`2001:db8::/32`) 대역이 없다 | 일반 환경에서는 영향이 거의 없으나 NAT64·6to4 네트워크에서 내부 IPv4로 이어질 수 있다 | 해당 IPv6 대역을 차단 목록에 추가하고 내장 IPv4를 추출해 재검사한다 | Slice 2 1차 검토 지적 2, 고도화 2 | 서버를 외부망·IPv6 환경에 배포하기 전 | 열림 |
+| H-85 | 조직 LLM 엔드포인트 호출에 횟수·토큰·비용 상한과 속도 제한이 없고 `Act.GATEWAY_INVOKE`가 미사용이며 비용 산식이 고정 추정치다 | 1인 운영에서는 피해가 없으나 2인 이상 운영 시 조직 키 과다 사용 위험이 있다 | 엔드포인트별·사람별 일일 상한(429·`blocked` 기록)과 가격표 기반 추정 표기를 도입하고 `GATEWAY_INVOKE` 사용 여부를 정리한다 | Slice 2 1차 검토 지적 3, 고도화 3, 부채 4 | 2인 이상 팀 운영 또는 마스터 봇 상시 실행 전 | 열림 |
+| H-86 | `endpoint_id` 없이 `model`만 보내는 OpenAI 호환 호출 시 일치 모델이 없으면 임의 첫 엔드포인트로 가고, `/v1/**`는 쿠키+CSRF만 받아 외부 OpenAI SDK Bearer 호출을 못 받는다 | 현재 웹 화면과 테스트는 `endpoint_id`+세션 쿠키를 써서 동작하나, 외부 OpenAI SDK 직접 연동은 아직 안 된다 | 모델 불일치 시 404 반환 및 자동 선택에서 `client_local` 제외, 그리고 `virtual_key_id` 발급·검증 경로를 추가한다 | Slice 2 1차 검토 지적 4, 부채 1 | 외부 OpenAI 호환 클라이언트·마스터 봇 연동 시 | 열림 |
+| H-87 | 남의 개인 엔드포인트에 대한 목록·사용량·토글·내보내기 격리 거부 시험이 빠져 있고, 조직 엔드포인트 사용 기록의 팀원 전체 공개 범위가 미확정이다 | 코드상 SQL과 `ExportScope`가 격리를 강제하나 회귀 방지 거부 시험이 호출 404 하나뿐이다 | 목록·사용량·토글·내보내기 격리 거부 시험을 추가하고, 조직 사용 기록과 내부망 정보(`base_url`·`allowed_cidrs`)의 공개 범위를 소유자 정책으로 확정한다 | Slice 2 1차 검토 지적 5·6, 부채 8 | 2인 이상 운영 전 또는 Slice 3 통합 시 | 열림 |
+| H-88 | SSRF 거부 문구에 해석된 IP가 노출되고, 업스트림 응답 본문 크기 상한이 없으며, `server_egress`·검색에서 평문 `http://`와 사설 허용 목록의 `127/8`·`0/8`·멀티캐스트가 허용된다 | 1인 로컬 환경에서는 영향이 작으나, 대형 응답 메모리 압박이나 공인망 평문 키 전송 위험이 남는다 | 오류 문구를 범주 중심으로 줄이고 상세 IP는 감사에만 남기며, 응답 바이트 상한과 `server_egress`/`search` HTTPS 강제, 루프백 허용 별도 확인을 추가한다 | Slice 2 1차 검토 고도화 4·5·6·7 | 서버 외부 노출 및 실 상용 키 운영 전 | 열림 |
+| H-89 | `fallback_endpoint_id` 실행 경로·개인 토글 전용 `Act`·V18 `unique(org_id, name)`·`GatewayForm` 범위 변경 시 경로 초기화·조직 범위 `client_local` 정책·`VaultService.kt` 500줄 근접(496줄)이 남는다 | 현재 기능과 DEC-0077 등록 검증은 동작하지만 다음 확장 시 정리가 필요하다 | 실행 폴백 추가 시 DEC-0077 런타임 재검증, `GATEWAY_PERSONAL_MANAGE` 분리, `VaultService` 복호화 포트 분리, `GatewayForm` 상태 동기화를 반영한다 | Slice 2 1차 검토 부채 2·3·5·6·7·9 | 게이트웨이 폴백·금고 확장 시 | 열림 |
 
 서버 관리자 한 명의 정책은 [최종 안내의 임시 선택표](stage1/independent-preview-guide.md#최종-확인할-임시-정책)에 남긴다. 소유자 확정 전에는 결정 이유나 이해 기록을 AI가 대신 확정하지 않는다.
