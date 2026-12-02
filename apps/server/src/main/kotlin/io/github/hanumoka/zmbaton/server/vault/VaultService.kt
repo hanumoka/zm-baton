@@ -388,17 +388,25 @@ class VaultService(
 		)
 	}
 
-	/**
-	 * Internal decryption port for server modules (e.g. Slice 2 LLM/search gateway).
-	 * Refuses non-active (`retired`, `revoked`) items so revoked credentials stop working immediately.
-	 */
-	fun resolveActiveSecret(orgId: String, vaultItemId: String): String {
-		val status = jdbc.sql("select status from vault_items where id = :id and org_id = :org")
-			.param("id", vaultItemId).param("org", orgId).query(String::class.java).optional().orElse(null)
-			?: throw NotFoundException("no vault item $vaultItemId")
-		if (status != "active") {
-			throw ConflictException("vault item $vaultItemId is '$status' and cannot be used")
+	/** Internal decryption port (Slice 1 compatibility). Refuses non-active items. */
+	@Transactional
+	fun resolveActiveSecret(orgId: String, vaultItemId: String): String = resolveActiveSecretInternal(orgId, null, null, vaultItemId)
+
+	/** Scope-enforced internal decryption port for gateway injection (H-82, `for share` lock). */
+	@Transactional
+	fun resolveActiveSecretForScope(orgId: String, requiredScope: String, requiredOwnerUserId: String?, vaultItemId: String): String =
+		resolveActiveSecretInternal(orgId, requiredScope, requiredOwnerUserId, vaultItemId)
+
+	private fun resolveActiveSecretInternal(orgId: String, requiredScope: String?, requiredOwnerUserId: String?, vaultItemId: String): String {
+		data class Row(val status: String, val scope: String, val ownerUserId: String?)
+		val row = jdbc.sql("select status, scope, owner_user_id from vault_items where id = :id and org_id = :org for share")
+			.param("id", vaultItemId).param("org", orgId)
+			.query { rs, _ -> Row(rs.getString(1), rs.getString(2), rs.getString(3)) }
+			.optional().orElse(null) ?: throw NotFoundException("no vault item $vaultItemId")
+		if (requiredScope != null && (row.scope != requiredScope || (requiredScope == "personal" && row.ownerUserId != requiredOwnerUserId))) {
+			throw ForbiddenException("금고 항목의 범위가 호출 대상의 범위와 맞지 않는다")
 		}
+		if (row.status != "active") throw ConflictException("vault item $vaultItemId is '${row.status}' and cannot be used")
 		val latest = loadLatestVersion(vaultItemId) ?: throw NotFoundException("no vault version for $vaultItemId")
 		return crypto.open(vaultItemId, latest.versionNo, latest.encryptedDek, latest.ciphertext, latest.kekKeyId)
 	}

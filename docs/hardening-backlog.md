@@ -119,4 +119,16 @@
 | H-76 | 초기 설정·서버 관리의 상태 회귀 시험은 CI 밖의 브라우저 스크립트에 있다 | CI의 기존 웹 336건만으로는 두 화면의 실제 상호작용을 검사하지 않는다 | 브라우저 시험의 CI 환경 또는 화면 단위 시험을 추가한다 | UI 후속 N8, 최종 부채 후보 | 두 화면을 다음에 변경할 때 | 열림 |
 | H-77 | 소유자 호출 경로 표에 서버 `admin`과 CLI 명령 폴더가 명시돼 있지 않다 | 현재 PR은 권한·보안 변경 종류로 소유자 호출을 기록했지만 경로만 검사하면 놓칠 수 있다 | 경로 표 확대 여부를 소유자가 결정한다 | 최종 소유자 호출 6 | 해당 경로의 다음 권한·관리 변경 전 | 열림 |
 
+## 2026-12-01 V1.0 Slice 1 내장 금고 검토 후속
+
+근거는 [Slice 1 3차 최종 독립 검토](reviews/2026-12-01-work-slice-1-vault-builtin-core.md)(PR #55)다.
+
+| 번호 | 무엇이 문제인가 | 지금 영향 | 고칠 방향 | 출처 | 언제 당기나 | 상태 |
+|---|---|---|---|---|---|---|
+| H-78 | `update.ps1`/`update.sh`의 KEK 사전 점검이 `.env`를 직접 읽어 빈 값·자리 표시 값만 거르며 Compose dotenv 해석 및 32바이트 형식 검증과 차이가 있다 | 형식이 틀린 키는 백업·재빌드 뒤 서버 기동에서 Fail-Closed로 멈춘다(`before-update` 백업과 이전 이미지로 복구 가능) | `docker compose --profile app config` 해석 결과를 읽어 32바이트 형식·`KEK_ID` 형식과 DB `vault_item_versions.kek_key_id` 일치를 사전 확인한다 | Slice 1 2·3차 검토 지적 2·3·9, 고도화 1·2 | 실제 운영 업데이트에서 키 형식 오류나 다중 KEK 교체가 필요할 때 | 열림 |
+| H-79 | `VaultService`의 `setup-token` 차단이 `setup[_-]?token` 낱말을 값 전체에서도 거절해 `file`·`account_pair` 종류에서 오탐이 생길 수 있다 | API 키 등록에는 영향이 없으나 일반 텍스트 비밀값에 해당 낱말이 있으면 거절된다 | `setup[_-]?token` 낱말 검사는 `secret_ref`에만 적용하고 값은 토큰 패턴(`sk-ant-oat\d{2}-`) 위주로 좁힌다 | Slice 1 2·3차 검토 지적 5, 고도화 3 | `file`·`account_pair` 금고 항목을 실사용할 때 | 열림 |
+| H-80 | `VaultService`가 `noRollbackFor = [ForbiddenException]`을 쓰며 행 잠금(`for update`)을 권한 판정보다 먼저 잡는다 | 현재 모든 거절이 DB 쓰기보다 먼저 나므로 부분 커밋은 없으나, 후속 변경 시 주의가 필요하다 | 거절 감사를 `REQUIRES_NEW`로 분리하거나 권한 판정 후 잠금으로 순서를 정비한다 | Slice 1 1·3차 검토 고도화 5 | 금고 서비스 변경 경로를 확장할 때 | 열림 |
+| H-81 | `retired` 금고 항목의 소유자 원문 열람 허용 여부, `vault_access_requests.approved_by_user_id`의 본인 기록, `team` 범위 UI·테스트, 조직 항목 상세의 403/404 구분이 미확정이다 | 현재 소유자 1인 운영에서는 안전하며, `revoked` 항목은 열람·내부 복호화가 모두 차단된다 | 팀 금고(V1.1) 및 2인 이상 운영 착수 시 소유자 정책으로 확정하고 웹 원문 열람·보안 담당자 지정 UI와 2차 확인을 추가한다 | Slice 1 1·2차 지적 3·4·5·6, 고도화 5 | 팀 금고·보안 담당자 운영을 시작할 때 | 열림 |
+| H-82 | `VaultService.resolveActiveSecret`에 잠금과 호출 범위 검증이 없었다 | Slice 1에는 내부 호출부가 없었다 | `for share` 잠금과 스코프 일치(`org`/`personal`) 검증을 강제하는 `resolveActiveSecretForScope`를 추가한다 | Slice 1 1·3차 고도화 5 | Slice 2 LLM·검색 게이트웨이 연동 시 | 고치는 중(Slice 2) |
+
 서버 관리자 한 명의 정책은 [최종 안내의 임시 선택표](stage1/independent-preview-guide.md#최종-확인할-임시-정책)에 남긴다. 소유자 확정 전에는 결정 이유나 이해 기록을 AI가 대신 확정하지 않는다.

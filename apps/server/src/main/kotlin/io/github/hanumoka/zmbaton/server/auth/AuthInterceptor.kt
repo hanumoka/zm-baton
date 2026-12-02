@@ -105,6 +105,6 @@ class AuthInterceptor(
 @Configuration(proxyBeanMethods = false)
 class AuthWebConfig(private val interceptor: AuthInterceptor) : WebMvcConfigurer {
 	override fun addInterceptors(registry: InterceptorRegistry) {
-		registry.addInterceptor(interceptor).addPathPatterns("/api/**")
+		registry.addInterceptor(interceptor).addPathPatterns("/api/**", "/v1/**")
 	}
 }

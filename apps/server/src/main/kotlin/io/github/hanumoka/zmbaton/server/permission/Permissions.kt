@@ -87,6 +87,8 @@ class Permissions(val facts: PermissionFacts, private val requester: Requester, 
 	fun note(id: String): Target = facts.note(id) ?: throw NotFoundException("no note $id")
 
 	fun vaultItem(id: String): Target = facts.vaultItem(id) ?: throw NotFoundException("no vault item $id")
+
+	fun llmEndpoint(id: String): Target = facts.llmEndpoint(id) ?: throw NotFoundException("no LLM endpoint $id")
 }
 
 /**
@@ -293,6 +295,18 @@ class PermissionFacts(private val jdbc: JdbcClient) {
 		val securityStaff = jdbc.sql("select user_id from vault_security_staff_scopes where vault_item_id = :id")
 			.param("id", id).query(String::class.java).list().filterNotNull().toSet()
 		return Target("vlt", id, row.orgId, Visibility.ORG, ownerOf(row.orgId), people = securityStaff, missing = "no vault item $id")
+	}
+
+	/** An LLM endpoint: personal endpoints stay strictly private (`PERSONAL`), org endpoints are org-visible. */
+	fun llmEndpoint(id: String): Target? {
+		data class Row(val orgId: String, val scope: String, val ownerUserId: String?)
+		val row = jdbc.sql("select org_id, scope, owner_user_id from llm_endpoints where id = :id").param("id", id)
+			.query { rs, _ -> Row(rs.getString(1), rs.getString(2), rs.getString(3)) }
+			.optional().orElse(null) ?: return null
+		if (row.scope == "personal") {
+			return Target("lep", id, row.orgId, Visibility.PERSONAL, row.ownerUserId, missing = "no LLM endpoint $id")
+		}
+		return Target("lep", id, row.orgId, Visibility.ORG, ownerOf(row.orgId), missing = "no LLM endpoint $id")
 	}
 
 	private fun orgOfOrNull(personId: String): String? =
