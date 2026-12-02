@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -91,9 +92,11 @@ func StartPTY(spec PTYSpec) (PTY, error) {
 		_ = syscall.CloseHandle(ptyOutWrite)
 		return nil, fmt.Errorf("CreatePseudoConsole failed: HRESULT 0x%x", r1)
 	}
-	// The pseudo console duplicates the child ends; close ours right away.
-	_ = syscall.CloseHandle(ptyInRead)
-	_ = syscall.CloseHandle(ptyOutWrite)
+	// Close the ConPTY child-side pipe ends after CreateProcessW attaches to the pseudo console.
+	defer func() {
+		_ = syscall.CloseHandle(ptyInRead)
+		_ = syscall.CloseHandle(ptyOutWrite)
+	}()
 
 	// Build PROC_THREAD_ATTRIBUTE_LIST with PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE.
 	var attrSize uintptr
@@ -108,6 +111,7 @@ func StartPTY(spec PTYSpec) (PTY, error) {
 	}
 	defer func() {
 		_, _, _ = procDeleteProcThreadAttributeList.Call(uintptr(unsafe.Pointer(&attrBuf[0])))
+		runtime.KeepAlive(attrBuf)
 	}()
 
 	rUpd, _, updErr := procUpdateProcThreadAttribute.Call(
@@ -148,6 +152,9 @@ func StartPTY(spec PTYSpec) (PTY, error) {
 
 	var si startupInfoExW
 	si.startupInfo.Cb = uint32(unsafe.Sizeof(si))
+	// Setting STARTF_USESTDHANDLES with nil std handles prevents inheriting redirected parent pipes
+	// (e.g. CI runners or daemon stdio) so Windows binds stdio strictly to the attached ConPTY.
+	si.startupInfo.Flags = syscall.STARTF_USESTDHANDLES
 	si.attributeList = unsafe.Pointer(&attrBuf[0])
 	var pi syscall.ProcessInformation
 
@@ -164,6 +171,9 @@ func StartPTY(spec PTYSpec) (PTY, error) {
 		uintptr(unsafe.Pointer(&si)),
 		uintptr(unsafe.Pointer(&pi)),
 	)
+	runtime.KeepAlive(cmdPtr)
+	runtime.KeepAlive(dirPtr)
+	runtime.KeepAlive(envBlock)
 	if rCreate == 0 {
 		_, _, _ = procClosePseudoConsole.Call(hpc)
 		_ = syscall.CloseHandle(ptyInWrite)
