@@ -26,6 +26,7 @@ import { Work } from './work/Work';
 import { ServerManagement } from './server/ServerManagement';
 import { Vault } from './vault/Vault';
 import { Gateway } from './gateway/Gateway';
+import { Chat } from './chat/Chat';
 
 const currentHash = () => (typeof window === 'undefined' ? '' : window.location.hash);
 
@@ -309,6 +310,7 @@ export function Shell({ auth = LOCAL_FALLBACK, onAuthChanged = () => {} }: { aut
           {screen === 'accounts' && <Accounts onError={failed('accounts')} onRead={() => cleared('accounts')} />}
           {screen === 'vault' && <Vault onError={failed('vault')} onRead={() => cleared('vault')} />}
           {screen === 'gateway' && <Gateway onError={failed('gateway')} onRead={() => cleared('gateway')} />}
+          {screen === 'chat' && <Chat onError={failed('chat')} onRead={() => cleared('chat')} />}
           {screen === 'audit' && <Audit onError={failed('audit')} onRead={() => cleared('audit')} chipHost={chipHost} />}
           {screen === 'runs' && <RunTest />}
           {screen === 'kit' && <Kit />}

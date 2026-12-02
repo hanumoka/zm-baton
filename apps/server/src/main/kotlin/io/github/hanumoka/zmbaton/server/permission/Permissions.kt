@@ -89,6 +89,12 @@ class Permissions(val facts: PermissionFacts, private val requester: Requester, 
 	fun vaultItem(id: String): Target = facts.vaultItem(id) ?: throw NotFoundException("no vault item $id")
 
 	fun llmEndpoint(id: String): Target = facts.llmEndpoint(id) ?: throw NotFoundException("no LLM endpoint $id")
+
+	fun chatChannel(id: String): Target = facts.chatChannel(id) ?: throw NotFoundException("no chat channel $id")
+
+	fun botProfile(id: String): Target = facts.botProfile(id) ?: throw NotFoundException("no bot profile $id")
+
+	fun durableExecution(id: String): Target = facts.durableExecution(id) ?: throw NotFoundException("no durable execution $id")
 }
 
 /**
@@ -307,6 +313,52 @@ class PermissionFacts(private val jdbc: JdbcClient) {
 			return Target("lep", id, row.orgId, Visibility.PERSONAL, row.ownerUserId, missing = "no LLM endpoint $id")
 		}
 		return Target("lep", id, row.orgId, Visibility.ORG, ownerOf(row.orgId), missing = "no LLM endpoint $id")
+	}
+
+	/** A chat channel (V19): `solo_bot` is strictly personal; `team`/`project` follow org/team visibility. */
+	fun chatChannel(id: String): Target? {
+		data class Row(val orgId: String, val kind: String, val ownerUserId: String?, val teamId: String?, val projectId: String?)
+		val row = jdbc.sql("select org_id, channel_kind, owner_user_id, team_id, project_id from chat_channels where id = :id")
+			.param("id", id)
+			.query { rs, _ -> Row(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5)) }
+			.optional().orElse(null) ?: return null
+		return when (row.kind) {
+			"solo_bot" -> Target("chn", id, row.orgId, Visibility.PERSONAL, row.ownerUserId, missing = "no chat channel $id")
+			"team" -> Target("chn", id, row.orgId, Visibility.TEAM, ownerOf(row.orgId), projectTeams = setOfNotNull(row.teamId), missing = "no chat channel $id")
+			else -> Target(
+				"chn", id, row.orgId, Visibility.ORG, ownerOf(row.orgId),
+				projects = setOfNotNull(row.projectId),
+				projectTeams = row.projectId?.let { teamsOf(setOf(it)) } ?: emptySet(),
+				missing = "no chat channel $id",
+			)
+		}
+	}
+
+	/** A bot profile (V19): personal profiles are `PERSONAL`, team profiles are `TEAM`, org profiles are `ORG`. */
+	fun botProfile(id: String): Target? {
+		data class Row(val orgId: String, val scope: String, val ownerUserId: String?, val teamId: String?)
+		val row = jdbc.sql("select org_id, scope, owner_user_id, team_id from bot_profiles where id = :id").param("id", id)
+			.query { rs, _ -> Row(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4)) }
+			.optional().orElse(null) ?: return null
+		return when (row.scope) {
+			"personal" -> Target("bot", id, row.orgId, Visibility.PERSONAL, row.ownerUserId, missing = "no bot profile $id")
+			"team" -> Target("bot", id, row.orgId, Visibility.TEAM, ownerOf(row.orgId), projectTeams = setOfNotNull(row.teamId), missing = "no bot profile $id")
+			else -> Target("bot", id, row.orgId, Visibility.ORG, ownerOf(row.orgId), missing = "no bot profile $id")
+		}
+	}
+
+	/** A durable server-bot execution (V19): inherits its channel's visibility or stays personal to its requester. */
+	fun durableExecution(id: String): Target? {
+		data class Row(val orgId: String, val requesterId: String, val channelId: String?)
+		val row = jdbc.sql("select org_id, requested_by_user_id, channel_id from durable_executions where id = :id").param("id", id)
+			.query { rs, _ -> Row(rs.getString(1), rs.getString(2), rs.getString(3)) }
+			.optional().orElse(null) ?: return null
+		val ch = row.channelId?.let { chatChannel(it) }
+		return if (ch != null) {
+			ch.copy(kind = "dex", id = id, missing = "no durable execution $id")
+		} else {
+			Target("dex", id, row.orgId, Visibility.PERSONAL, row.requesterId, missing = "no durable execution $id")
+		}
 	}
 
 	private fun orgOfOrNull(personId: String): String? =

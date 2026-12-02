@@ -92,6 +92,19 @@ object Ids {
 
 	fun searchProvider(): String = "spr_" + uuidV7()
 
+	/** Always-on shared master bot, 1-channel chat & PG durable state machine (V19, DEC-0247). */
+	fun chatChannel(): String = "chn_" + uuidV7()
+
+	fun chatMessage(): String = "msg_" + uuidV7()
+
+	fun botProfile(): String = "bot_" + uuidV7()
+
+	fun botSession(): String = "bsn_" + uuidV7()
+
+	fun durableExecution(): String = "dex_" + uuidV7()
+
+	fun outboxEvent(): String = "obx_" + uuidV7()
+
 	/** RFC 9562 UUIDv7: 48-bit Unix milliseconds, version 7, variant 10, the rest random. */
 	fun uuidV7(nowMillis: Long = System.currentTimeMillis()): UUID {
 		val randomBits = ByteArray(10).also(random::nextBytes)

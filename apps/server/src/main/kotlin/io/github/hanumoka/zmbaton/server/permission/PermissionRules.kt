@@ -141,6 +141,9 @@ enum class Act(
 	// Built-in LLM & search gateway (DEC-0247): org endpoints/CIDR allowlists/search providers are owner-only.
 	GATEWAY_MANAGE("gateway.manage", "LLM·검색 게이트웨이 관리", relation = Relation.SELF, personOnly = true),
 	GATEWAY_INVOKE("gateway.invoke", "LLM·검색 게이트웨이 호출"),
+	// Shared master bot & 1-channel chat (DEC-0247, V19): org bot profiles are owner-only; channel use is for visible members.
+	BOT_ORG_MANAGE("bot.org.manage", "조직 공용 봇 관리", relation = Relation.SELF, personOnly = true),
+	BOT_APPROVAL_DECIDE("bot.approval.decide", "봇 제안 승인·거절", setOf(Role.APPROVER), personOnly = true),
 	AUDIT_READ("audit.read", "감사 기록 보기", setOf(Role.OPERATOR), personOnly = true),
 	EXPORT("export", "내보내기", setOf(Role.OPERATOR), personOnly = true),
 	IMPORT("import", "zm-docs 가져오기", setOf(Role.OPERATOR)),
