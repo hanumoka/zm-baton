@@ -19,6 +19,7 @@ import io.github.hanumoka.zmbaton.server.permission.PermissionFacts
 import io.github.hanumoka.zmbaton.server.permission.PermissionRules
 import io.github.hanumoka.zmbaton.server.permission.Permissions
 import io.github.hanumoka.zmbaton.server.permission.ScopeColumns
+import io.github.hanumoka.zmbaton.server.permission.Target
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
@@ -31,11 +32,11 @@ import java.time.OffsetDateTime
 /**
  * Stateless-per-Turn shared master bot orchestrator (V19, DEC-0247, DEC-0050):
  * - Rebuilds turn context from PostgreSQL truth on every turn (no hidden in-memory state).
- * - Enforces `DEC-0050`: `ActorKind.BOT` reads only requester-visible shared `org`/`team`
- *   work items, decisions and documents; private `manager_notes`, personal visibility records,
- *   and unshared local session summaries are never observed.
+ * - Enforces `DEC-0050`: queries only shared (`visibility <> 'personal'`) work items, decisions
+ *   and documents visible to the requesting person; private `manager_notes`, personal visibility
+ *   records, and unshared local session summaries are never observed.
  * - Compacts oversized tool outputs into pointer references (`tool_pointers_json`).
- * - Backed by `DurableExecutionService` (`idempotency_key`, checkpointing, lease recovery, outbox).
+ * - Backed by `DurableExecutionService` (`idempotency_key`, checkpointing, terminal failure to `#inbox`, outbox).
  */
 @Service
 class BotTurnOrchestrator(
@@ -147,6 +148,8 @@ class BotTurnOrchestrator(
 		var session = profiles.getOrCreateActiveSession(orgId, bot.id, channelId)
 		val idempKey = input.idempotencyKey?.trim()?.ifEmpty { null } ?: "turn:${Ids.uuidV7()}"
 
+		// Synchronous HTTP bot turns run once without an async retry loop; maxAttempts=1 ensures any
+		// turn failure transitions immediately to terminal `failed` + `#inbox` `bot_failure` (never stuck `queued`).
 		val enqueued = durable.enqueue(
 			orgId = orgId,
 			requestedByUserId = actorId,
@@ -155,8 +158,12 @@ class BotTurnOrchestrator(
 			channelId = channelId,
 			botSessionId = session.id,
 			payload = mapOf("mode" to mode, "body_preview" to body.take(160)),
+			maxAttempts = 1,
 		)
 		if (enqueued.deduplicated) {
+			if (enqueued.execution.requestedByUserId != actorId || enqueued.execution.channelId != channelId) {
+				throw ConflictException("다른 요청자 또는 채널에서 이미 사용 중인 idempotency_key다")
+			}
 			val prevUserMsgId = enqueued.execution.result?.get("user_message_id") as? String
 			val prevBotMsgId = enqueued.execution.result?.get("bot_message_id") as? String
 			return BotTurnResponse(
@@ -326,6 +333,7 @@ class BotTurnOrchestrator(
 		ctx: TurnContextSnapshot,
 	): Triple<String, String?, Boolean> {
 		if (mode == "draft_work") {
+			permissions.require(actor, Act.WORK_CREATE, Target("org", orgId, orgId, owner = facts.ownerOf(orgId)))
 			val title = draftTitle?.trim()?.take(120)?.ifEmpty { null } ?: body.take(80)
 			val created = workItems.create(
 				CreateWorkItem(

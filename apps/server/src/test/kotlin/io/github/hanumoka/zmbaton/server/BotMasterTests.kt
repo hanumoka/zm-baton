@@ -205,13 +205,54 @@ class BotMasterTests @Autowired constructor(
 
 		// Owner's solo_bot channel is invisible (404) to operator and excluded from operator's export.
 		val ownerChId = owner.obj(owner.call("POST", "/api/chat/channels/solo").second)["id"] as String
+		val ownerPropId = (owner.obj(
+			owner.call("POST", "/api/chat/channels/$ownerChId/turns", """{"body":"소유자 전용 제안","mode":"propose_approval"}""").second,
+		)["execution"] as Map<*, *>)["id"] as String
+		val ownerPersonalBotId = owner.obj(
+			owner.call("POST", "/api/bot/profiles", """{"scope":"personal","name":"Owner Private Bot"}""").second,
+		)["id"] as String
 		assertEquals(404, operator.call("GET", "/api/chat/channels/$ownerChId/messages").first)
 		assertEquals(404, operator.call("POST", "/api/chat/channels/$ownerChId/turns", """{"body":"snooping"}""").first)
+		assertEquals(404, operator.call("POST", "/api/bot/executions/$ownerPropId/decide", """{"decision":"approved"}""").first)
+		assertFalse(
+			arr(operator.call("GET", "/api/bot/executions").second).any { it["id"] == ownerPropId },
+			"other user's durable executions must not appear in GET /api/bot/executions",
+		)
+
+		// Operator without Role.APPROVER cannot decide their own channel's proposal (403) and cannot probe owner's idempotency_key (409).
+		val opChId = operator.obj(operator.call("POST", "/api/chat/channels/solo").second)["id"] as String
+		val sharedKey = "cross-user-key-${UUID.randomUUID()}"
+		assertEquals(200, owner.call("POST", "/api/chat/channels/$ownerChId/turns", """{"body":"owner turn","idempotency_key":"$sharedKey"}""").first)
+		assertEquals(409, operator.call("POST", "/api/chat/channels/$opChId/turns", """{"body":"probe","idempotency_key":"$sharedKey"}""").first)
+		val opPropId = (operator.obj(
+			operator.call("POST", "/api/chat/channels/$opChId/turns", """{"body":"운영자 제안","mode":"propose_approval"}""").second,
+		)["execution"] as Map<*, *>)["id"] as String
+		assertEquals(403, operator.call("POST", "/api/bot/executions/$opPropId/decide", """{"decision":"approved"}""").first)
+
+		// A failing synchronous turn (member without REQUESTER/ASSIGNEE/OPERATOR calling draft_work -> 403) must end as terminal `failed` + `#inbox` `bot_failure` (never stuck `queued`).
+		val (viewerId, viewer) = signedInMember("Bot Viewer", "reviewer")
+		val viewerChId = viewer.obj(viewer.call("POST", "/api/chat/channels/solo").second)["id"] as String
+		val failKey = "sync-fail-${UUID.randomUUID()}"
+		assertEquals(403, viewer.call("POST", "/api/chat/channels/$viewerChId/turns", """{"body":"초안 권한 없음","mode":"draft_work","idempotency_key":"$failKey"}""").first)
+		val failedExec = arr(viewer.call("GET", "/api/bot/executions").second).first { it["idempotency_key"] == failKey }
+		assertEquals("failed", failedExec["state"], "failed synchronous turn must terminate as failed, never stay queued")
+		val viewerInbox = arr(viewer.call("GET", "/api/inbox").second)
+		assertTrue(
+			viewerInbox.any { it["source_id"] == failedExec["id"] && it["kind"] == "bot_failure" },
+			"failed synchronous turn must raise a bot_failure item in #inbox for $viewerId",
+		)
 
 		val opExport = export.export(opId)
 		@Suppress("UNCHECKED_CAST")
-		val exportedChannels = ((opExport["collections"] as Map<String, Any?>)["chat_channels"] as Map<String, Any?>)["records"] as List<Map<String, Any?>>
-		assertFalse(exportedChannels.any { it["id"] == ownerChId }, "other user's solo_bot channel must not appear in export")
+		val collections = opExport["collections"] as Map<String, Map<String, Any?>>
+		@Suppress("UNCHECKED_CAST")
+		fun exportedRows(name: String) = collections.getValue(name)["records"] as List<Map<String, Any?>>
+		assertFalse(exportedRows("chat_channels").any { it["id"] == ownerChId }, "other user's solo_bot channel must not appear in export")
+		assertFalse(exportedRows("chat_messages").any { it["channel_id"] == ownerChId }, "other user's chat messages must not appear in export")
+		assertFalse(exportedRows("durable_executions").any { it["id"] == ownerPropId }, "other user's durable executions must not appear in export")
+		assertFalse(exportedRows("bot_sessions").any { it["channel_id"] == ownerChId }, "other user's bot sessions must not appear in export")
+		assertFalse(exportedRows("outbox_events").any { it["execution_id"] == ownerPropId }, "other user's outbox events must not appear in export")
+		assertFalse(exportedRows("bot_profiles").any { it["id"] == ownerPersonalBotId }, "other user's personal bot profile must not appear in export")
 
 		// Durable execution lease-expiry recovery & terminal failure after max_attempts=2 (without touching local ADE `runs`).
 		val runsBefore = jdbc.sql("select count(*) from runs").query(Long::class.java).single()

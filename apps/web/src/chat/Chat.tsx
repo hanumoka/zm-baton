@@ -110,7 +110,7 @@ export function Chat({
       {note && <p className="chat-sub" role="status">{note}</p>}
 
       <div className="chat-layout">
-        <div className="chat-screen">
+        <div className="chat-main">
           <ChatMessages messages={messages} busyExecId={busyExecId} onDecide={(id, dec) => void handleDecide(id, dec)} />
           <ChatComposer busy={busy} onSubmit={handleSend} />
         </div>

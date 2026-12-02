@@ -1,7 +1,12 @@
 .chat-screen {
   display: grid;
   gap: var(--s-5);
-  max-width: var(--w-page);
+  max-width: calc(var(--w-text) + var(--w-aside) + var(--s-6));
+}
+
+.chat-main {
+  display: grid;
+  gap: var(--s-4);
 }
 
 .chat-head {
@@ -11,19 +16,19 @@
   justify-content: space-between;
   gap: var(--s-3);
   padding-bottom: var(--s-3);
-  border-bottom: 1px solid var(--line);
+  border-bottom: var(--rule) solid var(--c-rule);
 }
 
 .chat-head h2 {
   margin: 0;
-  font-size: var(--t-lg);
-  color: var(--ink);
+  font-size: var(--fs-lg);
+  color: var(--c-ink);
 }
 
 .chat-sub {
   margin: var(--s-1) 0 0;
-  font-size: var(--t-sm);
-  color: var(--ink-muted);
+  font-size: var(--fs-sm);
+  color: var(--c-ink-2);
 }
 
 .chat-meta {
@@ -35,7 +40,7 @@
 
 .chat-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 17rem;
+  grid-template-columns: minmax(0, 1fr) var(--w-aside);
   gap: var(--s-5);
   align-items: start;
 }
@@ -58,13 +63,13 @@
   display: grid;
   gap: var(--s-2);
   padding: var(--s-3) var(--s-4);
-  background: var(--bg-panel);
-  border: 1px solid var(--line);
+  background: var(--c-paper);
+  border: var(--rule) solid var(--c-rule);
   border-radius: var(--r-md);
 }
 
 .chat-msg[data-sender='person'] {
-  background: var(--bg);
+  background: var(--c-canvas);
 }
 
 .chat-msg-head {
@@ -72,14 +77,14 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--s-2);
-  font-size: var(--t-xs);
-  color: var(--ink-muted);
+  font-size: var(--fs-xs);
+  color: var(--c-ink-2);
 }
 
 .chat-msg-body {
   margin: 0;
-  font-size: var(--t-md);
-  color: var(--ink);
+  font-size: var(--fs-md);
+  color: var(--c-ink);
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -91,10 +96,10 @@
   justify-content: space-between;
   gap: var(--s-2);
   padding: var(--s-2) var(--s-3);
-  background: var(--bg);
-  border: 1px solid var(--line-strong);
+  background: var(--c-canvas);
+  border: var(--rule) solid var(--c-rule-strong);
   border-radius: var(--r-sm);
-  font-size: var(--t-sm);
+  font-size: var(--fs-sm);
 }
 
 .chat-card-actions {
@@ -107,16 +112,16 @@
   display: flex;
   flex-wrap: wrap;
   gap: var(--s-2);
-  font-size: var(--t-xs);
-  color: var(--ink-muted);
+  font-size: var(--fs-xs);
+  color: var(--c-ink-2);
 }
 
 .chat-composer {
   display: grid;
   gap: var(--s-3);
   padding: var(--s-4);
-  background: var(--bg-panel);
-  border: 1px solid var(--line);
+  background: var(--c-paper);
+  border: var(--rule) solid var(--c-rule);
   border-radius: var(--r-md);
 }
 
@@ -131,10 +136,10 @@
 .chat-composer input {
   width: 100%;
   padding: var(--s-2) var(--s-3);
-  font-size: var(--t-sm);
-  color: var(--ink);
-  background: var(--bg);
-  border: 1px solid var(--line-strong);
+  font-size: var(--fs-sm);
+  color: var(--c-ink);
+  background: var(--c-canvas);
+  border: var(--rule) solid var(--c-rule-strong);
   border-radius: var(--r-sm);
 }
 
@@ -142,15 +147,15 @@
   display: grid;
   gap: var(--s-3);
   padding: var(--s-4);
-  background: var(--bg-panel);
-  border: 1px solid var(--line);
+  background: var(--c-paper);
+  border: var(--rule) solid var(--c-rule);
   border-radius: var(--r-md);
 }
 
 .chat-aside h3 {
   margin: 0;
-  font-size: var(--t-sm);
-  color: var(--ink);
+  font-size: var(--fs-sm);
+  color: var(--c-ink);
 }
 
 .chat-exec-list {
@@ -165,29 +170,31 @@
   display: grid;
   gap: var(--s-1);
   padding: var(--s-2);
-  border: 1px solid var(--line);
+  border: var(--rule) solid var(--c-rule);
   border-radius: var(--r-sm);
-  font-size: var(--t-xs);
-  color: var(--ink-muted);
+  font-size: var(--fs-xs);
+  color: var(--c-ink-2);
 }
 
 .chat-badge {
   display: inline-flex;
   align-items: center;
   padding: var(--s-1) var(--s-2);
-  border: 1px solid var(--line-strong);
+  border: var(--rule) solid var(--c-rule-strong);
   border-radius: var(--r-sm);
-  font-size: var(--t-xs);
-  color: var(--ink-muted);
-  background: var(--bg);
+  font-size: var(--fs-xs);
+  color: var(--c-ink-2);
+  background: var(--c-canvas);
 }
 
 .chat-badge[data-tone='warn'] {
-  color: var(--warn);
-  border-color: var(--warn);
+  color: var(--c-warn);
+  background: var(--c-warn-tint);
+  border-color: var(--c-warn);
 }
 
 .chat-badge[data-tone='ok'] {
-  color: var(--ok);
-  border-color: var(--ok);
+  color: var(--c-accent);
+  background: var(--c-accent-tint);
+  border-color: var(--c-accent);
 }
