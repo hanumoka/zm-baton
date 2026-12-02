@@ -68,6 +68,7 @@ class ExportService(
 			"server_installation" to "서버 운영 권한과 초기 설정이다. 조직 업무 내보내기에는 넣지 않고 서버 백업으로 보존한다",
 			"vault_item_versions" to "AES-256-GCM 봉투 암호화된 금고 비밀값 판본과 암호화 DEK다. 내보내지 않고 DB 백업과 분리 보관한 KEK로 복구한다(DEC-0247)",
 			"vault_security_staff_scopes" to "금고 긴급 철회 지정 보안 담당자 권한 범위다. 보안 권한 매핑은 내보내지 않는다(DEC-0247)",
+			"understanding_checks" to "개인별 이해 확인 기록은 본인만 열람하며 조직 관리자나 내보내기에 노출하지 않는다(DEC-0092 4항, DEC-0248)",
 		)
 
 		/** Collection name, table, order. The names are the export's, the tables the database's. */
@@ -142,6 +143,10 @@ class ExportService(
 			Triple("durable_executions", "durable_executions", "created_at, id"),
 			Triple("outbox_events", "outbox_events", "created_at, id"),
 			Triple("chat_messages", "chat_messages", "created_at, id"),
+			// ExplanationCard and unified cognitive/technical/intent debt ledger (V20, DEC-0248).
+			// Personal `understanding_checks` stay excluded in NOT_EXPORTED (DEC-0092 §4).
+			Triple("explanation_cards", "explanation_cards", "created_at, id"),
+			Triple("debt_ledger", "debt_ledger", "created_at, id"),
 			Triple("audit_log", "audit_log", "at, id"),
 		)
 

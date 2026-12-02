@@ -11,7 +11,9 @@ import { usePoll } from '../usePoll';
 import { isBlocked } from '../work/workView';
 import { at, stageLabel, workTitle } from '../workModel';
 import { actionLabel, noteProblem, splitWork, STATE_LABELS, targetHref, workLine } from './meView';
+import { HomeViewSection } from './HomeViewSection';
 import { codeInAddress, DeviceApproval, MyDevices, SignedIn } from './MyAccess';
+import type { HomeViewPref } from '../explanationApi';
 
 type Props = {
   onError: (e: unknown) => void;
@@ -20,6 +22,9 @@ type Props = {
   auth?: AuthState;
   /** Ask the server again who is signed in, after signing out. */
   onAuthChanged?: () => void;
+  /** Option D start-screen preference from /api/me (DEC-0246 §4). */
+  homeViewPref?: HomeViewPref;
+  onHomeViewPrefChanged?: (next: HomeViewPref) => void;
 };
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -30,7 +35,7 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
  * sessions, my own notes and what I did. The notes are mine alone: the organisation's operators do
  * not see them and the export leaves them out (DEC-0103).
  */
-export function Me({ onError, onRead, auth = LOCAL_FALLBACK, onAuthChanged = () => {} }: Props) {
+export function Me({ onError, onRead, auth = LOCAL_FALLBACK, onAuthChanged = () => {}, homeViewPref = 'inbox_debt', onHomeViewPrefChanged }: Props) {
   const [record, setRecord] = useState<ManagerRecord | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
@@ -50,6 +55,7 @@ export function Me({ onError, onRead, auth = LOCAL_FALLBACK, onAuthChanged = () 
   const top = required && code !== null ? <DeviceApproval key={code} code={code} /> : null;
   const access = (
     <>
+      <HomeViewSection key={auth.person?.id} currentPref={homeViewPref} onPrefChanged={onHomeViewPrefChanged} />
       {required && <SignedIn auth={auth} onAuthChanged={onAuthChanged} />}
       {auth.server_admin && <section className="dt-sec"><h2 className="me-h">서버 관리자</h2><a className="btn" href="#server">서버 관리 열기</a></section>}
       <MyDevices

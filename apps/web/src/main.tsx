@@ -15,6 +15,7 @@ import './documents/documents.css';
 import './inbox/inbox.css';
 import './ui/contradictions.css';
 import './review/review.css';
+import './review/explanation.css';
 import './question/question.css';
 import './sessions/sessions.css';
 import './accounts/accounts.css';

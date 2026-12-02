@@ -20,6 +20,7 @@ import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.ResponseStatus
 import org.springframework.web.bind.annotation.RestController
 import tools.jackson.databind.ObjectMapper
+import java.security.MessageDigest
 
 // Documents written and registered in zm-baton (FN-0601, FN-0602): a person registers a document
 // with its one source of truth, changes its own fields with the version they saw, adds versions
@@ -33,6 +34,7 @@ data class DocumentVersionIn(
 	@JsonProperty("body_markdown") val bodyMarkdown: String? = null,
 	@JsonProperty("git_commit_sha") val gitCommitSha: String? = null,
 	val note: String? = null,
+	@JsonProperty("linked_code_refs") val linkedCodeRefs: List<String>? = null,
 )
 
 data class DocumentApprovalIn(
@@ -59,7 +61,7 @@ class DocumentWriteService(
 		const val PATH_MAX = 500
 		const val BRANCH_MAX = 200
 		const val LINKS_MAX = 50
-		val CREATE_FIELDS = setOf("title", "source_of_truth", "project_id", "body_markdown", "note", "git", "work_item_ids", "decision_ids", "visibility")
+		val CREATE_FIELDS = setOf("title", "source_of_truth", "project_id", "body_markdown", "note", "git", "work_item_ids", "decision_ids", "visibility", "linked_code_refs")
 		val UPDATE_FIELDS = setOf("title", "project_id", "git", "work_item_ids", "decision_ids", "visibility")
 		private val COMMIT = Regex("^[0-9a-f]{7,64}$")
 		private val CREDENTIALS = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://[^/]*@")
@@ -95,10 +97,11 @@ class DocumentWriteService(
 		links(id, body, replace = false)
 		audit(actor, "document.registered", id, mapOf("title" to title, "source_of_truth" to source, "path" to git?.first?.get("path")))
 		val note = note(body["note"])
+		val codeRefs = linkedCodeRefs(body["linked_code_refs"])
+		if (source == "git" && body["body_markdown"] != null) throw BadRequestException("a Git document's body stays in Git")
 		when {
-			source == "product" && body["body_markdown"] != null -> insertVersion(id, 1, body(body["body_markdown"]), null, note, actor)
-			source == "git" && git?.second != null -> insertVersion(id, 1, null, git.second, note, actor)
-			source == "git" && body["body_markdown"] != null -> throw BadRequestException("a Git document's body stays in Git")
+			source == "product" && body["body_markdown"] != null -> insertVersion(id, 1, body(body["body_markdown"]), null, note, codeRefs, actor)
+			source == "git" && git?.second != null -> insertVersion(id, 1, null, git.second, note, codeRefs, actor)
 		}
 		return documents.detail(id, null, actor)
 	}
@@ -153,16 +156,17 @@ class DocumentWriteService(
 			throw ConflictException("version ${newest ?: "없음"} is the newest now, not ${input.basedOn ?: "none"}; reload it")
 		}
 		val note = note(input.note)
+		val codeRefs = linkedCodeRefs(input.linkedCodeRefs)
 		if (doc.sourceOfTruth == "git") {
 			if (input.bodyMarkdown != null) throw BadRequestException(DocumentRules.gitReason(doc.gitRef?.get("path") as String?))
 			val commit = commit(input.gitCommitSha) ?: throw BadRequestException("git_commit_sha is required for a Git document")
 			if (commit == doc.latest?.gitCommitSha) throw BadRequestException("the newest version already points at $commit")
-			insertVersion(id, (newest ?: 0) + 1, null, commit, note, actor)
+			insertVersion(id, (newest ?: 0) + 1, null, commit, note, codeRefs, actor)
 		} else {
 			if (input.gitCommitSha != null) throw BadRequestException("a product document's version has a body, not a commit")
 			val text = body(input.bodyMarkdown ?: throw BadRequestException("body_markdown is required"))
 			if (newest != null && text == bodyOf(id, newest)) throw BadRequestException("the body is the same as version $newest")
-			insertVersion(id, (newest ?: 0) + 1, text, null, note, actor)
+			insertVersion(id, (newest ?: 0) + 1, text, null, note, codeRefs, actor)
 		}
 		return documents.detail(id, null, actor)
 	}
@@ -203,16 +207,70 @@ class DocumentWriteService(
 		jdbc.sql("update documents set $assignment where id = :id").param("v", value).param("id", id).update()
 	}
 
-	private fun insertVersion(id: String, number: Int, body: String?, commit: String?, note: String?, actor: String) {
+	private fun insertVersion(
+		id: String,
+		number: Int,
+		body: String?,
+		commit: String?,
+		note: String?,
+		codeRefs: List<String>,
+		actor: String,
+	) {
+		val hashes = body?.let(::sectionHashes) ?: emptyMap()
 		jdbc.sql(
 			"""
-			insert into document_versions (id, doc_id, number, body_markdown, git_commit_sha, note, created_by)
-			values (:vid, :id, :number, :body, :commit, :note, :by)
+			insert into document_versions (
+				id, doc_id, number, body_markdown, git_commit_sha, note, created_by,
+				section_hashes_json, linked_code_refs_json
+			) values (
+				:vid, :id, :number, :body, :commit, :note, :by,
+				cast(:hashes as jsonb), cast(:refs as jsonb)
+			)
 			""".trimIndent(),
 		).param("vid", Ids.documentVersion()).param("id", id).param("number", number).param("body", body).param("commit", commit)
-			.param("note", note).param("by", actor).update()
+			.param("note", note).param("by", actor)
+			.param("hashes", json.writeValueAsString(hashes))
+			.param("refs", json.writeValueAsString(codeRefs)).update()
 		jdbc.sql("update documents set updated_at = now() where id = :id").param("id", id).update()
 		audit(actor, "document.version_added", id, mapOf("number" to number, "commit" to commit, "note" to note))
+	}
+
+	/** Computes stable SHA-256 prefixes per Markdown heading section for drift anchoring (V20). */
+	private fun sectionHashes(markdown: String): Map<String, String> {
+		val sections = linkedMapOf<String, StringBuilder>()
+		var current = "_root"
+		sections[current] = StringBuilder()
+		for (line in markdown.lineSequence()) {
+			val trimmed = line.trim()
+			if (trimmed.startsWith("#")) {
+				val heading = trimmed.trimStart('#').trim()
+				if (heading.isNotEmpty()) {
+					current = heading.take(120)
+					sections.putIfAbsent(current, StringBuilder())
+				}
+			}
+			sections.getValue(current).append(line).append('\n')
+		}
+		val md = MessageDigest.getInstance("SHA-256")
+		return sections.filterValues { it.isNotBlank() }.mapValues { (_, sb) ->
+			md.digest(sb.toString().trim().toByteArray(Charsets.UTF_8))
+				.take(8).joinToString("") { "%02x".format(it) }
+		}
+	}
+
+	private fun linkedCodeRefs(raw: Any?): List<String> {
+		if (raw == null) return emptyList()
+		val list = raw as? List<*> ?: throw BadRequestException("linked_code_refs must be a list")
+		val refs = list.map {
+			val path = (it as? String)?.trim()?.replace('\\', '/')?.ifEmpty { null }
+				?: throw BadRequestException("linked_code_refs must hold relative paths")
+			if (path.length > PATH_MAX || path.startsWith("/") || path.startsWith("~") || DRIVE.containsMatchIn(path) || path.split('/').any { seg -> seg == ".." }) {
+				throw BadRequestException("linked_code_refs must be repository-relative paths")
+			}
+			path
+		}.distinct()
+		if (refs.size > LINKS_MAX) throw BadRequestException("at most $LINKS_MAX linked_code_refs")
+		return refs
 	}
 
 	private fun bodyOf(id: String, number: Int): String? =
@@ -327,18 +385,29 @@ class DocumentWriteController(private val writes: DocumentWriteService, private 
 		return writes.register(body, me.person!!)
 	}
 
-	/** Changes only the document's own fields present in the body; `version` is required. */
+	/** Changes only the document's own fields present in the body; `version` or `If-Match` header is required. */
 	@PatchMapping("/documents/{id}")
 	fun update(
 		@PathVariable id: String,
 		@RequestHeader(HttpHeaders.AUTHORIZATION, required = false) authorization: String?,
+		@RequestHeader(HttpHeaders.IF_MATCH, required = false) ifMatch: String?,
 		@RequestBody patch: Map<String, Any?>,
 	): DocumentDetail {
 		val me = permissions.person(authorization, "change a document")
 		val target = permissions.document(id)
 		permissions.require(me, Act.DOCUMENT_EDIT, target)
 		if ("visibility" in patch) permissions.require(me, Act.SHARE, target)
-		return writes.update(id, patch, me.person!!)
+		val merged = if (ifMatch != null) {
+			val parsed = Regex("\"([0-9]+)\"|([0-9]+)").matchEntire(ifMatch.trim())?.value?.trim('"')?.toLongOrNull()
+				?: throw BadRequestException("If-Match must be a document version number")
+			if ("version" in patch && (patch["version"] as? Number)?.toLong() != parsed) {
+				throw ConflictException("If-Match and body version must match")
+			}
+			patch + ("version" to parsed)
+		} else {
+			patch
+		}
+		return writes.update(id, merged, me.person!!)
 	}
 
 	@PostMapping("/documents/{id}/versions")

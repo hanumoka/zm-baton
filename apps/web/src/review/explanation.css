@@ -1,0 +1,212 @@
+/* ExplanationCard, 2-tier understanding check, debt summary bar and Option D start-screen selector (V20). */
+
+.exp-card {
+  border: var(--rule) solid var(--c-rule);
+  border-radius: var(--r-md);
+  background: var(--c-paper);
+  padding: var(--s-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+}
+
+.exp-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+}
+
+.exp-tier {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--s-0) var(--s-2);
+  border-radius: var(--r-pill);
+  border: var(--rule) solid var(--c-rule-strong);
+  font-size: var(--fs-xs);
+  color: var(--c-ink-2);
+}
+
+.exp-tier.is-critical {
+  border-color: var(--c-block);
+  background: var(--c-block-tint);
+  color: var(--c-block);
+}
+
+.exp-summary {
+  margin: 0;
+  white-space: pre-wrap;
+  font-size: var(--fs-sm);
+  line-height: var(--lh-body);
+  color: var(--c-ink);
+}
+
+.exp-cohorts {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+}
+
+.exp-cohort {
+  border: var(--rule) solid var(--c-rule-soft);
+  border-radius: var(--r-sm);
+  padding: var(--s-2);
+  background: var(--c-canvas);
+}
+
+.exp-cohort-title {
+  font-weight: var(--fw-semi);
+  font-size: var(--fs-sm);
+  color: var(--c-ink);
+}
+
+.exp-cohort-why {
+  margin: var(--s-1) 0;
+  font-size: var(--fs-xs);
+  color: var(--c-ink-2);
+}
+
+.exp-diagram {
+  margin: 0;
+  padding: var(--s-2);
+  border-radius: var(--r-sm);
+  border: var(--rule) solid var(--c-rule);
+  background: var(--c-canvas);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  overflow-x: auto;
+}
+
+.exp-check-box {
+  border-top: var(--rule) solid var(--c-rule);
+  padding-top: var(--s-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+}
+
+.exp-check-box form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s-2);
+}
+
+.exp-tree {
+  margin: var(--s-3) 0;
+}
+
+.exp-tree figcaption {
+  font-weight: var(--fw-semi);
+}
+
+.exp-tree ol {
+  margin: var(--s-1) 0 var(--s-2) var(--s-3);
+  border-inline-start: var(--rule) solid var(--c-rule-strong);
+  padding-inline-start: var(--s-6);
+}
+
+.exp-tree li {
+  padding-block: var(--s-1);
+}
+
+.exp-check-box textarea {
+  width: 100%;
+  min-height: calc(var(--h-ctl) * 2);
+  padding: var(--s-2);
+  border: var(--rule) solid var(--c-rule-strong);
+  border-radius: var(--r-sm);
+  background: var(--c-paper);
+  color: var(--c-ink);
+  font-size: var(--fs-sm);
+  font-family: var(--font-sans);
+}
+
+.exp-check-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-2);
+}
+
+.exp-note-hint {
+  font-size: var(--fs-xs);
+  color: var(--c-ink-2);
+}
+
+main.ib:has(.debt-strip) {
+  grid-template-rows: auto 1fr;
+}
+.debt-strip {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-2);
+  padding: var(--s-2) var(--s-3);
+  border-bottom: var(--rule) solid var(--c-rule);
+  background: var(--c-canvas);
+  font-size: var(--fs-xs);
+  color: var(--c-ink-2);
+}
+
+.debt-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-1);
+  padding: var(--s-0) var(--s-2);
+  border-radius: var(--r-pill);
+  border: var(--rule) solid var(--c-rule-strong);
+  background: var(--c-paper);
+  color: var(--c-ink);
+}
+
+.debt-pill.is-high {
+  border-color: var(--c-block);
+  background: var(--c-block-tint);
+  color: var(--c-block);
+}
+
+.home-pref-list {
+  list-style: none;
+  margin: var(--s-2) 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+}
+
+.home-pref-opt input[type='radio'] {
+  width: auto;
+  flex: none;
+}
+
+.home-pref-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s-2);
+  padding: var(--s-2) var(--s-3);
+  border: var(--rule) solid var(--c-rule);
+  border-radius: var(--r-sm);
+  background: var(--c-paper);
+  cursor: pointer;
+}
+
+.home-pref-opt.is-selected {
+  border-color: var(--c-accent);
+  background: var(--c-accent-tint);
+}
+
+.home-pref-opt strong {
+  display: block;
+  font-size: var(--fs-sm);
+}
+
+.home-pref-opt span {
+  display: block;
+  font-size: var(--fs-xs);
+  color: var(--c-ink-2);
+}

@@ -361,6 +361,46 @@ class PermissionFacts(private val jdbc: JdbcClient) {
 		}
 	}
 
+	/** An ExplanationCard (V20): inherits parent review/work item visibility so cards never widen access. */
+	fun explanationCard(id: String): Target? {
+		data class Row(val orgId: String, val projectId: String?, val workItemId: String?, val reviewItemId: String?, val createdBy: String, val sessionId: String?)
+		val row = jdbc.sql("select org_id, project_id, work_item_id, review_item_id, created_by, agent_session_id from explanation_cards where id = :id")
+			.param("id", id)
+			.query { rs, _ -> Row(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5), rs.getString(6)) }
+			.optional().orElse(null) ?: return null
+		val parents = listOfNotNull(row.reviewItemId?.let { review(it) }, row.workItemId?.let { workItem(it) })
+		return Target(
+			kind = "exp", id = id, orgId = row.orgId, visibility = if (row.sessionId == null) Visibility.ORG else Visibility.PERSONAL, owner = row.createdBy,
+			projects = setOfNotNull(row.projectId),
+			projectTeams = row.projectId?.let { teamsOf(setOf(it)) } ?: emptySet(),
+			missing = "no explanation card $id",
+			requiredParents = parents,
+		)
+	}
+
+	/** A DebtLedger row (V20): org-visible, constrained by its linked source record when present. */
+	fun debtLedger(id: String): Target? {
+		data class Row(val orgId: String, val projectId: String?, val sourceKind: String, val sourceId: String)
+		val row = jdbc.sql("select org_id, project_id, source_kind, source_id from debt_ledger where id = :id")
+			.param("id", id)
+			.query { rs, _ -> Row(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4)) }
+			.optional().orElse(null) ?: return null
+		val parent = when (row.sourceKind) {
+			"rvw" -> review(row.sourceId)
+			"wrk" -> workItem(row.sourceId)
+			"exp" -> explanationCard(row.sourceId)
+			"doc" -> document(row.sourceId)
+			else -> null
+		}
+		return Target(
+			kind = "dbt", id = id, orgId = row.orgId, visibility = Visibility.ORG, owner = ownerOf(row.orgId),
+			projects = setOfNotNull(row.projectId),
+			projectTeams = row.projectId?.let { teamsOf(setOf(it)) } ?: emptySet(),
+			missing = "no debt item $id",
+			requiredParents = listOfNotNull(parent),
+		)
+	}
+
 	private fun orgOfOrNull(personId: String): String? =
 		jdbc.sql("select org_id from memberships where user_id = :p order by created_at, org_id limit 1").param("p", personId)
 			.query(String::class.java).optional().orElse(null)

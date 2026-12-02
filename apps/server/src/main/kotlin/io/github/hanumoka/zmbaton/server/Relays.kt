@@ -95,6 +95,8 @@ data class MeView(
 	@JsonProperty("relay_wait_seconds") val relayWaitSeconds: Int,
 	/** Whether relays are on (ZM_BATON_RELAY=on). It is a server setting; no screen turns it on. */
 	@JsonProperty("relay_enabled") val relayEnabled: Boolean,
+	/** Option D start-screen preference (DEC-0246 §4): `inbox_debt` (default), `chat_bot` or `project_wiki`. */
+	@JsonProperty("home_view_pref") val homeViewPref: String = "inbox_debt",
 )
 
 data class FocusIn(val on: Boolean)
@@ -339,11 +341,11 @@ class RelayService(
 	}
 
 	fun me(person: String): MeView =
-		jdbc.sql("select focus_on, focus_changed_at, coalesce(first_screen_visible_until > now(), false) from users where id = :user")
+		jdbc.sql("select focus_on, focus_changed_at, coalesce(first_screen_visible_until > now(), false), home_view_pref from users where id = :user")
 			.param("user", person).query { rs, _ ->
 				MeView(
 					person, rs.getBoolean(1), rs.getObject(2, OffsetDateTime::class.java), rs.getBoolean(3), waitSeconds(facts.orgOf(person)),
-					relaySwitch.enabled,
+					relaySwitch.enabled, rs.getString(4) ?: "inbox_debt",
 				)
 			}.single()
 

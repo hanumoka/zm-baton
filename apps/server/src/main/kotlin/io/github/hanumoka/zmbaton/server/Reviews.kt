@@ -1,6 +1,8 @@
 package io.github.hanumoka.zmbaton.server
 
 import com.fasterxml.jackson.annotation.JsonProperty
+import io.github.hanumoka.zmbaton.server.explanation.DebtLedgerService
+import io.github.hanumoka.zmbaton.server.explanation.ExplanationService
 import io.github.hanumoka.zmbaton.server.permission.Act
 import io.github.hanumoka.zmbaton.server.permission.ActorKind
 import io.github.hanumoka.zmbaton.server.permission.Actor
@@ -128,6 +130,8 @@ class ReviewService(
 	private val settings: ReviewSettingsService,
 	private val approvals: ApprovalService,
 	private val sessions: SessionService,
+	private val debtLedger: DebtLedgerService,
+	private val explanations: ExplanationService,
 	transactions: PlatformTransactionManager,
 ) {
 	companion object {
@@ -274,7 +278,7 @@ class ReviewService(
 			""".trimIndent(),
 		).param("id", id).param("org", run.orgId).param("project", run.projectId).param("wid", run.workItemId)
 			.param("run", runId).param("user", run.responsible).param("tkind", targetKind).param("tref", targetRef)
-			.param("reason", req.reason).param("by", req.raisedBy).param("evidence", json.writeValueAsString(req.evidence)).update()
+			.param("reason", req.reason).param("by", req.raisedBy).param("evidence", json.writeValueAsString(req.evidence + ("files" to files.take(EVIDENCE_FILES_MAX)))).update()
 		@Suppress("UNCHECKED_CAST")
 		val caught = (req.evidence["matches"] as? List<Map<String, Any?>>).orEmpty().flatMap { strings(it["files"]) }.distinct()
 		val sample = req.reason == "sample"
@@ -299,6 +303,7 @@ class ReviewService(
 			.param("detail", json.writeValueAsString(detail)).param("notify", if (sample) "digest" else "immediate").update()
 		val raised = mapOf("review_id" to id, "reason" to req.reason, "run_id" to runId, "work_item_id" to run.workItemId,
 			"target_kind" to targetKind, "target_ref" to targetRef)
+		explanations.createForSubmission(id, run.projectId, run.title)
 		sessions.audit("system", runId, "review.raised", "rvw", id, raised)
 		// The work item's history says who must look at its result (the run is the actor, as for its moves).
 		sessions.audit("system", runId, "review.raised", "wrk", run.workItemId, raised)
@@ -314,6 +319,8 @@ class ReviewService(
 			val by = created.firstOrNull { it.first == reason }?.second ?: created.firstOrNull()?.second
 			jdbc.sql("update review_items set state = 'superseded', superseded_by = :by where id = :id").param("by", by).param("id", id).update()
 			closeInbox(id)
+			jdbc.sql("select org_id from review_items where id = :id").param("id", id).query(String::class.java).optional().orElse(null)
+				?.let { orgId -> debtLedger.resolveBySource(orgId, "rvw", id, runId, "cognitive") }
 			refreshState(oldRun)
 			sessions.audit("system", runId, "review.superseded", "rvw", id, mapOf("by" to by, "run_id" to runId))
 		}
@@ -398,6 +405,8 @@ class ReviewService(
 			""".trimIndent(),
 		).param("state", verdict).param("by", actorId).param("note", note).param("proposal", proposal).param("id", reviewId).update()
 		closeInbox(reviewId)
+		jdbc.sql("select org_id from review_items where id = :id").param("id", reviewId).query(String::class.java).optional().orElse(null)
+			?.let { orgId -> debtLedger.resolveBySource(orgId, "rvw", reviewId, actorId, "cognitive") }
 		val approval = approvals.record("review_item", reviewId, 1, actorId, verdict, note, "$targetKind:$targetRef")
 		runId?.let { refreshState(it) }
 
