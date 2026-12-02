@@ -30,7 +30,7 @@ export type Find = {
  * screen's name and Enter opens it. On a screen that finds, plain words find on that screen and
  * a leading `>` (or a screen's exact name) opens another screen.
  */
-export function CommandBar({ onGo, find }: { onGo: (id: ScreenId) => void; find?: Find }) {
+export function CommandBar({ onGo, find, allowAde = false }: { onGo: (id: ScreenId) => void; find?: Find; allowAde?: boolean }) {
   const [local, setLocal] = useState('');
   const q = find ? find.value : local;
   const setQ = find ? find.onChange : setLocal;
@@ -48,7 +48,7 @@ export function CommandBar({ onGo, find }: { onGo: (id: ScreenId) => void; find?
   }, []);
 
   const typed = q.trim() !== '';
-  const target = typed ? commandTarget(q, find !== undefined) : null;
+  const target = typed ? commandTarget(q, find !== undefined, allowAde) : null;
   const finding = find !== undefined && typed && !isCommand(q) && target === null;
   const status = !typed
     ? ''

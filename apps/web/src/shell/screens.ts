@@ -6,7 +6,7 @@ import type { IconName } from '../icons/Icon';
  * address (#inbox, #work, ...) so a reload stays on the same screen.
  */
 
-export type ScreenId = 'inbox' | 'chat' | 'sessions' | 'work' | 'decisions' | 'documents' | 'risk' | 'runs' | 'me' | 'org' | 'accounts' | 'vault' | 'gateway' | 'audit' | 'kit' | 'server';
+export type ScreenId = 'inbox' | 'chat' | 'sessions' | 'work' | 'decisions' | 'documents' | 'risk' | 'runs' | 'ade' | 'me' | 'org' | 'accounts' | 'vault' | 'gateway' | 'audit' | 'kit' | 'server';
 
 export type Screen = {
   id: ScreenId;
@@ -16,8 +16,10 @@ export type Screen = {
   icon: IconName;
   /** Other names the command line accepts. */
   aliases: string[];
-  /** False for screens opened only by address, like the design kit. */
+  /** False for screens opened only by address or behind a role gate, like the design kit or ADE. */
   inNav: boolean;
+  /** Optional role gate tag (DEC-0093 §3): never exposed in the shared default navigation. */
+  roleGated?: 'ade';
   /** What a count next to the name means, for the tooltip and screen readers. */
   countLabel?: (n: number) => string;
 };
@@ -46,6 +48,8 @@ export const SCREENS: Screen[] = [
   { id: 'gateway', label: '게이트웨이', short: '게이트', icon: 'ai', aliases: ['LLM', '검색', '모델', 'gateway', 'search'], inNav: true },
   // The icon set is at its 30-icon limit (DESIGN.md 「정한 것 넷」 2), so the audit log borrows the settings mark of its place.
   { id: 'audit', label: '감사 기록', short: '감사', icon: 'settings', aliases: ['감사', '보존', '내보내기', 'audit', 'export'], inNav: true },
+  // Role-gated developer workspace (DEC-0093 §3, DEC-0249): omitted from shared default nav (`inNav: false`).
+  { id: 'ade', label: '개발 워크스페이스', short: 'ADE', icon: 'git-file', aliases: ['ade', '워크스페이스', 'worktree'], inNav: false, roleGated: 'ade' },
   { id: 'kit', label: '디자인 키트', short: '키트', icon: 'doc', aliases: [], inNav: false },
   { id: 'server', label: '서버 관리', short: '서버', icon: 'settings', aliases: [], inNav: false },
 ];
@@ -85,15 +89,19 @@ export function screenFromHash(hash: string): ScreenId {
 const norm = (s: string) => s.replace(/\s+/g, '').toLowerCase();
 const names = (s: Screen) => [s.label, s.short, ...s.aliases].map(norm);
 
+function offeredScreens(allowAde = false): Screen[] {
+  return SCREENS.filter((s) => s.inNav || (allowAde && s.roleGated === 'ade'));
+}
+
 /**
  * The screen a command-line query names: an exact name first, then a name that starts with the
  * query, then one that contains it. A leading `>` (the command mark) is ignored. Screens opened
- * only by address are not offered.
+ * only by address are not offered, and role-gated screens require explicit permission.
  */
-export function matchScreen(query: string): Screen | null {
+export function matchScreen(query: string, allowAde = false): Screen | null {
   const q = norm(query.replace(/^\s*>/, ''));
   if (q === '') return null;
-  const offered = SCREENS.filter((s) => s.inNav);
+  const offered = offeredScreens(allowAde);
   return (
     offered.find((s) => names(s).includes(q)) ??
     offered.find((s) => names(s).some((n) => n.startsWith(q))) ??
@@ -103,10 +111,10 @@ export function matchScreen(query: string): Screen | null {
 }
 
 /** The screen whose name is exactly the query, ignoring spaces and case; used while the line also finds. */
-export function exactScreen(query: string): Screen | null {
+export function exactScreen(query: string, allowAde = false): Screen | null {
   const q = norm(query);
   if (q === '') return null;
-  return SCREENS.find((s) => s.inNav && names(s).includes(q)) ?? null;
+  return offeredScreens(allowAde).find((s) => names(s).includes(q)) ?? null;
 }
 
 /** A leading `>` marks a command (a screen to open), not words to find. */
@@ -117,7 +125,7 @@ export const isCommand = (query: string) => /^\s*>/.test(query);
  * screen that finds, plain words are a search, so only an exact screen name or a `>` command
  * opens a screen; 「세」 should find work about sessions, not jump to 「세션 현황」.
  */
-export function commandTarget(query: string, finding: boolean): Screen | null {
-  if (!finding || isCommand(query)) return matchScreen(query);
-  return exactScreen(query);
+export function commandTarget(query: string, finding: boolean, allowAde = false): Screen | null {
+  if (!finding || isCommand(query)) return matchScreen(query, allowAde);
+  return exactScreen(query, allowAde);
 }

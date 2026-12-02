@@ -11,16 +11,18 @@ type Props = {
   onAskPermission: () => void;
   focus?: boolean | null;
   onToggleFocus?: () => void;
+  /** Role-gated developer ADE screen (DEC-0093 §3); omitted for non-developer roles. */
+  showAde?: boolean;
 };
 
 /**
  * The bottom tab bar that stands in for the sidebar on narrow screens (DESIGN.md 「화면 배치」 6):
  * four screens and 「더 보기」, which opens a sheet with the rest. CSS shows it only there.
  */
-export function TabBar({ current, counts, permission, onAskPermission, focus = null, onToggleFocus = () => {} }: Props) {
+export function TabBar({ current, counts, permission, onAskPermission, focus = null, onToggleFocus = () => {}, showAde = false }: Props) {
   const [more, setMore] = useState(false);
   const moreButton = useRef<HTMLButtonElement>(null);
-  const rest = [...NAV_GROUPS.flatMap((g) => g.items), ...FOOT_ITEMS].filter((id) => !TAB_ITEMS.includes(id));
+  const rest = [...NAV_GROUPS.flatMap((g) => g.items), ...(showAde ? (['ade'] as ScreenId[]) : []), ...FOOT_ITEMS].filter((id) => !TAB_ITEMS.includes(id));
   const inMore = !TAB_ITEMS.includes(current);
   const closeMore = () => {
     setMore(false);

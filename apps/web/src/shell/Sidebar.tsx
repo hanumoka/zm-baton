@@ -16,6 +16,8 @@ type Props = {
   /** Focus mode; null until the server said. */
   focus?: boolean | null;
   onToggleFocus?: () => void;
+  /** Role-gated developer ADE screen (DEC-0093 §3); omitted for non-developer roles. */
+  showAde?: boolean;
 };
 
 /**
@@ -23,7 +25,7 @@ type Props = {
  * The current screen is marked by a light background and bold letters only. Folded, it shows
  * icons with a name tooltip on hover and on keyboard focus; the names stay for screen readers.
  */
-export function Sidebar({ current, counts, open, onToggle, permission, onAskPermission, focus = null, onToggleFocus = () => {} }: Props) {
+export function Sidebar({ current, counts, open, onToggle, permission, onAskPermission, focus = null, onToggleFocus = () => {}, showAde = false }: Props) {
   const rail = !open;
   const titled = NAV_GROUPS.length > 1 && !rail;
   return (
@@ -44,6 +46,11 @@ export function Sidebar({ current, counts, open, onToggle, permission, onAskPerm
                   <NavItem id={id} count={counts[id] ?? 0} current={id === current} rail={rail} />
                 </li>
               ))}
+              {showAde && g.id === 'screens' && (
+                <li key="ade">
+                  <NavItem id="ade" count={0} current={current === 'ade'} rail={rail} />
+                </li>
+              )}
             </ul>
           </div>
         ))}

@@ -47,6 +47,8 @@ const usage = `zm-baton — connects AI sessions you open yourself to the zm-bat
                                                run the work handed to this device, each run in
                                                its own worktree and branch; Ctrl+C stops;
                                                --server-worker requires a bounded API-key account
+  zm-baton ade serve [--addr 127.0.0.1:18082]  start the local embedded ADE daemon (ConPTY/PTY,
+                                               Git worktrees, diff) with owner-only token auth
   zm-baton status                              show this device's connection
   zm-baton hook <event>                        called by executor hooks; not for people
 
@@ -79,6 +81,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return report(stderr, repoCmd(args[1:], stdout))
 	case "agent":
 		return agentCmd(args[1:], stderr)
+	case "ade":
+		return report(stderr, adeCmd(args[1:], stdout, stderr))
 	case "status":
 		return report(stderr, status(stdout))
 	case "help", "-h", "--help":
