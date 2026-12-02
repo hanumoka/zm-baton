@@ -43,6 +43,11 @@ class RecordVisibility(private val jdbc: JdbcClient, private val facts: Permissi
 					"vlt" -> seeVault(id)
 					"var" -> parent("vault_access_requests", "vault_item_id", id)
 					"lep" -> see(facts.llmEndpoint(id))
+					"chn" -> see(facts.chatChannel(id))
+					"bot" -> see(facts.botProfile(id))
+					"dex" -> see(facts.durableExecution(id))
+					"msg" -> parent("chat_messages", "channel_id", id)
+					"bsn" -> parent("bot_sessions", "channel_id", id)
 					"dvr" -> parent("document_versions", "doc_id", id)
 					"dlg" -> parent("delegations", "work_item_id", id)
 					"inp" -> parent("run_inputs", "run_id", id)
@@ -80,7 +85,11 @@ class RecordVisibility(private val jdbc: JdbcClient, private val facts: Permissi
 	}
 
 	companion object {
-		private val KINDS = setOf("wrk", "dcs", "doc", "qst", "rvw", "run", "mnt", "vlt", "var", "lep", "dvr", "dlg", "inp", "apv", "mck", "ntc")
+		private val KINDS = setOf(
+			"wrk", "dcs", "doc", "qst", "rvw", "run", "mnt", "vlt", "var", "lep",
+			"chn", "bot", "dex", "msg", "bsn",
+			"dvr", "dlg", "inp", "apv", "mck", "ntc",
+		)
 		// Values such as run_snapshot and doc_contradiction are enum values, not references.
 		private val ID = Regex("^[a-z]{3}_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 	}

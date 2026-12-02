@@ -134,6 +134,14 @@ class ExportService(
 			Triple("llm_endpoints", "llm_endpoints", "created_at, id"),
 			Triple("llm_usage_events", "llm_usage_events", "created_at, id"),
 			Triple("search_providers", "search_providers", "created_at, id"),
+			// Always-on shared master bot, 1-channel chat & PG durable execution state machine (V19, DEC-0247).
+			// Personal solo_bot channels and personal bot profiles stay hidden from other users via ExportScope.
+			Triple("chat_channels", "chat_channels", "created_at, id"),
+			Triple("bot_profiles", "bot_profiles", "created_at, id"),
+			Triple("bot_sessions", "bot_sessions", "created_at, id"),
+			Triple("durable_executions", "durable_executions", "created_at, id"),
+			Triple("outbox_events", "outbox_events", "created_at, id"),
+			Triple("chat_messages", "chat_messages", "created_at, id"),
 			Triple("audit_log", "audit_log", "at, id"),
 		)
 

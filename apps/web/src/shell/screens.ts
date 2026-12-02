@@ -6,7 +6,7 @@ import type { IconName } from '../icons/Icon';
  * address (#inbox, #work, ...) so a reload stays on the same screen.
  */
 
-export type ScreenId = 'inbox' | 'sessions' | 'work' | 'decisions' | 'documents' | 'risk' | 'runs' | 'me' | 'org' | 'accounts' | 'vault' | 'gateway' | 'audit' | 'kit' | 'server';
+export type ScreenId = 'inbox' | 'chat' | 'sessions' | 'work' | 'decisions' | 'documents' | 'risk' | 'runs' | 'me' | 'org' | 'accounts' | 'vault' | 'gateway' | 'audit' | 'kit' | 'server';
 
 export type Screen = {
   id: ScreenId;
@@ -24,6 +24,7 @@ export type Screen = {
 
 export const SCREENS: Screen[] = [
   { id: 'inbox', label: '나를 기다리는 것', short: '기다림', icon: 'inbox', aliases: ['기다림', 'inbox'], inNav: true, countLabel: (n) => `${n}건` },
+  { id: 'chat', label: '공용 봇', short: '봇', icon: 'ai', aliases: ['대화', '봇', '마스터', 'chat', 'bot'], inNav: true },
   {
     id: 'sessions',
     label: '세션 현황',
@@ -54,7 +55,7 @@ export const SCREENS: Screen[] = [
  * here (DESIGN.md 「화면 배치」 1) and the sidebar draws group names once there is more than one.
  */
 export const NAV_GROUPS: { id: string; label: string; items: ScreenId[] }[] = [
-  { id: 'screens', label: '화면', items: ['inbox', 'sessions', 'work', 'decisions', 'documents', 'risk', 'runs'] },
+  { id: 'screens', label: '화면', items: ['inbox', 'chat', 'sessions', 'work', 'decisions', 'documents', 'risk', 'runs'] },
 ];
 
 /**

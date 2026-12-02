@@ -146,7 +146,8 @@ class PermissionRulesTests {
 			assertEquals("사람 검토 요청은 사람만 승인하거나 반려한다. AI는 닫을 수 없다", review.reason)
 			for (act in listOf(Act.DECISION_APPROVE, Act.DOCUMENT_APPROVE, Act.RELAY_ANSWER, Act.NOTICE_JUDGE, Act.SETTINGS,
 				Act.ACCOUNTS, Act.ORG_MANAGE, Act.LOGIN_MANAGE, Act.ADMIN_MANAGE, Act.VAULT_ORG_MANAGE,
-				Act.VAULT_PERSONAL_MANAGE, Act.VAULT_REVOKE, Act.GATEWAY_MANAGE, Act.AUDIT_READ, Act.EXPORT)) {
+				Act.VAULT_PERSONAL_MANAGE, Act.VAULT_REVOKE, Act.GATEWAY_MANAGE, Act.BOT_ORG_MANAGE,
+				Act.BOT_APPROVAL_DECIDE, Act.AUDIT_READ, Act.EXPORT)) {
 				assertFalse(PermissionRules.check(ai, act, work(Visibility.ORG, owner = "usr_owner")).allowed, "${kind.name} ${act.name}")
 			}
 			assertTrue(PermissionRules.check(ai, Act.READ, work(Visibility.ORG)).allowed, "${kind.name} still reads what its person may")

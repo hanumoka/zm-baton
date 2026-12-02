@@ -60,6 +60,21 @@ class ExportScope(private val jdbc: JdbcClient, private val facts: PermissionFac
 			val target = facts.llmEndpoint(id)
 			if (target == null || !PermissionRules.canSee(actor, target)) hidden += id
 		}
+		for (row in tables["chat_channels"].orEmpty()) {
+			val id = row["id"] as String
+			val target = facts.chatChannel(id)
+			if (target == null || !PermissionRules.canSee(actor, target)) hidden += id
+		}
+		for (row in tables["bot_profiles"].orEmpty()) {
+			val id = row["id"] as String
+			val target = facts.botProfile(id)
+			if (target == null || !PermissionRules.canSee(actor, target)) hidden += id
+		}
+		for (row in tables["durable_executions"].orEmpty()) {
+			val id = row["id"] as String
+			val target = facts.durableExecution(id)
+			if (target == null || !PermissionRules.canSee(actor, target)) hidden += id
+		}
 
 		for ((table, rows) in tables) for (row in rows) {
 			if (foreignOrPersonal(table, row)) (row["id"] as? String)?.let(hidden::add)
