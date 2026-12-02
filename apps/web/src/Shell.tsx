@@ -25,6 +25,7 @@ import { usePoll } from './usePoll';
 import { Work } from './work/Work';
 import { ServerManagement } from './server/ServerManagement';
 import { Vault } from './vault/Vault';
+import { Gateway } from './gateway/Gateway';
 
 const currentHash = () => (typeof window === 'undefined' ? '' : window.location.hash);
 
@@ -84,6 +85,7 @@ export function Shell({ auth = LOCAL_FALLBACK, onAuthChanged = () => {} }: { aut
       if (next !== 'risk') cleared('risk');
       if (next !== 'accounts') cleared('accounts');
       if (next !== 'vault') cleared('vault');
+      if (next !== 'gateway') cleared('gateway');
       if (next !== 'me') cleared('me');
       if (next !== 'org') cleared('org');
       if (next !== 'audit') cleared('audit');
@@ -306,6 +308,7 @@ export function Shell({ auth = LOCAL_FALLBACK, onAuthChanged = () => {} }: { aut
           {screen === 'org' && <Org onError={failed('org')} onRead={() => cleared('org')} />}
           {screen === 'accounts' && <Accounts onError={failed('accounts')} onRead={() => cleared('accounts')} />}
           {screen === 'vault' && <Vault onError={failed('vault')} onRead={() => cleared('vault')} />}
+          {screen === 'gateway' && <Gateway onError={failed('gateway')} onRead={() => cleared('gateway')} />}
           {screen === 'audit' && <Audit onError={failed('audit')} onRead={() => cleared('audit')} chipHost={chipHost} />}
           {screen === 'runs' && <RunTest />}
           {screen === 'kit' && <Kit />}

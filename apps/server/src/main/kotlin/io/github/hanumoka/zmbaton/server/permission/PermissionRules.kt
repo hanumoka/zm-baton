@@ -138,6 +138,9 @@ enum class Act(
 	VAULT_ORG_MANAGE("vault.org.manage", "조직 금고 관리", relation = Relation.SELF, personOnly = true),
 	VAULT_PERSONAL_MANAGE("vault.personal.manage", "개인 금고 관리", relation = Relation.SELF, personOnly = true),
 	VAULT_REVOKE("vault.revoke", "금고 긴급 철회", relation = Relation.INVOLVED, personOnly = true),
+	// Built-in LLM & search gateway (DEC-0247): org endpoints/CIDR allowlists/search providers are owner-only.
+	GATEWAY_MANAGE("gateway.manage", "LLM·검색 게이트웨이 관리", relation = Relation.SELF, personOnly = true),
+	GATEWAY_INVOKE("gateway.invoke", "LLM·검색 게이트웨이 호출"),
 	AUDIT_READ("audit.read", "감사 기록 보기", setOf(Role.OPERATOR), personOnly = true),
 	EXPORT("export", "내보내기", setOf(Role.OPERATOR), personOnly = true),
 	IMPORT("import", "zm-docs 가져오기", setOf(Role.OPERATOR)),

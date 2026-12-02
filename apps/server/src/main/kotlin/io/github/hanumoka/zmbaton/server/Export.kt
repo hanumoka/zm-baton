@@ -129,6 +129,11 @@ class ExportService(
 			// Built-in vault metadata and reveal/revoke audit ledger (DEC-0247). Never holds secrets or DEKs.
 			Triple("vault_items", "vault_items", "created_at, id"),
 			Triple("vault_access_requests", "vault_access_requests", "created_at, id"),
+			// Built-in LLM & lightweight web search gateway configuration and usage accounting (V18, DEC-0247).
+			// Endpoints and search providers hold only `vault_item_id` references, never raw API keys.
+			Triple("llm_endpoints", "llm_endpoints", "created_at, id"),
+			Triple("llm_usage_events", "llm_usage_events", "created_at, id"),
+			Triple("search_providers", "search_providers", "created_at, id"),
 			Triple("audit_log", "audit_log", "at, id"),
 		)
 

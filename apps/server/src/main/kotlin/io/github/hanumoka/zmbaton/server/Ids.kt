@@ -85,6 +85,13 @@ object Ids {
 
 	fun vaultAccessRequest(): String = "var_" + uuidV7()
 
+	/** LLM & lightweight search gateway records (V18, DEC-0247). */
+	fun llmEndpoint(): String = "lep_" + uuidV7()
+
+	fun llmUsageEvent(): String = "lus_" + uuidV7()
+
+	fun searchProvider(): String = "spr_" + uuidV7()
+
 	/** RFC 9562 UUIDv7: 48-bit Unix milliseconds, version 7, variant 10, the rest random. */
 	fun uuidV7(nowMillis: Long = System.currentTimeMillis()): UUID {
 		val randomBits = ByteArray(10).also(random::nextBytes)
