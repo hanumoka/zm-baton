@@ -12,7 +12,8 @@
 | 차수 | 검토 커밋 | 세션 번호 | 영수증(`is_error` / `models` / `permission_denials` / `git status`) | 판정 |
 |---|---|---|---|---|
 | 1차 | `9332084` | `6d69ddda-6936-4194-b792-1a9b33375378` | `false` / `['claude-opus-5-5']` / `0` / clean | 수정 후 재검토 (막음 3건: B-1 `gofmt`/`go vet`, B-2 WS UTF-8 Text 프레임, B-3 Vite Origin `15173`) |
-| 2차(최종) | `c2a1ca8` | `3c661084-04bd-4bc6-8ab7-f1f0ad5775f5` | `false` / `['claude-opus-5-5']` / `0` / clean | **병합 가능(기술 판정)** (잔여 막음 0건) |
+| 2차 | `c2a1ca8` | `3c661084-04bd-4bc6-8ab7-f1f0ad5775f5` | `false` / `['claude-opus-5-5']` / `0` / clean | **병합 가능(기술 판정)** (잔여 막음 0건) |
+| 3차(최종) | `05783e3` | `8bb6e21c-e01a-4952-8b8a-475e99c958cb` | `false` / `['claude-opus-5-5']` / `0` / clean | **병합 가능(기술 판정)** (`pty_windows.go` `STARTF_USESTDHANDLES` 실 Windows CI 수정 + `hardening-backlog.md` 검증, 잔여 막음 0건) |
 
 ---
 
@@ -67,6 +68,6 @@
 
 ## 확인하지 못한 것
 
-- 독립 검토 세션은 읽기 전용 도구(`Read`·`Grep`·`Glob`)만 사용했으며 빌드·시험·`gofmt`·`go vet`은 작성 세션 실측을 인용했다.
-- 실제 Windows 런타임 ConPTY·`icacls` 동작은 PR GitHub Actions `agent (windows-latest)` CI에서 최종 확인한다.
+- 독립 검토 세션은 읽기 전용 도구(`Read`·`Grep`·`Glob`)만 사용했으며 빌드·시험·`gofmt`·`go vet`은 작성 세션 실측과 GitHub Actions CI 결과를 인용했다.
+- 실 Windows 런타임 ConPTY·`icacls` 동작은 커밋 `05783e3`의 GitHub Actions `agent (Go, windows-latest)` CI(3m14s, job `143254791024`)에서 `TestPTYWebSocketStreamingAndRelaySync`·`TestEnsureSessionTokenPermissions` 포함 전 시험 통과를 확인했다.
 - macOS PTY는 현재 파이프 대체 경로로 동작하며 대화형 TUI는 미지원이다.
