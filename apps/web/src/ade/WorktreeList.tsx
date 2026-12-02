@@ -33,6 +33,7 @@ export function WorktreeList({
   const [branch, setBranch] = useState('');
   const [baseRef, setBaseRef] = useState('');
   const [creating, setCreating] = useState(false);
+  const [confirmRemovePath, setConfirmRemovePath] = useState<string | null>(null);
 
   async function submitCreate(e: FormEvent) {
     e.preventDefault();
@@ -96,17 +97,44 @@ export function WorktreeList({
                   </button>
                   <div className="ade-wt-actions">
                     <span className="ade-badge">{wt.is_main ? '메인 체크아웃' : '작업 Worktree'}</span>
-                    {!wt.is_main && (
+                    {!wt.is_main && confirmRemovePath !== wt.path && (
                       <button
                         type="button"
                         className="btn sm"
                         disabled={busy}
-                        onClick={() => void onRemoveWorktree(wt.path)}
+                        onClick={() => setConfirmRemovePath(wt.path)}
                       >
                         삭제
                       </button>
                     )}
                   </div>
+                  {!wt.is_main && confirmRemovePath === wt.path && (
+                    <div className="ade-inline-form" role="region" aria-label="Worktree 삭제 확인">
+                      <span className="ade-wt-meta">
+                        이 Worktree 폴더와 안의 ignore 파일(.env 등)이 함께 지워진다. 계속할까?
+                      </span>
+                      <div className="ade-status-row">
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={busy}
+                          onClick={() => {
+                            setConfirmRemovePath(null);
+                            void onRemoveWorktree(wt.path);
+                          }}
+                        >
+                          정말 삭제
+                        </button>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => setConfirmRemovePath(null)}
+                        >
+                          취소
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </li>
               );
             })}

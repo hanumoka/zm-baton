@@ -71,18 +71,28 @@ export function TerminalPane({
       const subproto = buildAdeWsSubprotocol(cfg.token);
       setWsState('connecting');
       socket = new WebSocket(url, [subproto]);
+      socket.binaryType = 'arraybuffer';
     } catch {
       setWsState('closed');
       return;
     }
     wsRef.current = socket;
+    const decoder = new TextDecoder('utf-8');
 
     socket.onopen = () => {
       if (alive) setWsState('open');
     };
     socket.onmessage = (ev) => {
-      if (!alive || typeof ev.data !== 'string') return;
-      const chunk = ev.data;
+      if (!alive) return;
+      let chunk = '';
+      if (ev.data instanceof ArrayBuffer) {
+        chunk = decoder.decode(new Uint8Array(ev.data), { stream: true });
+      } else if (typeof ev.data === 'string') {
+        chunk = ev.data;
+      } else {
+        return;
+      }
+      if (!chunk) return;
       setOutputs((prev) => {
         const next = (prev[active.id] ?? '') + chunk;
         const clipped = next.length > MAX_OUTPUT_CHARS ? next.slice(next.length - MAX_OUTPUT_CHARS) : next;

@@ -14,14 +14,14 @@ import (
 )
 
 const (
-	wsGUID               = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	wsSubprotocolPrefix  = "zm-baton-ade."
-	wsOpcodeText         = 1
-	wsOpcodeBinary       = 2
-	wsOpcodeClose        = 8
-	wsOpcodePing         = 9
-	wsOpcodePong         = 10
-	wsMaxPayloadBytes    = 256 << 10
+	wsGUID              = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	wsSubprotocolPrefix = "zm-baton-ade."
+	wsOpcodeText        = 1
+	wsOpcodeBinary      = 2
+	wsOpcodeClose       = 8
+	wsOpcodePing        = 9
+	wsOpcodePong        = 10
+	wsMaxPayloadBytes   = 256 << 10
 )
 
 // wsConn is a minimal, mutex-protected RFC 6455 WebSocket connection using only Go stdlib.

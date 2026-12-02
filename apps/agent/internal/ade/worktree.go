@@ -18,15 +18,15 @@ import (
 // WorktreeInfo represents one live Git worktree parsed from `git worktree list --porcelain`.
 // Never cached in a separate DB: every read reflects external terminal & ADE changes immediately.
 type WorktreeInfo struct {
-	Path       string `json:"path"`
-	Head       string `json:"head"`
-	Branch     string `json:"branch"`
-	Detached   bool   `json:"detached"`
-	Bare       bool   `json:"bare"`
-	Locked     bool   `json:"locked"`
-	IsMain     bool   `json:"is_main"`
-	RepoKey    string `json:"repo_key"`
-	RepoName   string `json:"repo_name"`
+	Path     string `json:"path"`
+	Head     string `json:"head"`
+	Branch   string `json:"branch"`
+	Detached bool   `json:"detached"`
+	Bare     bool   `json:"bare"`
+	Locked   bool   `json:"locked"`
+	IsMain   bool   `json:"is_main"`
+	RepoKey  string `json:"repo_key"`
+	RepoName string `json:"repo_name"`
 }
 
 var safeSlugRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)

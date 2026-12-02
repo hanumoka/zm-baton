@@ -61,8 +61,14 @@ export function Ade({ allowed, rolesLoading = false, onError, onRead }: Props) {
   );
 
   const refreshWorkspace = useCallback(
-    async (cfg: { baseUrl: string; token: string }, preferredRepo?: string, preferredWorktree?: string, preferredFile?: string) => {
-      setBusy(true);
+    async (
+      cfg: { baseUrl: string; token: string },
+      preferredRepo?: string,
+      preferredWorktree?: string,
+      preferredFile?: string,
+      silent = false,
+    ) => {
+      if (!silent) setBusy(true);
       try {
         const [h, repoList, termList] = await Promise.all([
           adeApi.health(cfg),
@@ -106,7 +112,7 @@ export function Ade({ allowed, rolesLoading = false, onError, onRead }: Props) {
         setHealth(null);
         reportError(e);
       } finally {
-        setBusy(false);
+        if (!silent) setBusy(false);
       }
     },
     [onRead, reportError],
@@ -117,10 +123,10 @@ export function Ade({ allowed, rolesLoading = false, onError, onRead }: Props) {
 
   useEffect(() => {
     if (!allowed || !connectedCfg) return;
-    void refreshWorkspace(connectedCfg, selectionRef.current.repo, selectionRef.current.worktree, selectionRef.current.file);
-    // Keep external terminal worktree changes reflected on a gentle 5s cadence (A/B Rule 2).
+    void refreshWorkspace(connectedCfg, selectionRef.current.repo, selectionRef.current.worktree, selectionRef.current.file, false);
+    // Keep external terminal worktree changes reflected on a gentle 5s cadence without locking buttons (A/B Rule 2).
     const id = setInterval(() => {
-      void refreshWorkspace(connectedCfg, selectionRef.current.repo, selectionRef.current.worktree, selectionRef.current.file);
+      void refreshWorkspace(connectedCfg, selectionRef.current.repo, selectionRef.current.worktree, selectionRef.current.file, true);
     }, 5000);
     return () => clearInterval(id);
   }, [allowed, connectedCfg, refreshWorkspace]);
@@ -140,7 +146,7 @@ export function Ade({ allowed, rolesLoading = false, onError, onRead }: Props) {
       <main className="ade-page">
         <EmptyState kind="empty" title="개발·운영 역할 전용 화면이다">
           비개발 직군 화면을 복잡하게 만들지 않기 위해(DEC-0093 §3) 내장 개발 워크스페이스는
-          <code>assignee</code> 또는 <code>operator</code> 역할을 가진 구성원에게만 열린다.
+          <code>assignee</code>, <code>operator</code> 또는 <code>master_admin</code> 역할을 가진 구성원에게만 열린다.
         </EmptyState>
       </main>
     );
@@ -282,7 +288,7 @@ export function Ade({ allowed, rolesLoading = false, onError, onRead }: Props) {
           </p>
         </div>
         <div className="ade-status-row">
-          <span className={connected ? 'ade-badge' : 'ade-badge is-warn'}>
+          <span className="ade-badge">
             {connected ? `로컬 연결됨 · ${health.os}/${health.arch}` : '로컬 에이전트 미연결'}
           </span>
           {connected && (
@@ -304,7 +310,7 @@ export function Ade({ allowed, rolesLoading = false, onError, onRead }: Props) {
           <h2>로컬 Go 에이전트에 연결한다</h2>
           <p>
             내장 ADE는 코어 서버가 아니라 개발자 PC의 로컬 Go 에이전트(<code>127.0.0.1</code>)에서만 실행된다.
-            아래 명령을 로컬 터미널에서 실행한 뒤 출력된 세션 토큰을 붙여 넣는다.
+            아래 명령을 로컬 터미널에서 실행한 뒤 안내된 토큰 파일(<code>ade-token</code>)의 값을 붙여 넣는다.
           </p>
           <pre className="ade-cmd-hint">zm-baton ade serve --addr 127.0.0.1:18082</pre>
           <form className="ade-connect-form" onSubmit={handleConnect}>
@@ -326,7 +332,7 @@ export function Ade({ allowed, rolesLoading = false, onError, onRead }: Props) {
                 type="password"
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
-                placeholder="ade-session-token 파일의 토큰"
+                placeholder="ade-token 파일의 토큰 값"
                 autoComplete="off"
               />
             </div>

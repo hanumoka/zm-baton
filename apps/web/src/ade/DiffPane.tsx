@@ -59,7 +59,7 @@ export function DiffPane({ diff, selectedFile, onSelectFile, onRefresh, busy }: 
         )}
 
         {diff?.truncated && (
-          <span className="ade-badge is-warn">Diff가 길어 앞부분만 표시한다</span>
+          <span className="ade-badge">Diff가 길어 앞부분만 표시한다</span>
         )}
 
         <pre className="ade-diff-pre" aria-label="Diff 내용">

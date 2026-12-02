@@ -95,8 +95,10 @@ func validateRelativeRepoFile(wtDir, rel string) error {
 		return errors.New("file path must not escape the worktree")
 	}
 	slash := filepath.ToSlash(cleaned)
-	if slash == ".git" || strings.HasPrefix(slash, ".git/") {
-		return errors.New("access to .git internals is forbidden")
+	for _, seg := range strings.Split(slash, "/") {
+		if strings.EqualFold(seg, ".git") {
+			return errors.New("access to .git internals is forbidden")
+		}
 	}
 	_, err := ConfinePath(filepath.Join(wtDir, cleaned), wtDir)
 	return err

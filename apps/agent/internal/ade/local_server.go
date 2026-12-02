@@ -22,8 +22,8 @@ var DefaultAllowedOrigins = []string{
 	"http://localhost:18081",
 	"http://127.0.0.1:8080",
 	"http://localhost:8080",
-	"http://127.0.0.1:5173",
-	"http://localhost:5173",
+	"http://127.0.0.1:15173",
+	"http://localhost:15173",
 }
 
 // ServerConfig configures the loopback-only local ADE control server (DEC-0249).
@@ -428,17 +428,21 @@ func (s *LocalServer) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer ws.Close()
 
+	// Send terminal byte streams as RFC 6455 Binary frames so multibyte UTF-8 sequences split across
+	// PTY reads or ring-buffer truncation never trigger browser 1007 Invalid Frame Payload disconnects.
 	if len(snapshot) > 0 {
-		_ = ws.WriteFrame(wsOpcodeText, snapshot)
+		_ = ws.WriteFrame(wsOpcodeBinary, snapshot)
 	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for chunk := range stream {
-			if err := ws.WriteFrame(wsOpcodeText, chunk); err != nil {
+			if err := ws.WriteFrame(wsOpcodeBinary, chunk); err != nil {
 				return
 			}
 		}
+		_ = ws.WriteFrame(wsOpcodeClose, []byte{0x03, 0xE8}) // 1000 Normal Closure
+		_ = ws.Close()
 	}()
 	for {
 		op, payload, err := ws.ReadMessage()

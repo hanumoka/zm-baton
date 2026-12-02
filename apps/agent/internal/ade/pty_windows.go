@@ -15,14 +15,14 @@ import (
 )
 
 var (
-	modKernel32                        = syscall.NewLazyDLL("kernel32.dll")
-	procCreatePseudoConsole            = modKernel32.NewProc("CreatePseudoConsole")
-	procResizePseudoConsole            = modKernel32.NewProc("ResizePseudoConsole")
-	procClosePseudoConsole             = modKernel32.NewProc("ClosePseudoConsole")
-	procInitProcThreadAttributeList    = modKernel32.NewProc("InitializeProcThreadAttributeList")
-	procUpdateProcThreadAttribute      = modKernel32.NewProc("UpdateProcThreadAttribute")
-	procDeleteProcThreadAttributeList  = modKernel32.NewProc("DeleteProcThreadAttributeList")
-	procCreateProcessW                 = modKernel32.NewProc("CreateProcessW")
+	modKernel32                       = syscall.NewLazyDLL("kernel32.dll")
+	procCreatePseudoConsole           = modKernel32.NewProc("CreatePseudoConsole")
+	procResizePseudoConsole           = modKernel32.NewProc("ResizePseudoConsole")
+	procClosePseudoConsole            = modKernel32.NewProc("ClosePseudoConsole")
+	procInitProcThreadAttributeList   = modKernel32.NewProc("InitializeProcThreadAttributeList")
+	procUpdateProcThreadAttribute     = modKernel32.NewProc("UpdateProcThreadAttribute")
+	procDeleteProcThreadAttributeList = modKernel32.NewProc("DeleteProcThreadAttributeList")
+	procCreateProcessW                = modKernel32.NewProc("CreateProcessW")
 )
 
 const (
@@ -45,6 +45,8 @@ type windowsConPTY struct {
 	thread  syscall.Handle
 	pid     int
 	closed  bool
+	done    chan struct{}
+	waitErr error
 }
 
 // StartPTY launches a child process attached to a real Windows ConPTY (CreatePseudoConsole).
@@ -169,14 +171,30 @@ func StartPTY(spec PTYSpec) (PTY, error) {
 		return nil, fmt.Errorf("CreateProcessW under ConPTY: %w", createErr)
 	}
 
-	return &windowsConPTY{
+	p := &windowsConPTY{
 		hpc:     hpc,
 		inPipe:  os.NewFile(uintptr(ptyInWrite), "conpty-in"),
 		outPipe: os.NewFile(uintptr(ptyOutRead), "conpty-out"),
 		proc:    pi.Process,
 		thread:  pi.Thread,
 		pid:     int(pi.ProcessId),
-	}, nil
+		done:    make(chan struct{}),
+	}
+	// ConPTY keeps the output pipe open after the child exits until ClosePseudoConsole is called.
+	// Watch the child process handle and release the pseudo-console on exit so Read observes EOF.
+	go func() {
+		_, err := syscall.WaitForSingleObject(p.proc, syscall.INFINITE)
+		p.mu.Lock()
+		p.waitErr = err
+		hpcToClose := p.hpc
+		p.hpc = 0
+		p.mu.Unlock()
+		if hpcToClose != 0 {
+			_, _, _ = procClosePseudoConsole.Call(hpcToClose)
+		}
+		close(p.done)
+	}()
+	return p, nil
 }
 
 func (p *windowsConPTY) Read(b []byte) (int, error)  { return p.outPipe.Read(b) }
@@ -204,8 +222,10 @@ func (p *windowsConPTY) Resize(cols, rows uint16) error {
 }
 
 func (p *windowsConPTY) Wait() error {
-	_, err := syscall.WaitForSingleObject(p.proc, syscall.INFINITE)
-	return err
+	<-p.done
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.waitErr
 }
 
 func (p *windowsConPTY) Close() error {
@@ -223,6 +243,7 @@ func (p *windowsConPTY) Close() error {
 	if hpc != 0 {
 		_, _, _ = procClosePseudoConsole.Call(hpc)
 	}
+	<-p.done
 	_ = p.inPipe.Close()
 	_ = p.outPipe.Close()
 	_ = syscall.CloseHandle(p.thread)
