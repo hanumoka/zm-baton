@@ -161,6 +161,8 @@ class ExplanationDebtTests @Autowired constructor(
 		assertTrue("debt_ledger" in collections)
 		assertFalse(exportRes.body().contains("개발자 본인의 비공개 이해 메모"))
 		assertFalse(exportRes.body().contains("understanding.confirmed"))
+		assertTrue(debtLedger.list(ownerActor, "open", "cognitive", null, 200).any { it.sourceId == card.id })
+		explanations.confirmUnderstanding(card.id, ConfirmUnderstandingIn(confirmNote = "담당자가 확인했습니다"), ownerActor)
 		val resolved = debtLedger.list(ownerActor, "resolved", "cognitive", null, 200).single { it.sourceId == card.id }
 		assertNull(resolved.resolvedBy)
 	}
@@ -194,6 +196,14 @@ class ExplanationDebtTests @Autowired constructor(
 		)
 		assertEquals("critical_hotspot", card.riskTier)
 		assertTrue(debtLedger.list(facts.person("usr_owner"), "open", "cognitive", null, 50).any { it.sourceKind == "rvw" && it.sourceId == revId })
+
+		val owner = facts.person("usr_owner")
+		val member = facts.person(createMember("second-review-reader"))
+		assertEquals(0, explanations.confirmUnderstanding(card.id, ConfirmUnderstandingIn(confirmNote = "내용을 확인했습니다"), member).resolvedDebtCount)
+		val replay = explanations.createOrRefresh(CreateExplanationIn(reviewItemId = revId, intentSummary = "replacement"), owner)
+		assertEquals(card.id, replay.id)
+		assertEquals(card.intentSummary, replay.intentSummary)
+		assertNotNull(explanations.get(card.id, member).myCheck)
 
 		// Approving the review_item resolves its cognitive debt inside the same transaction.
 		reviews.decide(revId, ReviewDecisionIn(decision = "approved", targetRef = targetRef, note = "승인"), "person", "usr_owner")

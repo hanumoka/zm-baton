@@ -106,7 +106,9 @@ class DebtLedgerService(
 		val severity = input.severity.trim().ifEmpty { "medium" }
 		val sourceKind = input.sourceKind.trim().ifEmpty { "manual" }
 		if (sourceKind != "manual") throw BadRequestException("manually recorded debt must use the manual source")
-		val sourceId = input.sourceId?.trim()?.ifEmpty { null } ?: Ids.debtLedger()
+		// Give manual entries their own identity; automated sources use upsertOpenDebt directly.
+		if (!input.sourceId.isNullOrBlank()) throw BadRequestException("the server assigns the source_id of a manual entry")
+		val sourceId = Ids.debtLedger()
 		val projectId = input.projectId?.trim()?.ifEmpty { null }
 		if (projectId != null) {
 			val exists = jdbc.sql("select count(*) from projects where id = :id and org_id = :org")

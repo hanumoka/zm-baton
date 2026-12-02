@@ -89,7 +89,12 @@ class ExplanationService(
 			if (exists == 0L) throw NotFoundException("no session $sessionId")
 		}
 
-		val id = persist(input, orgId, review, workItemId, runId, sessionId, workInfo, actor.person!!)
+		// Review cards describe the immutable submitted result. Repeated requests use its canonical evidence.
+		val id = if (review != null) {
+			persist(CreateExplanationIn(), orgId, review, workItemId, runId, null, workInfo, "system")
+		} else {
+			persist(input, orgId, null, workItemId, runId, sessionId, workInfo, actor.person!!)
+		}
 		return get(id, actor)
 	}
 
@@ -106,6 +111,8 @@ class ExplanationService(
 		val reviewId = review?.id
 		val anchor = anchor(reviewId, workItemId, sessionId)
 		lockAnchor(anchor)
+		val previous = latestId(anchor)
+		if (reviewId != null && previous != null) return previous.first
 		if (reviewId != null && jdbc.sql("select state from review_items where id = :id").param("id", reviewId)
 			.query(String::class.java).single() != "open") throw ConflictException("이미 판정한 검토다")
 		val inferredTier = if (review != null && review.reason in setOf("risk_path", "extra_billing")) "critical_hotspot" else "standard"
@@ -116,7 +123,12 @@ class ExplanationService(
 
 		val summary = input.intentSummary?.trim()?.take(SUMMARY_MAX)?.ifEmpty { null }
 			?: buildDefaultSummary(workInfo?.second, review)
-		val cohorts = input.logicalCohorts?.takeIf { it.isNotEmpty() } ?: buildDefaultCohorts(review)
+		val cohorts = input.logicalCohorts?.takeIf { it.isNotEmpty() }?.let { groups ->
+			if (groups.any { it.order < 1 } || groups.distinctBy { it.order }.size != groups.size) {
+				throw BadRequestException("each group needs a unique positive order")
+			}
+			groups.sortedBy { it.order }.map { it.copy(files = it.files.distinct()) }
+		} ?: buildDefaultCohorts(review)
 		val diagram = input.mermaidDiagram?.trim()?.take(DIAGRAM_MAX)?.ifEmpty { null }
 			?: buildDefaultDiagram(workInfo?.second ?: review?.reason ?: "변경", cohorts)
 		val audienceViews = input.audienceViews?.filterKeys { it.isNotBlank() }?.mapValues { it.value.trim().take(1500) }
@@ -126,7 +138,6 @@ class ExplanationService(
 			)
 		val sourceRef = input.sourceRef?.trim()?.take(200)?.ifEmpty { null } ?: review?.targetRef
 
-		val previous = latestId(anchor)
 		val revision = previous?.second?.plus(1) ?: 1
 		val id = Ids.explanationCard()
 		val projectId = workInfo?.first
@@ -251,10 +262,17 @@ class ExplanationService(
 			.query { rs, _ -> mapCheck(rs) }.single()
 
 		// Personal checks are absent from shared audit and export, including the identity of the confirmer.
-		val resolved = if (card.reviewItemId != null) {
-			debtLedger.resolveBySource(card.orgId, "rvw", card.reviewItemId, null, "cognitive")
-		} else {
-			debtLedger.resolveBySource(card.orgId, "exp", card.id, null, "cognitive")
+		val responsible = when {
+			card.reviewItemId != null -> jdbc.sql("select recipient_user_id from review_items where id = :id")
+				.param("id", card.reviewItemId).query(String::class.java).single()
+			card.workItemId != null -> jdbc.sql("select responsible_user_id from work_items where id = :id")
+				.param("id", card.workItemId).query(String::class.java).optional().orElse(null) ?: card.createdBy
+			else -> card.createdBy
+		}
+		val resolved = when {
+			responsible != personId -> 0
+			card.reviewItemId != null -> debtLedger.resolveBySource(card.orgId, "rvw", card.reviewItemId, null, "cognitive")
+			else -> debtLedger.resolveBySource(card.orgId, "exp", card.id, null, "cognitive")
 		}
 		return ConfirmUnderstandingOut(check = saved, card = get(card.id, actor), resolvedDebtCount = resolved)
 	}

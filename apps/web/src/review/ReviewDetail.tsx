@@ -164,7 +164,7 @@ export function ReviewBody({
               </ul>
             )}
           </section>
-          <ExplanationCardPanel key={detail.id} reviewId={detail.id} workItemId={work?.id} />
+          <ExplanationCardPanel key={detail.id} open={detail.state === 'open'} reviewId={detail.id} workItemId={work?.id} />
           <section className="dt-sec">
             <h3>할 수 있는 일</h3>
             {detail.state === 'open' && detail.effects ? (

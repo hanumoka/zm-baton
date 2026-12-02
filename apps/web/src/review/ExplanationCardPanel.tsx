@@ -10,6 +10,7 @@ type Props = {
   reviewId: string;
   workItemId?: string;
   initialCard?: ExplanationCard | null;
+  open?: boolean;
   api?: Pick<typeof explanationApi, 'byReview' | 'create' | 'confirm'>;
   onConfirmed?: () => void;
 };
@@ -20,15 +21,18 @@ type Props = {
  * Failure safety: if generation or loading fails, manual diff review stays completely unblocked
  * and a retry/generate button is offered.
  */
-export function ExplanationCardPanel({ reviewId, workItemId, initialCard, api = explanationApi, onConfirmed }: Props) {
+export function ExplanationCardPanel({ reviewId, workItemId, initialCard, open = true, api = explanationApi, onConfirmed }: Props) {
   const [card, setCard] = useState<ExplanationCard | null>(initialCard ?? null);
   const [loaded, setLoaded] = useState(initialCard !== undefined);
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
+  const [readAttempt, setReadAttempt] = useState(0);
+
   useEffect(() => {
-    if (initialCard !== undefined) return;
+    if (initialCard !== undefined && readAttempt === 0) return;
+    setLoaded(false);
     const ctl = new AbortController();
     api
       .byReview(reviewId, ctl.signal)
@@ -48,7 +52,7 @@ export function ExplanationCardPanel({ reviewId, workItemId, initialCard, api = 
         }
       });
     return () => ctl.abort();
-  }, [reviewId, initialCard, api]);
+  }, [reviewId, initialCard, api, readAttempt]);
 
   async function handleGenerate() {
     setBusy(true);
@@ -105,13 +109,13 @@ export function ExplanationCardPanel({ reviewId, workItemId, initialCard, api = 
           <p className="exp-note-hint">
             {err
               ? `해설 카드를 읽지 못했다(${err}). 아래 수동 diff 검토는 그대로 진행할 수 있다.`
-              : '아직 이 검토의 해설 카드가 없다. 아래 수동 diff를 바로 보거나 해설 카드를 만들 수 있다.'}
+              : !open ? '판정이 끝난 검토입니다. 아래에서 검토 결과를 볼 수 있습니다.' : '아직 이 검토의 해설 카드가 없다. 아래 수동 diff를 바로 보거나 해설 카드를 만들 수 있다.'}
           </p>
-          <div className="exp-check-row">
-            <button type="button" className="btn sm" onClick={() => void handleGenerate()} disabled={busy}>
-              {busy ? '만드는 중...' : err ? '해설 다시 시도' : '해설 카드 만들기'}
+          {(err || open) && <div className="exp-check-row">
+            <button type="button" className="btn sm" onClick={() => err ? setReadAttempt(n => n + 1) : void handleGenerate()} disabled={busy}>
+              {busy ? '만드는 중...' : err ? '해설 다시 읽기' : '해설 카드 만들기'}
             </button>
-          </div>
+          </div>}
         </div>
       </section>
     );

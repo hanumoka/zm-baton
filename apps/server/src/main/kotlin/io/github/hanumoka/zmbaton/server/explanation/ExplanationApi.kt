@@ -37,7 +37,12 @@ class ExplanationApi(
 		@RequestHeader(HttpHeaders.AUTHORIZATION, required = false) authorization: String?,
 		@RequestBody body: CreateExplanationIn,
 	): ExplanationCardView {
-		val me = permissions.person(authorization, "create an explanation card", Act.READ)
+		val me = permissions.person(authorization, "create an explanation card")
+		when {
+			body.reviewItemId != null -> permissions.require(me, Act.REVIEW_DECIDE, permissions.review(body.reviewItemId.trim()))
+			body.workItemId != null -> permissions.require(me, Act.WORK_CHANGE, permissions.workItem(body.workItemId.trim()))
+			else -> permissions.require(me, Act.WORK_CREATE)
+		}
 		return explanations.createOrRefresh(body, me)
 	}
 
