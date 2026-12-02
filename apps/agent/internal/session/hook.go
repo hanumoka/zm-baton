@@ -98,7 +98,9 @@ func (h *Hooks) Run(ctx context.Context, event string, stdin io.Reader) error {
 	if err := json.Unmarshal(data, &in); err != nil {
 		return fmt.Errorf("hook input is not JSON: %w", err)
 	}
-	if strings.TrimSpace(in.SessionID) == "" {
+	// DEC-0249 A/B Rule 1: unify hook session_id with embedded ADE terminal session when present.
+	in.SessionID = ResolveEffectiveSessionID(in.SessionID, currentAdeSessionEnv())
+	if in.SessionID == "" {
 		return errors.New("hook input has no session_id")
 	}
 	switch event {

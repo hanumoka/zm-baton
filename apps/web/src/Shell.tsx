@@ -27,6 +27,9 @@ import { ServerManagement } from './server/ServerManagement';
 import { Vault } from './vault/Vault';
 import { Gateway } from './gateway/Gateway';
 import { Chat } from './chat/Chat';
+import { Ade } from './ade/Ade';
+import { canAccessAde } from './ade/access';
+import { meApi } from './orgApi';
 
 const currentHash = () => (typeof window === 'undefined' ? '' : window.location.hash);
 
@@ -61,6 +64,9 @@ export function Shell({ auth = LOCAL_FALLBACK, onAuthChanged = () => {} }: { aut
   const seen = useRef<Set<string> | null>(null);
   /** The person's settings (focus mode); null until the server answered. */
   const [me, setMe] = useState<MeView | null>(null);
+  /** The person's roles for role-gated screens (DEC-0093 §3); null until loaded (fail-closed). */
+  const [myRoles, setMyRoles] = useState<string[] | null>(null);
+  const adeAllowed = canAccessAde(myRoles);
   const focusOn = me?.focus_on ?? false;
   const focusRef = useRef(false);
   focusRef.current = focusOn;
@@ -87,6 +93,8 @@ export function Shell({ auth = LOCAL_FALLBACK, onAuthChanged = () => {} }: { aut
       if (next !== 'accounts') cleared('accounts');
       if (next !== 'vault') cleared('vault');
       if (next !== 'gateway') cleared('gateway');
+      if (next !== 'chat') cleared('chat');
+      if (next !== 'ade') cleared('ade');
       if (next !== 'me') cleared('me');
       if (next !== 'org') cleared('org');
       if (next !== 'audit') cleared('audit');
@@ -134,6 +142,20 @@ export function Shell({ auth = LOCAL_FALLBACK, onAuthChanged = () => {} }: { aut
     60_000,
     [],
     () => {}, // focus mode stays as last read; the first screen's own poll reports a stopped server
+  );
+
+  useEffect(() => {
+    setMyRoles(null);
+  }, [auth.person?.id]);
+
+  usePoll(
+    async (alive, signal) => {
+      const rec = await meApi.record(signal);
+      if (alive()) setMyRoles(rec.roles ?? []);
+    },
+    60_000,
+    [auth.person?.id],
+    () => {}, // fail-closed until /api/me answers
   );
 
   // Words typed to find on one screen mean nothing on the next.
@@ -240,11 +262,12 @@ export function Shell({ auth = LOCAL_FALLBACK, onAuthChanged = () => {} }: { aut
           onAskPermission={askPermission}
           focus={me?.focus_on ?? null}
           onToggleFocus={() => void toggleFocus()}
+          showAde={adeAllowed}
         />
       </div>
       <div className="main">
         <header className="tool" ref={tool}>
-          <CommandBar onGo={go} find={find} />
+          <CommandBar onGo={go} find={find} allowAde={adeAllowed} />
           {/* The screen's filter chips go here (DESIGN.md 「화면 배치」 2); empty until a screen fills it. */}
           <div className="chips" id="screen-chips" ref={setChipHost} />
         </header>
@@ -311,6 +334,7 @@ export function Shell({ auth = LOCAL_FALLBACK, onAuthChanged = () => {} }: { aut
           {screen === 'vault' && <Vault onError={failed('vault')} onRead={() => cleared('vault')} />}
           {screen === 'gateway' && <Gateway onError={failed('gateway')} onRead={() => cleared('gateway')} />}
           {screen === 'chat' && <Chat onError={failed('chat')} onRead={() => cleared('chat')} />}
+          {screen === 'ade' && <Ade allowed={adeAllowed} rolesLoading={myRoles === null} onError={failed('ade')} onRead={() => cleared('ade')} />}
           {screen === 'audit' && <Audit onError={failed('audit')} onRead={() => cleared('audit')} chipHost={chipHost} />}
           {screen === 'runs' && <RunTest />}
           {screen === 'kit' && <Kit />}
@@ -324,6 +348,7 @@ export function Shell({ auth = LOCAL_FALLBACK, onAuthChanged = () => {} }: { aut
         onAskPermission={askPermission}
         focus={me?.focus_on ?? null}
         onToggleFocus={() => void toggleFocus()}
+        showAde={adeAllowed}
       />
     </div>
   );

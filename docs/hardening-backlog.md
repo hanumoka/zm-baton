@@ -158,4 +158,23 @@
 | H-94 | `outbox_events` 발행기·보존 정리, 포인터 원문 저장소, 세션 이월 요약의 문맥 주입 및 프롬프트 최근 메시지 중복 제거, 자동 이월 시 실행·메시지 간 `bot_session_id` 일치와 겹친 가드레일 기준 임계치 적용이 남는다 | 턴마다 `pending` 아웃박스 행이 쌓이며, 이월은 계수 초기화와 계보 기록만 수행한다 | 아웃박스 발행기·보존 정책(`Retention.kt`), 포인터 본문 조회 저장소, 이월 요약 문맥 주입·자동 이월 순서 정합성·중복 제거를 추가한다 | Slice 3 1차 고도화 8, 부채 2·3, 2차 지적 9 | 공용 봇 상시 운영 및 V1.1 이월 고도화 시 | 열림 |
 | H-95 | `#inbox`에서 `bot_proposal`·`bot_failure` 전용 표시·닫기, 승인 확인 발신자 구분, `draft_work` 가드레일 정합성, `chat.css` `ok` 배지 강조색/정상 상태색 토큰 정책, V19 앞당긴 값·`like '%kind%'` 제약 매칭 정리, 계약 타입(`packages/contracts`) 공유, 격리 시험 「있음」 대조 보강, `BotTurnOrchestrator.kt` 분리(490줄)가 남는다 | 기능은 `#chat`에서 동작하며 500줄 미만이나 다음 봇 변경 전 분리가 필요하다 | `#inbox` 봇 항목 전용 카드·`bot_failure` 닫기, `ok` 배지 중립색 또는 상태색 토큰 결정, 다음 마이그레이션부터 제약명 명시, 계약 타입 공유 검토, 격리 시험 긍정 대조 추가, `BotTurnOrchestrator` 모드·판정 분리를 진행한다 | Slice 3 1차 부채 4·5·6·7·8, 2차 지적 7·9·10 | Slice 5 `#inbox` 통합 또는 다음 봇 변경 전 | 열림 |
 
+## 2026-12-02 V1.0 Slice 4 내장 ADE 워크스페이스 검토 후속
+
+근거는 [Slice 4 독립 검토](reviews/2026-12-02-work-slice-4-embedded-ade.md)다.
+
+| 번호 | 무엇이 문제인가 | 지금 영향 | 고칠 방향 | 출처 | 언제 당기나 | 상태 |
+|---|---|---|---|---|---|---|
+| H-96 | 순수 Go WebSocket(`ws.go`)이 마스크 없는 클라이언트 프레임·조각(continuation)·RSV 비트를 검사하지 않고, 스트림 종료 시 Close 프레임이 중복 전송될 수 있다 | `127.0.0.1` 브라우저 환경에서는 브라우저는 항상 마스킹하며 중복 Close를 무시해 기능 영향이 없다 | 클라이언트 마스크 강제, continuation·RSV 검사, `sync.Once` 기반 단일 Close 프레임 응답을 추가한다 | Slice 4 1차 H-d, 2차 H-96 | 외부 WS 클라이언트 연동 또는 RFC 엄격 준수 시 | 열림 |
+| H-97 | `TerminalManager` 구독 채널(용량 64)이 가득 차면 출력을 말없이 버린다 | 고속 대량 출력 시 화면 일부가 누락되고 끊김 표시가 없다 | 드롭 카운터와 배압 알림 또는 링 버퍼 재동기화를 도입한다 | Slice 4 1차 H-e, 2차 H-97 | 대량 로그 출력 중 누락을 관측할 때 | 열림 |
+| H-98 | Unix 탭 종료(`pty_unix.go`)가 직접 띄운 셸만 종료하고 `Setsid` 프로세스 그룹 하위 프로세스(`claude` 등)는 함께 끝내지 않는다 | Linux에서 탭을 닫을 때 하위 프로세스가 고아로 남을 수 있다 | 프로세스 그룹(`-pid` SIGTERM 후 SIGKILL) 단위로 정리한다 | Slice 4 1차 H-f, 2차 H-98 | Linux/macOS에서 내장 ADE를 실사용할 때 | 열림 |
+| H-99 | `TerminalManager`에 최대 탭 수 상한이 없고 종료된 탭의 64 KiB 링 버퍼가 맵에 계속 남는다 | 장시간 데몬을 켜고 탭을 수백 개 열면 메모리가 선형 증가한다 | 최대 탭 수 상한과 종료 탭 TTL/수동 정리(GC)를 추가한다 | Slice 4 1차 H-h, 2차 H-99 | 데몬 장기 상주 사용 시 | 열림 |
+| H-100 | A/B 규칙 3 `NotifyTerminalAnswered`가 WS 읽기 루프 안에서 동기로 실행(최대 1.5초)되고 실행기 이름이 `claude_code`로 고정돼 있다 | 코어 서버 응답이 느리면 다음 키 입력이 잠시 지연되며, `codex` 탭의 릴레이 동기화는 별도 매핑이 필요하다 | 비동기 디바운스 큐로 분리하고 탭의 `preset`별 실행기 매핑을 전달한다 | Slice 4 1차 H-i, 2차 H-100 | 서버 지연 체감 또는 `codex` 릴레이 연동 시 | 열림 |
+| H-101 | A/B 규칙 1이 훅의 `session_id`를 `ZM_BATON_ADE_SESSION_ID`로 덮어써 같은 탭 안에서 중첩 실행한 `claude -p`가 먼저 끝나면 원래 세션 상태가 지워질 수 있다 | 일반 단일 Claude 대화 탭에서는 정상 동작하나, 중첩 CLI 호출 시 보고가 끊길 수 있다 | 원 실행기 세션 ID와 부모 ADE 세션 ID를 분리 기록하거나 참조 계수로 종료를 판정한다 | Slice 4 1차 H-k, 2차 H-101 | 탭 내부에서 중첩 `claude -p`를 자주 쓸 때 | 열림 |
+| H-102 | 웹 로컬 토큰을 `sessionStorage`에 보관하므로 웹 출처에 XSS가 생기면 로컬 셸까지 실행될 수 있다 | 현재 화면은 텍스트 렌더링만 쓰고 `dangerouslySetInnerHTML`을 쓰지 않아 직접 경로는 없다 | 웹 앱 CSP(`script-src 'self'`) 도입과 토큰 수명 제한을 함께 적용한다 | Slice 4 1차 H-l, 2차 H-102 | 웹 외부 노출 또는 CSP 고도화 시 | 열림 |
+| H-103 | Worktree 삭제 2단계 확인이 화면에만 있고, 데몬은 실행 중인 터미널 탭이 붙어 있는 Worktree나 외부 실행기(`zm-baton/<실행 번호>`) Worktree를 막지 않는다 | 화면 확인으로 실수 클릭은 막으나 데몬 직접 호출이나 활성 탭 Worktree 삭제는 가능하다 | 데몬 `RemoveWorktree`에서 활성 터미널 탭 사용 중 검사(409)와 외부 실행 Worktree 보호를 추가한다 | Slice 4 1차 H-j, 2차 H-103 | 다중 Worktree 병렬 작업 실사용 시(우선 당김) | 열림 |
+| H-104 | `pty_windows.go`의 `Close()`가 `<-p.done`을 시간 제한 없이 대기하며 Windows `cmd /c exit` 실런타임 종료 감지 시험이 아직 없다 | `TerminateProcess`가 실패하면 탭 닫기나 데몬 종료가 대기 상태에 머물 수 있다 | `Close()`에 대기 시간 상한을 두고 `windows-latest` CI에 `cmd /c exit` 종료 감지 시험을 추가한다 | Slice 4 1차 H-a, 2차 H-104 | Windows 내장 ADE 실사용 검증 시(우선 당김) | 열림 |
+| H-105 | `token_windows.go`가 Rename 직전에 `os.Remove(path)`를 호출해 아주 짧은 공백이 생기고, `SystemRoot`가 비면 PATH의 `icacls.exe`로 돌아간다 | 토큰 재발급 시점에만 해당하며, 일반 Windows 환경에는 `SystemRoot`가 항상 존재한다 | `os.Remove` 없이 덮어쓰기 Rename을 쓰고 `SystemRoot` 부재 시 실패(fail-closed) 처리한다 | Slice 4 1차 H-b, 2차 H-105 | Windows 토큰 재발급/회전 기능 추가 시 | 열림 |
+| H-106 | `diff.go`의 `.git` 차단이 Windows NTFS 별칭(`.git.`, 끝 공백, 8.3 `GIT~1`, ADS `::$INDEX_ALLOCATION`)을 검사하지 않는다 | 미추적 미리보기는 `git status` 목록에 있어야 열리므로 실질 악용 가능성은 매우 낮다 | 끝 점·공백·콜론(`:`)·8.3 예약 이름 거부 규칙을 추가한다 | Slice 4 2차 H-106 | Windows 파일 경로 방어 고도화 시 | 열림 |
+| H-107 | 웹 `TerminalPane`의 `TextDecoder` 스트리밍 경로와 `WorktreeList` 2단계 삭제 확인에 단위 시험이 없고 `.GIT/config` 시험이 오류 문구를 단언하지 않는다 | Go Binary 프레임 재조립과 기본 렌더링은 시험돼 있으나 DOM 상호작용 회귀 감지가 비어 있다 | `ade.test.tsx`에 스트리밍 디코더·2단계 삭제 확인 시험과 `ade_multibyte_test.go` 오류 문구 단언을 추가한다 | Slice 4 2차 H-107 | Slice 5 또는 xterm.js 도입 시 함께 보강 | 열림 |
+
 서버 관리자 한 명의 정책은 [최종 안내의 임시 선택표](stage1/independent-preview-guide.md#최종-확인할-임시-정책)에 남긴다. 소유자 확정 전에는 결정 이유나 이해 기록을 AI가 대신 확정하지 않는다.
