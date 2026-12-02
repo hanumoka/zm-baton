@@ -40,6 +40,8 @@ class RecordVisibility(private val jdbc: JdbcClient, private val facts: Permissi
 					"rvw" -> see(facts.review(id))
 					"run" -> see(facts.run(id))
 					"mnt" -> see(facts.note(id))
+					"vlt" -> seeVault(id)
+					"var" -> parent("vault_access_requests", "vault_item_id", id)
 					"dvr" -> parent("document_versions", "doc_id", id)
 					"dlg" -> parent("delegations", "work_item_id", id)
 					"inp" -> parent("run_inputs", "run_id", id)
@@ -57,6 +59,12 @@ class RecordVisibility(private val jdbc: JdbcClient, private val facts: Permissi
 
 		private fun see(target: Target?): Boolean = target != null && PermissionRules.canSee(viewer, target)
 
+		private fun seeVault(id: String): Boolean {
+			val target = facts.vaultItem(id) ?: return false
+			if (!PermissionRules.canSee(viewer, target)) return false
+			return PermissionRules.involved(viewer, target)
+		}
+
 		private fun parent(table: String, column: String, id: String): Boolean =
 			jdbc.sql("select $column from $table where id = :id").param("id", id).query(String::class.java)
 				.optional().orElse(null)?.let { allows(it) } == true
@@ -71,7 +79,7 @@ class RecordVisibility(private val jdbc: JdbcClient, private val facts: Permissi
 	}
 
 	companion object {
-		private val KINDS = setOf("wrk", "dcs", "doc", "qst", "rvw", "run", "mnt", "dvr", "dlg", "inp", "apv", "mck", "ntc")
+		private val KINDS = setOf("wrk", "dcs", "doc", "qst", "rvw", "run", "mnt", "vlt", "var", "dvr", "dlg", "inp", "apv", "mck", "ntc")
 		// Values such as run_snapshot and doc_contradiction are enum values, not references.
 		private val ID = Regex("^[a-z]{3}_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 	}

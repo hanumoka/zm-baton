@@ -1,2 +1,3 @@
 org.springframework.boot.diagnostics.FailureAnalyzer=\
-io.github.hanumoka.zmbaton.server.auth.ExposureRefusedFailureAnalyzer
+io.github.hanumoka.zmbaton.server.auth.ExposureRefusedFailureAnalyzer,\
+io.github.hanumoka.zmbaton.server.vault.VaultConfigurationFailureAnalyzer

@@ -126,12 +126,22 @@ class ExportTests @Autowired constructor(
 	@Test
 	fun `no session token, token hash or secret-looking field is exported`() {
 		val f = fixture()
+		val vaultPlaintext = "synthetic-export-vault-secret-${UUID.randomUUID()}"
+		val vaultRef = "export.test.${UUID.randomUUID().toString().take(8)}"
+		assertEquals(
+			201,
+			call("POST", "/api/vault/items", """{"scope":"org","name":"Export Guard","secret_ref":"$vaultRef","secret_value":"$vaultPlaintext"}""").statusCode(),
+		)
 		val (response, bundle) = export()
 		assertFalse(response.body().contains(f.token), "the token")
 		assertFalse(response.body().contains(SessionTokens.hash(f.token)), "the token hash")
+		assertFalse(response.body().contains(vaultPlaintext), "vault plaintext secret must never be exported")
+		val notExported = ((bundle["provenance"] as Map<*, *>)["not_exported"] as Map<*, *>).keys
+		assertTrue("vault_item_versions" in notExported)
+		assertTrue("vault_security_staff_scopes" in notExported)
 		val secretName = Regex("(?i)(token|secret|password|passwd|credential|private_key|api_key)")
-		// When a token was made or ends: times, not secrets. The device token itself is withheld (V14).
-		val allowed = setOf("token_expires_at", "token_issued_at")
+		// Time metadata and public vault reference handles (never secret values) are explicitly allowed.
+		val allowed = setOf("token_expires_at", "token_issued_at", "secret_ref")
 		val collections = bundle["collections"] as Map<*, *>
 		for ((name, value) in collections) {
 			for (record in (value as Map<*, *>)["records"] as List<*>) {

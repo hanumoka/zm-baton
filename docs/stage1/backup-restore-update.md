@@ -28,7 +28,7 @@
 ## 전제조건
 
 - Docker Desktop이 실행 중이다.
-- `deploy/compose/.env`에 `ZM_BATON_DB_PASSWORD`가 있다([sessions.md](sessions.md) 1단계).
+- `deploy/compose/.env`에 `ZM_BATON_DB_PASSWORD`와 32바이트 `ZM_BATON_VAULT_KEK`가 있다([sessions.md](sessions.md) 1단계, [vault-kek-runbook.md](vault-kek-runbook.md)).
 - PowerShell 7(`pwsh`)이 있다. 업데이트에는 Git도 필요하다.
 - 명령은 PowerShell에서 실행하고, `$repo`에 이 저장소의 경로를 담는다. 예: `$repo = 'C:/work/zm-baton'`. 스크립트는 어느 폴더에서 실행해도 된다.
 
@@ -130,13 +130,17 @@ pwsh "$repo/deploy/compose/backup.ps1"
 ### 주의
 
 - 복원한 데이터베이스는 백업 시점의 보존 상태다. 보존 기간을 설정했다면, 그 사이에 지운 기록이 돌아왔다가, 보존 점검이 하루 한 번 돌 때(늦어도 하루 안) 다시 지워진다([audit-retention-export.md](audit-retention-export.md)).
-- 백업에는 PostgreSQL 사용자와 비밀번호가 들어 있지 않다. 새 PC에서 새 `.env` 비밀번호로 데이터베이스를 처음 띄운 뒤에도 같은 절차로 복원된다.
+- 백업에는 PostgreSQL 사용자와 비밀번호가 들어 있지 않다. 새 PC에서 새 `.env` 비밀번호로 데이터베이스를 처음 띄운 뒤에도 같은 절차로 복원된다. 단, V17 이후 내장 금고 항목을 복호화해 복구하려면 백업 시점과 동일한 `ZM_BATON_VAULT_KEK`와 `ZM_BATON_VAULT_KEK_ID`가 함께 필요하다([vault-kek-runbook.md](vault-kek-runbook.md)).
 
 ## 업데이트하기
 
 새 코드로 서버를 다시 빌드해 올린다. 백업을 먼저 뜨고, 실패하면 멈추고 되돌리는 방법을 알린다. **스스로 되돌리지는 않는다.**
 
 ### 단계
+
+**V17(내장 금고) 이후 첫 업데이트 전 준비**:
+1. `deploy/compose/.env`에 32바이트 `ZM_BATON_VAULT_KEK`가 설정되어 있는지 확인한다. 없으면 [내장 금고 KEK 분리 백업·복구 런북](vault-kek-runbook.md)의 명령으로 키를 생성해 `.env`에 추가하고, DB 백업 폴더 바깥(개인 비밀번호 관리자·오프라인 금고 등)에 따로 보관한다.
+2. `update.ps1`(및 `update.sh`)은 백업과 재빌드를 시작하기 전에 `ZM_BATON_VAULT_KEK`가 비어 있거나 `.env.example` 자리 표시 값인지 먼저 확인해, 누락 시 기존 서버를 멈추지 않고 즉시 중단한다(32바이트 Base64/16진수 형식과 길이는 서버 기동 시 Fail-Closed로 검증한다).
 
 ```powershell
 cd $repo
@@ -146,13 +150,14 @@ pwsh deploy/compose/update.ps1
 
 ### 스크립트가 하는 일
 
-1. 빌드할 커밋을 보이고(고치지 않은 파일이 있으면 `-dirty`), 서버가 적용할 마이그레이션, 즉 저장소에는 있고 데이터베이스는 아직 적용하지 않은 것을 보인다. 이것이 FN-1403의 「호환 확인」의 시작판이다.
-2. 데이터베이스에 저장소가 모르는 마이그레이션이 있으면(저장소가 더 옛 판이면) 멈춘다.
-3. 끝나지 않은 실행 시도가 있으면 멈춘다. 끝난 뒤 다시 하거나 `-IgnoreLiveRuns`를 붙인다(G30.2).
-4. `zm-baton-before-update-<UTC 시각>.dump`를 뜬다. 실패하면 멈춘다.
-5. 지금 도는 서버 이미지에 `zm-baton-dev-server:before-update-<UTC 시각>` 이름을 붙여 남긴다. 되돌릴 때 쓴다.
-6. `--profile app up -d --build`로 다시 빌드해 띄우고, 매일 백업을 재시작해 새 스크립트로 돌게 한다. 데이터베이스 볼륨은 그대로다.
-7. `/actuator/health`가 `UP`이 될 때까지 기다리고(기본 300초, `-TimeoutSeconds`로 바꾼다), 데이터베이스에 저장소의 마이그레이션이 모두 적용됐는지 본다. 서버는 마이그레이션을 마친 뒤에 응답한다.
+1. `ZM_BATON_VAULT_KEK`가 `deploy/compose/.env`(또는 환경변수)에 비어 있거나 자리 표시 값(`replace-with-...`)인지 먼저 확인한다. 비어 있거나 자리 표시 값이면 백업과 재빌드 전에 멈춘다(형식·길이는 서버 기동 시 검증한다).
+2. 빌드할 커밋을 보이고(고치지 않은 파일이 있으면 `-dirty`), 서버가 적용할 마이그레이션, 즉 저장소에는 있고 데이터베이스는 아직 적용하지 않은 것을 보인다. 이것이 FN-1403의 「호환 확인」의 시작판이다.
+3. 데이터베이스에 저장소가 모르는 마이그레이션이 있으면(저장소가 더 옛 판이면) 멈춘다.
+4. 끝나지 않은 실행 시도가 있으면 멈춘다. 끝난 뒤 다시 하거나 `-IgnoreLiveRuns`를 붙인다(G30.2).
+5. `zm-baton-before-update-<UTC 시각>.dump`를 뜬다. 실패하면 멈춘다.
+6. 지금 도는 서버 이미지에 `zm-baton-dev-server:before-update-<UTC 시각>` 이름을 붙여 남긴다. 되돌릴 때 쓴다.
+7. `--profile app up -d --build`로 다시 빌드해 띄우고, 매일 백업을 재시작해 새 스크립트로 돌게 한다. 데이터베이스 볼륨은 그대로다.
+8. `/actuator/health`가 `UP`이 될 때까지 기다리고(기본 300초, `-TimeoutSeconds`로 바꾼다), 데이터베이스에 저장소의 마이그레이션이 모두 적용됐는지 본다. 서버는 마이그레이션을 마친 뒤에 응답한다.
 
 ### 완료 확인
 
@@ -177,6 +182,7 @@ pwsh deploy/compose/update.ps1
 | 증상 | 원인과 대응 |
 |---|---|
 | `docker compose config failed` | Docker가 꺼졌거나 `.env`에 `ZM_BATON_DB_PASSWORD`가 없다 |
+| 업데이트가 `ZM_BATON_VAULT_KEK is missing` 또는 자리 표시 값으로 멈춘다 | `deploy/compose/.env`에 32바이트 `ZM_BATON_VAULT_KEK`를 설정하지 않았다. [vault-kek-runbook.md](vault-kek-runbook.md)의 명령으로 키를 만들어 `.env`에 넣고 별도 백업한 뒤 다시 실행한다 |
 | `the database is not running` | `docker compose -f "$repo/deploy/compose/compose.yaml" up -d postgres` 뒤 다시 한다 |
 | 로그에 `pg_dump failed` | 데이터베이스가 멈췄거나 비밀번호가 볼륨을 만들 때와 다르다. 데이터베이스를 띄우고 [sessions.md](sessions.md)의 「실패하면」 2번을 본다 |
 | 복원이 `stop the server and the daily backup first`로 멈춘다 | 복원 단계 1을 먼저 한다 |
@@ -187,12 +193,10 @@ pwsh deploy/compose/update.ps1
 
 ## 키 복구 자료 분리(G30.1)
 
-1. 지금은 따로 둘 키가 없다. zm-baton에 금고가 아직 없고, 데이터베이스에 암호화한 칸이 없다. 데이터베이스 비밀번호(`.env`)도 복원에 필요하지 않다(위 「복원하기」의 「주의」).
-2. 금고가 생기면(2단계, 설계 허브의 `vault_refs`·`vault_access`와 위협 모델 T14), 다음은 **백업 폴더와 다른 곳에** 둔다.
-   1. 금고의 마스터 키·봉인 해제 키.
-   2. 개인 기억·제한 문서처럼 칸 단위로 암호화한 자료의 암호화 키.
-   3. 백업을 암호화하게 되면 그 키.
-3. 이유: 키와 백업이 한곳에 있으면 그곳을 얻은 사람이 암호문을 바로 푼다. 반대로 키를 잃으면 백업이 있어도 암호화한 칸은 되살리지 못한다. 금고를 만드는 PR이 이 절과 백업 스크립트를 함께 고친다.
+1. V17부터 내장 AES-256-GCM 봉투 암호화 금고(`vault_item_versions`)가 들어왔다. 데이터베이스 백업(`pg_dump`)에는 암호화된 `vault_item_versions`가 담기며, 이를 복호화하는 마스터 키 암호화 키(`ZM_BATON_VAULT_KEK`)와 키 식별자(`ZM_BATON_VAULT_KEK_ID`)는 **반드시 백업 폴더와 물리적으로 다른 곳**(개인 비밀번호 관리자·오프라인 금고 등)에 분리 보관한다.
+2. 데이터베이스 비밀번호(`ZM_BATON_DB_PASSWORD`) 자체는 `pg_restore` 복원에 필요하지 않지만, 금고 항목을 복구하려면 백업 시점의 `ZM_BATON_VAULT_KEK`와 `ZM_BATON_VAULT_KEK_ID`가 모두 필요하다.
+3. 이후 백업 암호화 키나 보안 파일 볼륨 키가 추가될 때도 같은 분리 보관 원칙을 적용한다.
+4. 이유: KEK와 DB 백업이 한곳에 있으면 백업 파일 유출만으로 금고 암호문을 풀 수 있다. 반대로 KEK를 잃으면 DB 백업이 있어도 기존 금고 암호문은 복구할 수 없다. 생성·분리 보관·복구 절차와 실패 대응은 [내장 금고 KEK 분리 백업·복구 런북](vault-kek-runbook.md)을 따른다.
 
 ## 이 묶음이 하지 않는 것
 

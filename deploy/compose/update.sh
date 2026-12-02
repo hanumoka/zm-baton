@@ -1,12 +1,14 @@
 #!/bin/sh
 # Updates the running zm-baton to the code checked out here, after a backup (FN-1403, G30.2).
 # The same steps as update.ps1; it never rolls back on its own and prints how to when it stops:
-# 1. shows the commit and the migrations to apply; stops if the database is newer than the code;
-# 2. stops if a run is still alive, unless --ignore-live-runs;
-# 3. backs up the database as zm-baton-before-update-<UTC time>.dump;
-# 4. tags the running server image as <image>:before-update-<UTC time>;
-# 5. rebuilds and restarts (`--profile app up -d --build`; the database volume stays);
-# 6. waits for /actuator/health UP and for every migration of this checkout in the database.
+# 1. checks that ZM_BATON_VAULT_KEK is set and not a placeholder (32-byte format is checked at server start);
+# 2. shows the commit and the migrations to apply; stops if the database is newer than the code;
+# 3. stops if a run is still alive, unless --ignore-live-runs;
+# 4. backs up the database as zm-baton-before-update-<UTC time>.dump;
+# 5. tags the running server image as <image>:before-update-<UTC time>;
+# 6. rebuilds and restarts (`--profile app up -d --build`; the database volume stays);
+# 7. waits for /actuator/health UP and for every migration of this checkout in the database.
+# Prerequisites: deploy/compose/.env with ZM_BATON_DB_PASSWORD and ZM_BATON_VAULT_KEK (docs/stage1/vault-kek-runbook.md).
 # Usage: git pull --ff-only && sh deploy/compose/update.sh [--ignore-live-runs] [--timeout SECONDS]
 . "$(dirname -- "$0")/ops/host.sh"
 
@@ -48,6 +50,15 @@ stop() {
 
 load_model
 project=$(project_name)
+kek_value=${ZM_BATON_VAULT_KEK:-}
+if [ -z "$kek_value" ] && [ -f "$HERE/.env" ]; then
+	kek_value=$(grep -E '^[[:space:]]*ZM_BATON_VAULT_KEK=' "$HERE/.env" | tail -n 1 | sed -E 's/^[[:space:]]*ZM_BATON_VAULT_KEK=//; s/^[[:space:]]+//; s/[[:space:]]+$//; s/^["'\'']//; s/["'\'']$//')
+fi
+case "$kek_value" in
+'' | *replace-with-*)
+	stop 'ZM_BATON_VAULT_KEK is missing or still a placeholder in deploy/compose/.env. Generate a 32-byte key (docs/stage1/vault-kek-runbook.md), save it in deploy/compose/.env and a separate backup, then run update.sh again.'
+	;;
+esac
 commit=$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD) || stop "$REPO_ROOT is not a Git checkout"
 if [ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]; then
 	commit="$commit-dirty"

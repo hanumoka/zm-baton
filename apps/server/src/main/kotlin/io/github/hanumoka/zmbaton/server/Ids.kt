@@ -76,6 +76,15 @@ object Ids {
 	/** Audit rows have no contract prefix; `aud_` keeps them readable next to the others. */
 	fun audit(): String = "aud_" + uuidV7()
 
+	/** Built-in vault metadata, encrypted versions, security-staff scopes and reveal/revoke requests (DEC-0247). */
+	fun vaultItem(): String = "vlt_" + uuidV7()
+
+	fun vaultVersion(): String = "vlv_" + uuidV7()
+
+	fun vaultSecurityScope(): String = "vss_" + uuidV7()
+
+	fun vaultAccessRequest(): String = "var_" + uuidV7()
+
 	/** RFC 9562 UUIDv7: 48-bit Unix milliseconds, version 7, variant 10, the rest random. */
 	fun uuidV7(nowMillis: Long = System.currentTimeMillis()): UUID {
 		val randomBits = ByteArray(10).also(random::nextBytes)

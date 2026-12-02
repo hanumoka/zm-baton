@@ -24,15 +24,15 @@
 
 ## 단계
 
-### 1. 데이터베이스 비밀번호를 정한다(처음 한 번)
+### 1. 데이터베이스 비밀번호와 금고 KEK를 정한다(처음 한 번)
 
 ```powershell
 cd $repo/deploy/compose
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-notepad .env   # ZM_BATON_DB_PASSWORD 를 이 PC에서만 쓸 값으로 바꾼다
+notepad .env   # ZM_BATON_DB_PASSWORD 와 ZM_BATON_VAULT_KEK 를 이 PC에서만 쓸 임의의 값으로 바꾼다
 ```
 
-`.env`는 Git에 들어가지 않는다. PostgreSQL은 볼륨을 처음 만들 때만 비밀번호를 정하므로, 나중에 바꾸면 접속이 실패한다(「실패하면」 2번).
+`.env`는 Git에 들어가지 않는다. PostgreSQL은 볼륨을 처음 만들 때만 비밀번호를 정하므로, 나중에 바꾸면 접속이 실패한다(「실패하면」 2번). V17부터 내장 금고 마스터 키(`ZM_BATON_VAULT_KEK`, 32바이트 Base64 또는 64자리 16진수)가 비어 있거나 `.env.example`의 자리 표시 값(`replace-with-...`) 그대로면 서버가 Fail-Closed로 기동을 거부한다. 생성 명령과 DB 백업 분리 보관 절차는 [vault-kek-runbook.md](vault-kek-runbook.md)를 따른다.
 
 ### 2. 서버와 웹을 띄운다
 
@@ -115,6 +115,7 @@ cd $repo
 
 1. **세션이 나타나지 않는다**: `& $zb status`로 서버 응답을 본다. 훅의 실패는 세션에 보이지 않고 `%AppData%\zm-baton\hook.log`에 남는다. 훅을 붙인 뒤 새로 연 세션인지, `claude plugin list`에 `zm-baton@zm-baton-local`이 켜져 있는지 확인한다.
 2. **서버가 데이터베이스에 붙지 못한다**: `docker compose -f "$repo/deploy/compose/compose.yaml" logs server`를 본다. `.env`의 비밀번호를 볼륨을 만든 뒤에 바꿨다면, 시험 자료를 버려도 될 때만 `docker compose -f "$repo/deploy/compose/compose.yaml" --profile app down -v`로 볼륨을 지우고 다시 띄운다. 지우기 전에 `.env`의 비밀번호를 볼륨을 만들 때의 값으로 잠시 되돌리고 [backup-restore-update.md](backup-restore-update.md)의 「손으로 백업하기」를 먼저 한다. 옛 값을 모르면 백업할 수 없다.
+   - 같은 로그에 `vault key encryption key (KEK) is invalid`가 보이면 `.env`의 `ZM_BATON_VAULT_KEK`가 비어 있거나 `.env.example` 자리 표시 값 그대로다. [vault-kek-runbook.md](vault-kek-runbook.md)의 명령으로 32바이트 키를 만들어 `.env`에 넣고 따로 백업한 뒤 다시 띄운다.
 3. **파일을 고쳤는데 고친 파일에 안 나온다**: 셸 명령(예: `sed`, 스크립트)으로 바꾼 파일은 보고되지 않는다. 파일을 고치는 도구(`Edit`·`Write`·`MultiEdit`·`NotebookEdit`)만 보고된다.
 4. **훅 때문에 세션이 느려졌다고 느낀다**: 훅마다 시간 상한이 있다(시작 4초, 끝 1초, 권한 요청·선택형 질문 중계 80초, 나머지 3초). 상한을 넘기면 훅 프로세스가 스스로 끝난다. 서버가 꺼져 있으면 훅은 연결 실패 즉시 끝난다. 권한 요청 중계는 기다리는 동안에도 터미널에서 바로 답할 수 있다. 선택형 질문 중계가 터미널을 막는다고 느끼면 첫 화면의 「터미널로 넘기기」를 누르거나 집중 모드를 켠다. 그래도 문제면 「정리」의 훅 빼기를 한다.
 5. **`claude plugin marketplace add`가 이미 추가되어 있다며 실패한다**: 앞서 한 번 했다는 뜻이다. `claude plugin marketplace list`에 `zm-baton-local`이 보이면 그 줄은 건너뛰고 `claude plugin install`부터 한다.

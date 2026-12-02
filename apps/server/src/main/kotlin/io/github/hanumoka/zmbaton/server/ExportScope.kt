@@ -50,6 +50,11 @@ class ExportScope(private val jdbc: JdbcClient, private val facts: PermissionFac
 			val id = row["id"] as String
 			if (facts.review(id)?.let { PermissionRules.canSee(actor, it) } != true) hidden += id
 		}
+		for (row in tables["vault_items"].orEmpty()) {
+			val id = row["id"] as String
+			val target = facts.vaultItem(id)
+			if (target == null || !PermissionRules.canSee(actor, target) || !PermissionRules.involved(actor, target)) hidden += id
+		}
 
 		for ((table, rows) in tables) for (row in rows) {
 			if (foreignOrPersonal(table, row)) (row["id"] as? String)?.let(hidden::add)

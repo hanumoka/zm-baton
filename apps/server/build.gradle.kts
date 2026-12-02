@@ -50,4 +50,9 @@ kotlin {
 
 tasks.withType<Test> {
 	useJUnitPlatform()
+	// Synthetic 32-byte test-only KEK so SpringBootTest suites start without an ambient env var.
+	if (System.getenv("ZM_BATON_VAULT_KEK").isNullOrBlank()) {
+		environment("ZM_BATON_VAULT_KEK", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+		environment("ZM_BATON_VAULT_KEK_ID", "test-kek-v1")
+	}
 }

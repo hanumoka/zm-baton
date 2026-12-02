@@ -47,8 +47,9 @@ $repo = '<이 저장소를 내려받은 절대 경로>'   # 구분자는 / 로 �
 ```powershell
 Set-Location "$repo/deploy/compose"
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-# 처음이면 .env 의 ZM_BATON_DB_PASSWORD 를 이 PC에서만 쓸 임의의 값으로 바꾼다. .env 는 Git에 들어가지 않는다.
-# 이미 .env 가 있으면 그대로 둔다. PostgreSQL은 볼륨을 처음 만들 때만 비밀번호를 정하므로, 바꾸면 접속이 실패한다.
+# 처음이면 .env 의 ZM_BATON_DB_PASSWORD 와 ZM_BATON_VAULT_KEK 를 이 PC에서만 쓸 임의의 값으로 바꾼다. .env 는 Git에 들어가지 않는다.
+# ZM_BATON_VAULT_KEK 생성과 분리 보관 절차는 docs/stage1/vault-kek-runbook.md 를 본다.
+# 이미 .env 가 있으면 DB 비밀번호는 그대로 둔다. PostgreSQL은 볼륨을 처음 만들 때만 비밀번호를 정하므로, 바꾸면 접속이 실패한다.
 docker compose up -d
 docker compose ps   # zm-baton-dev-postgres-1 이 Up, 127.0.0.1:15432 로 보이면 된다
 ```
@@ -67,6 +68,8 @@ npm run build       # dist/ 가 생긴다
 Set-Location "$repo/apps/server"
 ./gradlew.bat bootJar
 $env:ZM_BATON_DB_PASSWORD = '<.env 에 적은 값>'
+# 내장 금고(V17) 마스터 키: 32바이트 Base64(`base64:...`) 또는 64자리 16진수. 없으면 Fail-Closed로 기동이 멈춘다(vault-kek-runbook.md).
+$env:ZM_BATON_VAULT_KEK = '<.env 에 적은 32바이트 키>'
 $env:ZM_BATON_WEB_DIR = "file:$repo/apps/web/dist/"   # 끝의 / 를 빼지 않는다
 java -jar build/libs/server-0.0.1-SNAPSHOT.jar
 ```
@@ -115,6 +118,7 @@ go build -o bin/zm-baton-agent.exe ./cmd/zm-baton-agent
 |---|---|
 | `docker compose up`이 비밀번호를 요구하며 멈춘다 | `.env`가 없거나 `ZM_BATON_DB_PASSWORD`가 비었다. 1단계를 다시 한다 |
 | 서버가 시작하다 DB 연결 오류로 끝난다 | 컨테이너가 떠 있는지, 서버 창의 `ZM_BATON_DB_PASSWORD`가 `.env`와 같은지 본다 |
+| 서버가 `vault key encryption key (KEK) is invalid`로 시작을 거부한다 | `ZM_BATON_VAULT_KEK`가 비어 있거나 32바이트가 아니다. [vault-kek-runbook.md](vault-kek-runbook.md)의 명령으로 32바이트 키를 만들어 `.env`와 서버 창에 설정하고 따로 백업한다 |
 | 서버가 18081 포트를 이미 쓰고 있다며 끝난다 | 이 절차로 띄운 서버가 다른 창에서 아직 돌고 있으면 그 창에서 Ctrl+C로 끈다. 무엇이 그 포트를 쓰는지 모르면 **끄지 않는다.** 대신 서버를 다른 포트로 띄운다: 창 A에서 `$env:ZM_BATON_SERVER_PORT = '18082'`를 준 뒤 다시 실행하고, 연결 프로그램에는 `--server http://127.0.0.1:18082`, 데스크톱 껍데기에는 `$env:ZM_BATON_SERVER_URL = 'http://127.0.0.1:18082/'`를 준다 |
 | 화면 주소가 404다 | `ZM_BATON_WEB_DIR`이 `file:`로 시작하고 `/`로 끝나는지, `apps/web/dist/`가 있는지 본다 |
 | 연결 프로그램이 `bad --workdir`로 끝난다 | 오류 줄의 내용을 본다. 폴더가 없거나, 폴더가 아니라 파일이거나, 임시 폴더(`TMP`·`TEMP`·`TMPDIR` 포함) 안에 있을 때 거부한다. 각각 폴더를 만들거나, 폴더 경로를 주거나, 임시 폴더 밖으로 옮긴다 |
