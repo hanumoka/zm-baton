@@ -105,6 +105,13 @@ object Ids {
 
 	fun outboxEvent(): String = "obx_" + uuidV7()
 
+	/** ExplanationCard, 2-tier understanding checks and unified debt ledger (V20, DEC-0248). */
+	fun explanationCard(): String = "exp_" + uuidV7()
+
+	fun understandingCheck(): String = "uch_" + uuidV7()
+
+	fun debtLedger(): String = "dbt_" + uuidV7()
+
 	/** RFC 9562 UUIDv7: 48-bit Unix milliseconds, version 7, variant 10, the rest random. */
 	fun uuidV7(nowMillis: Long = System.currentTimeMillis()): UUID {
 		val randomBits = ByteArray(10).also(random::nextBytes)

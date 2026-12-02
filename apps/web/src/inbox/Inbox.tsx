@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { DebtSummary } from '../explanationApi';
 import { BUCKETS, visibleItems, waitingItems } from '../inboxModel';
 import type { InboxItem, SessionView } from '../sessionsApi';
 import { useNarrow } from '../shell/useNarrow';
@@ -36,6 +37,8 @@ type Props = {
   relayOn?: boolean | null;
   /** For tests: what sends a relay's answer. */
   relaySend?: RelaySend;
+  /** Aggregate open debt summary (V20, DEC-0248: org/team totals only, no per-person surveillance). */
+  debtSummary?: DebtSummary | null;
 };
 
 /**
@@ -44,7 +47,7 @@ type Props = {
  * selected item lives in the address. When an item leaves the list, because it was judged here or
  * closed elsewhere, the one that took its place opens.
  */
-export function Inbox({ items, error, sessions, now, onChanged, onError, onReload, send, focusOn = false, relayOn = null, relaySend }: Props) {
+export function Inbox({ items, error, sessions, now, onChanged, onError, onReload, send, focusOn = false, relayOn = null, relaySend, debtSummary = null }: Props) {
   const narrow = useNarrow();
   const [view, setView, , navigation] = useAddress('inbox', readView, writeView);
   /** Items judged here, hidden until the server's list no longer has them. */
@@ -136,6 +139,23 @@ export function Inbox({ items, error, sessions, now, onChanged, onError, onReloa
   return (
     <main className="panes ib" ref={root}>
       <h1 className="sr">나를 기다리는 것</h1>
+      {debtSummary && debtSummary.open_total > 0 && (
+        <section className="debt-strip" aria-label="열린 3중 부채 요약">
+          <span>열린 부채</span>
+          <span className={debtSummary.open_critical > 0 ? 'debt-pill is-high' : 'debt-pill'}>
+            전체 <strong className="num">{debtSummary.open_total}</strong>
+          </span>
+          <span className="debt-pill">
+            인지 <strong className="num">{debtSummary.open_cognitive}</strong>
+          </span>
+          <span className="debt-pill">
+            기술 <strong className="num">{debtSummary.open_technical}</strong>
+          </span>
+          <span className="debt-pill">
+            의도 <strong className="num">{debtSummary.open_intent}</strong>
+          </span>
+        </section>
+      )}
       <InboxList
         state={state}
         groups={groups}

@@ -29,6 +29,7 @@ import { Gateway } from './gateway/Gateway';
 import { Chat } from './chat/Chat';
 import { Ade } from './ade/Ade';
 import { canAccessAde } from './ade/access';
+import { explanationApi, screenForHomeViewPref, type DebtSummary, type HomeViewPref } from './explanationApi';
 import { meApi } from './orgApi';
 
 const currentHash = () => (typeof window === 'undefined' ? '' : window.location.hash);
@@ -67,6 +68,10 @@ export function Shell({ auth = LOCAL_FALLBACK, onAuthChanged = () => {} }: { aut
   /** The person's roles for role-gated screens (DEC-0093 §3); null until loaded (fail-closed). */
   const [myRoles, setMyRoles] = useState<string[] | null>(null);
   const adeAllowed = canAccessAde(myRoles);
+  /** Aggregate 3-fold debt summary for Option B inbox header (V20, DEC-0248). */
+  const [debtSummary, setDebtSummary] = useState<DebtSummary | null>(null);
+  const appliedInitialHome = useRef<string | null>(null);
+  const [homeResolved, setHomeResolved] = useState(() => !['', '#', '#/'].includes(currentHash()));
   const focusOn = me?.focus_on ?? false;
   const focusRef = useRef(false);
   focusRef.current = focusOn;
@@ -137,15 +142,41 @@ export function Shell({ auth = LOCAL_FALLBACK, onAuthChanged = () => {} }: { aut
   usePoll(
     async (alive, signal) => {
       const settings = await sessionsApi.me(signal);
-      if (alive()) setMe(settings);
+      if (!alive()) return;
+      setMe(settings);
+      setHomeResolved(true);
+      // Option D start screen (DEC-0246 §4): apply user's preferred home screen once when no hash was given.
+      const person = auth.person?.id ?? 'local';
+      if (appliedInitialHome.current !== person && typeof window !== 'undefined') {
+        appliedInitialHome.current = person;
+        if (window.location.hash === '' || window.location.hash === '#' || window.location.hash === '#/') {
+          const target = screenForHomeViewPref(settings.home_view_pref);
+          if (target !== 'inbox') {
+            window.history.replaceState(window.history.state, '', '#' + target);
+            setScreen(target);
+          }
+        }
+      }
     },
     60_000,
-    [],
-    () => {}, // focus mode stays as last read; the first screen's own poll reports a stopped server
+    [auth.person?.id],
+    () => setHomeResolved(true), // Keep the default inbox usable if preferences cannot be read.
+  );
+
+  usePoll(
+    async (alive, signal) => {
+      if (screen !== 'inbox') return;
+      const summary = await explanationApi.debtSummary(signal);
+      if (alive()) setDebtSummary(summary);
+    },
+    15_000,
+    [screen, refresh, auth.person?.id],
+    () => setDebtSummary(null), // debt summary is additive; never blocks the first screen
   );
 
   useEffect(() => {
     setMyRoles(null);
+    setDebtSummary(null);
   }, [auth.person?.id]);
 
   usePoll(
@@ -273,7 +304,7 @@ export function Shell({ auth = LOCAL_FALLBACK, onAuthChanged = () => {} }: { aut
         </header>
         <ProblemList problems={problems} onDismiss={() => setProblems({})} />
         <div className="content" ref={content} tabIndex={-1}>
-          {screen === 'inbox' && (
+          {screen === 'inbox' && (homeResolved || currentHash().startsWith('#inbox')) && (
             <Inbox
               items={items}
               error={inboxError}
@@ -287,6 +318,7 @@ export function Shell({ auth = LOCAL_FALLBACK, onAuthChanged = () => {} }: { aut
               onReload={() => setRefresh((r) => r + 1)}
               focusOn={focusOn}
               relayOn={me === null ? null : me.relay_enabled === true}
+              debtSummary={debtSummary}
             />
           )}
           {screen === 'sessions' && (
@@ -328,7 +360,16 @@ export function Shell({ auth = LOCAL_FALLBACK, onAuthChanged = () => {} }: { aut
             />
           )}
           {screen === 'risk' && <RiskRules onError={failed('risk')} onRead={() => cleared('risk')} />}
-          {screen === 'me' && <Me onError={failed('me')} onRead={() => cleared('me')} auth={auth} onAuthChanged={onAuthChanged} />}
+          {screen === 'me' && (
+            <Me
+              onError={failed('me')}
+              onRead={() => cleared('me')}
+              auth={auth}
+              onAuthChanged={onAuthChanged}
+              homeViewPref={(me?.home_view_pref ?? 'inbox_debt') as HomeViewPref}
+              onHomeViewPrefChanged={(next) => setMe((prev) => (prev ? { ...prev, home_view_pref: next } : prev))}
+            />
+          )}
           {screen === 'org' && <Org onError={failed('org')} onRead={() => cleared('org')} />}
           {screen === 'accounts' && <Accounts onError={failed('accounts')} onRead={() => cleared('accounts')} />}
           {screen === 'vault' && <Vault onError={failed('vault')} onRead={() => cleared('vault')} />}

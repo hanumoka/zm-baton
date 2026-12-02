@@ -64,6 +64,8 @@ export type MeView = {
   relay_wait_seconds: number;
   /** Whether the server relays permission requests and questions (ZM_BATON_RELAY=on). A server setting; no screen turns it on. */
   relay_enabled?: boolean;
+  /** Option D start-screen preference (DEC-0246 §4): default `inbox_debt`, switchable to `chat_bot` or `project_wiki`. */
+  home_view_pref?: 'inbox_debt' | 'chat_bot' | 'project_wiki';
 };
 
 export type NoticeStatus = 'acknowledged' | 'not_a_conflict' | 'resolved';

@@ -67,6 +67,8 @@ data class DocumentVersionView(
 	@JsonProperty("approved_at") val approvedAt: OffsetDateTime?,
 	/** Whether the person asking may approve it, and why not. */
 	val approve: DocumentActionView,
+	@JsonProperty("section_hashes") val sectionHashes: Map<String, String> = emptyMap(),
+	@JsonProperty("linked_code_refs") val linkedCodeRefs: List<String> = emptyList(),
 )
 
 /** A decision a document is linked to, as much as a link to it needs. */
@@ -96,6 +98,8 @@ class DocumentService(private val jdbc: JdbcClient, private val json: ObjectMapp
 	}
 
 	private val mapType = object : TypeReference<Map<String, Any?>>() {}
+	private val strMapType = object : TypeReference<Map<String, String>>() {}
+	private val strListType = object : TypeReference<List<String>>() {}
 
 	/** Most recently changed first. [query] matches the title and a Git document's path. With [viewer], those they may see. */
 	fun list(limit: Int, projectId: String?, source: String?, query: String?, viewer: Actor? = null): List<DocumentView> {
@@ -122,7 +126,9 @@ class DocumentService(private val jdbc: JdbcClient, private val json: ObjectMapp
 		val approver = access.approverFor(orgOf(id), "document_version")
 		val versions = jdbc.sql(
 			"""
-			select id, number, note, git_commit_sha, created_by, created_at, approved_by, approved_at
+			select id, number, note, git_commit_sha, created_by, created_at, approved_by, approved_at,
+			       section_hashes_json::text as section_hashes_json,
+			       linked_code_refs_json::text as linked_code_refs_json
 			  from document_versions where doc_id = :id order by number desc
 			""".trimIndent(),
 		).param("id", id).query { rs, _ -> version(rs, null, approver, actor) }.list()
@@ -177,10 +183,13 @@ class DocumentService(private val jdbc: JdbcClient, private val json: ObjectMapp
 	private fun version(rs: ResultSet, body: String?, approver: String, actor: String): DocumentVersionView {
 		val state = DocumentRules.state(rs.getString("approved_by"))
 		val approve = DocumentRules.approve(state, approver, actor)
+		val sectionHashes = rs.getString("section_hashes_json")?.let { json.readValue(it, strMapType) } ?: emptyMap()
+		val linkedCodeRefs = rs.getString("linked_code_refs_json")?.let { json.readValue(it, strListType) } ?: emptyList()
 		return DocumentVersionView(
 			rs.getString("id"), rs.getInt("number"), state, rs.getString("note"), body, rs.getString("git_commit_sha"),
 			rs.getString("created_by"), rs.getObject("created_at", OffsetDateTime::class.java), rs.getString("approved_by"),
 			rs.getObject("approved_at", OffsetDateTime::class.java), DocumentActionView(approve.allowed, approve.reason),
+			sectionHashes, linkedCodeRefs,
 		)
 	}
 
