@@ -45,6 +45,7 @@ describe('the sign-in screen', () => {
     expect(first).toContain('처음 설치한 서버다');
     expect(first).toContain('<code>ZM_BATON_ADMIN_PASSWORD</code>');
     expect(first).toContain('아이디 <code>admin</code>, 비밀번호 <code>admin</code>');
+    expect(first).toContain('이미 비밀번호를 정한 계정이면');
     expect(renderToStaticMarkup(<Login state={required()} onSignedIn={() => {}} />)).not.toContain('처음 설치한 서버다');
   });
 

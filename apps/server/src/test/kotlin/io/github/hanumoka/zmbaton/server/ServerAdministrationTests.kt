@@ -66,6 +66,7 @@ class ServerAdministrationTests @Autowired constructor(
 		val before = admin.obj(admin.call("GET", "/api/auth/state").second)
 		assertEquals(true, before["server_admin"])
 		assertEquals(true, before["server_setup_pending"])
+		assertEquals(true, web().obj(web().call("GET", "/api/auth/state").second)["first_install"], "the sign-in screen names the install account")
 		assertEquals(403, admin.send("POST", "/api/server/initialize", initialize, csrfHeader = "wrong").status)
 		assertEquals(400, admin.call("POST", "/api/server/initialize", """{"organization_name":" ","administrator_name":"a"}""").first)
 		val first = admin.call("POST", "/api/server/initialize", initialize)
@@ -74,6 +75,7 @@ class ServerAdministrationTests @Autowired constructor(
 		assertNotNull(admin.obj(first.second)["initialized_at"])
 		assertEquals(409, owner().call("POST", "/api/server/initialize", initialize).first)
 		assertEquals(false, owner().obj(owner().call("GET", "/api/auth/state").second)["server_setup_pending"])
+		assertEquals(false, web().obj(web().call("GET", "/api/auth/state").second)["first_install"], "and stops once the first setup is done")
 	}
 
 	@Test fun `concurrent initial setup succeeds exactly once`() {

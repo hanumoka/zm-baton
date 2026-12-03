@@ -120,8 +120,8 @@ class AuthController(
 		val csrf = if (settings.required && signedIn != null && token != null) logins.csrfFor(token) else null
 		val pending = settings.required && logins.ownersWithoutPassword().isNotEmpty()
 		val admin = person != null && administration.isAdministrator(person)
-		val setupNotDone = settings.required && administration.setupPending()
-		return AuthState(settings.mode.wire, settings.secure, ref, csrf, pending, admin, admin && setupNotDone, setupNotDone)
+		val setupNotDone = administration.setupPending()
+		return AuthState(settings.mode.wire, settings.secure, ref, csrf, pending, admin, admin && setupNotDone, settings.required && setupNotDone)
 	}
 }
 

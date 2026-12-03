@@ -77,7 +77,8 @@ function SignIn({ firstInstall, onSignedIn }: { firstInstall: boolean; onSignedI
       {firstInstall && (
         <p className="wn-lead">
           처음 설치한 서버다. 설치 설정(<code>ZM_BATON_ADMIN_USERNAME</code>·<code>ZM_BATON_ADMIN_PASSWORD</code>)에 적은 아이디와
-          비밀번호로 로그인한다. 적지 않았다면 아이디 <code>admin</code>, 비밀번호 <code>admin</code>이다. 로그인한 뒤 「나」에서 비밀번호를 바꾼다.
+          비밀번호로 로그인한다. 적지 않았다면 아이디 <code>admin</code>, 비밀번호 <code>admin</code>이다. 이미 비밀번호를 정한 계정이면 그
+          아이디와 비밀번호를 쓴다. 조직 설정을 마친 뒤 「나」에서 비밀번호를 바꾼다.
         </p>
       )}
       {error && (

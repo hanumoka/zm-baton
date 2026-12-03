@@ -4,6 +4,7 @@ import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.boot.ApplicationArguments
 import org.springframework.boot.ApplicationRunner
+import org.springframework.core.env.ConfigurableEnvironment
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Component
@@ -13,9 +14,25 @@ import org.springframework.stereotype.Component
  * means the default: `admin` for either. The two are chosen apart, so an installer may set only one.
  */
 data class InstallLogin(val login: String, val password: String, val defaultPassword: Boolean) {
+	/** Never the password: a log line or an error that prints this object must not carry it. */
+	override fun toString(): String = "InstallLogin(login=$login, defaultPassword=$defaultPassword)"
+
 	companion object {
 		const val DEFAULT_LOGIN = "admin"
 		const val DEFAULT_PASSWORD = "admin"
+		const val USERNAME_SETTING = "ZM_BATON_ADMIN_USERNAME"
+		const val PASSWORD_SETTING = "ZM_BATON_ADMIN_PASSWORD"
+
+		/**
+		 * The two settings as written. `@Value` and `Environment.getProperty` would read `${...}` and
+		 * `#{...}` inside the value, and a password may hold either: the account would get another password
+		 * than the installer wrote, or the server would not start. So this reads each property source's own
+		 * value, in Spring's order (command line, Java system properties, the environment, then files).
+		 */
+		fun fromSettings(environment: ConfigurableEnvironment): InstallLogin {
+			fun raw(name: String): String? = environment.propertySources.firstNotNullOfOrNull { it.getProperty(name)?.toString() }
+			return from(raw(USERNAME_SETTING), raw(PASSWORD_SETTING))
+		}
 
 		fun from(login: String?, password: String?): InstallLogin {
 			val name = login?.trim().orEmpty().ifEmpty { DEFAULT_LOGIN }
@@ -45,9 +62,8 @@ class AuthStartup(
 	private val settings: AuthSettings,
 	private val logins: LoginService,
 	private val jdbc: JdbcClient,
+	private val environment: ConfigurableEnvironment,
 	@Value("\${zm-baton.auth.setup-for:}") private val setupFor: String,
-	@Value("\${zm-baton.auth.admin-username:}") private val adminUsername: String,
-	@Value("\${zm-baton.auth.admin-password:}") private val adminPassword: String,
 ) : ApplicationRunner {
 	private val log = LoggerFactory.getLogger(AuthStartup::class.java)
 
@@ -57,7 +73,7 @@ class AuthStartup(
 			if (named != null) log.warn("ZM_BATON_AUTH_SETUP is ignored: this server is in local mode, where nobody signs in")
 			return
 		}
-		val install = InstallLogin.from(adminUsername, adminPassword)
+		val install = InstallLogin.fromSettings(environment)
 		for ((person, _) in logins.ownersWithoutPassword()) {
 			val made = try {
 				logins.createInstallLogin(person, install.login, install.password, install.defaultPassword)

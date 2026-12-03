@@ -1,7 +1,9 @@
 """Destructive fresh-install browser check. Use only an isolated, empty preview database.
 
-Install Python Playwright and Chromium. Supply BATON_PREVIEW_URL, BATON_SETUP_TOKEN,
-and BATON_EVIDENCE_DIR. Tokens/passwords are never printed or captured in screenshots.
+Install Python Playwright and Chromium. Supply BATON_PREVIEW_URL and BATON_EVIDENCE_DIR, and
+BATON_ADMIN_LOGIN / BATON_ADMIN_PASSWORD when the server was started with ZM_BATON_ADMIN_USERNAME /
+ZM_BATON_ADMIN_PASSWORD (default admin / admin, zm-docs DEC-0276). Passwords are never printed or
+captured in screenshots.
 """
 import json
 import os
@@ -16,7 +18,8 @@ from setup_recovery import evidence_directory
 def main():
     base = os.environ["BATON_PREVIEW_URL"].rstrip("/")
     assert urlparse(base).hostname in {"localhost", "127.0.0.1"}, "preview must be local"
-    token = os.environ["BATON_SETUP_TOKEN"]
+    admin_login = os.environ.get("BATON_ADMIN_LOGIN") or "admin"
+    admin_password = os.environ.get("BATON_ADMIN_PASSWORD") or "admin"
     out = evidence_directory(os.environ["BATON_EVIDENCE_DIR"])
     password = secrets.token_urlsafe(24)
     with sync_playwright() as pw:
@@ -50,13 +53,13 @@ def main():
                 capture(f"{name}-variant-{variant}")
                 style.evaluate("node => node.remove()")
 
-        assert call(owner, "GET", "/api/auth/state")["setup_pending"], "requires an empty install"
+        state = call(owner, "GET", "/api/auth/state")
+        assert state["first_install"] and not state["setup_pending"], "requires an empty install"
         page.goto(base)
-        page.get_by_label("설정 코드", exact=True).fill(token)
-        page.get_by_label("아이디", exact=True).fill("preview-owner")
-        page.get_by_label("새 비밀번호(12자 이상)", exact=True).fill(password)
-        page.get_by_label("새 비밀번호 한 번 더", exact=True).fill(password)
-        page.get_by_role("button", name="비밀번호 정하고 로그인", exact=True).click()
+        expect(page.get_by_text("처음 설치한 서버다")).to_be_visible()
+        page.get_by_label("아이디", exact=True).fill(admin_login)
+        page.get_by_label("비밀번호", exact=True).fill(admin_password)
+        page.get_by_role("button", name="로그인", exact=True).click()
         expect(page.get_by_role("heading", name="내 조직의 서버 시작하기")).to_be_visible()
         expect(page.get_by_label("조직 이름", exact=True)).to_have_value("")
         expect(page.get_by_label("관리자 이름", exact=True)).to_have_value("")
@@ -112,8 +115,8 @@ def main():
         call(member_ctx, "PUT", "/api/server/administrator", {"user_id": "usr_owner"})
         assert not errors, errors
         owner.storage_state(path=str(out / "owner-browser-state.json"))
-        (out / "preview-login.json").write_text(json.dumps({"login": "preview-owner", "password": password}), encoding="utf-8")
-        (out / "browser-results.json").write_text(json.dumps({"passed": ["fresh password", "keyboard setup", "single initialization", "solo and team layouts", "administrator transfer", "old administrator denied", "active administrator protected"], "page_errors": errors}, ensure_ascii=False, indent=2), encoding="utf-8")
+        (out / "preview-login.json").write_text(json.dumps({"login": admin_login, "password": admin_password}), encoding="utf-8")
+        (out / "browser-results.json").write_text(json.dumps({"passed": ["install account sign-in", "keyboard setup", "single initialization", "solo and team layouts", "administrator transfer", "old administrator denied", "active administrator protected"], "page_errors": errors}, ensure_ascii=False, indent=2), encoding="utf-8")
         browser.close()
     print("PASS: fresh installation, keyboard setup, administrator transfer; screenshots at 1440 and 390px")
 
