@@ -248,3 +248,34 @@
 - **소유자 호출 조건 1·2 해당.** 조건 1은 `apps/desktop/src/main.ts`, 서버 인증 경로의 `AuthApi.kt`·`AuthStartup.kt`·`Logins.kt`, `apps/web/src/auth/Login.tsx`다. 조건 2는 `apps/server/src/main/resources/application.properties`, `deploy/compose/.env.example`, `deploy/compose/compose.yaml`이다. DB 마이그레이션 변경은 없다. 조건 3에 해당하지 않으며 4·5와 관련한 이견·면제 요청은 접수되지 않았다. 소유자 호출 근거는 **확인 못 함**이다. `gh pr view 61 -R hanumoka/zm-baton`은 프록시 연결 거부로 원격 HEAD·PR 본문·결정 댓글·CI를 확인하지 못했다.
 
 **최종 판정 — 병합 막음**
+
+## 7차 검토 — 6757645
+
+19·25·26번 모두 해소됐다. 같은 서버의 창을 교체하면서 응답 순서를 제어한 시험에서 마지막 창이 저장한 토큰으로 self가 200을 반환했다. 새 병합 막음 지적은 없다.
+
+- 검토자 · Codex CLI 0.173.0 / GPT-6 / 독립 검토자 / 세션 `01a23b2e-f950-7090-a339-48caf8d77e6b` (`CODEX_THREAD_ID`). 구현 커밋에 Claude Opus 5.5 공동 작성 표시가 있고 이 Codex 세션은 구현에 참여하지 않았다. 작성 세션 번호는 제공받지 못했다.
+- 적용 기준 · `AGENTS.md`, zm-baton 검토 기준 v0.5. PR #61의 검토 대상은 `6757645ffca28d0763c98f6f3d16305ca6cd81b3`, 공통 조상은 `45d75d6fa88ff7b0713a88b8fc6834f45f3b16c3`이다. 6차 대상 이후의 전체 차이와 PR 전체의 변경 경로를 확인했다.
+
+### 이전 지적의 처리
+
+| 번호 | 결과 · 확신 | 확인한 근거 |
+|---|---|---|
+| 19 | 해소 · 높음 | `apps/desktop/src/connect.ts:217`은 self 200의 기기 번호가 저장 번호와 일치하는지 소유자 분기 전에 검사한다. 단위 시험에서 같은 사람·다른 기기와 다른 사람·다른 기기 모두 오류, POST 0회, 파일 원문 보존이었다. 같은 기기이면 본인 소유는 유지하고 타인 소유는 재발급 없이 신규 등록했다. |
+| 25 | 해소 · 높음 | `apps/desktop/src/main.ts:335`, `:388`에서 모든 창의 연결이 큐 하나를 거친다. `connect.ts:228`, `:235`, `:204`에서 재발급, 신규 등록, 파일 쓰기 직전에 각각 현재 창을 검사한다. 이전 창의 self 401을 보류하고 같은 서버의 새 창을 열었다. 새 창은 기다렸고, 401을 풀자 새 창만 재발급했다. 이전 창의 재발급 POST를 이미 보낸 시점에 창을 바꿔도 새 창이 마지막으로 발급받아 저장했고 그 토큰의 self가 200이었다. 이전 창에 403을 돌려준 경우에도 이전 창의 후속 등록 POST는 0회였다. |
+| 26 | 해소 · 높음 | `apps/desktop/src/connect.ts:90`의 `readSettings`가 JSON 객체의 키를 복사하고 문자열이 아닌 `server`만 지운다. `main.ts:195`는 저장 직전에 다시 읽고 새 주소를 덧쓴다. 단위 시험에서 서버 변경 뒤 중첩된 `extra.enabled`가 보존됐고 숫자 주소와 `keep: 1`을 함께 읽으면 `keep`만 남았다. |
+
+### 큐·문서와 고도화 후보
+
+- 실제 빌드의 `oneAtATime`에 차례로 두 작업을 넣었다. 첫 호출자는 작업이 던진 오류 객체를 그대로 받았고 두 번째 호출자는 정상 반환값을 받았다. 오류를 흡수하는 대상은 다음 작업이 기다리는 내부 Promise다. `DeviceWatch.tick`의 호출자는 연결 오류를 받아 현재 창에 경고할 수 있다.
+- 세 창을 차례로 열고 첫 작업을 보류한 채 대기 중인 둘째 창을 닫았다. 둘째 창은 차례가 왔을 때 `connectDevice`를 건너뛰었고 기기 조회·POST·알림이 모두 없었다. 마지막 창만 성공 알림을 받았다. `main.ts:389`의 대기 취소 결과는 리터럴 `'stale'`이며 `ConnectResult`에 포함된다. 호출부는 `connected`와 `rekeyed`에서만 성공을 알린다.
+- `docs/stage1/desktop-app.md`의 「앱이 저장하는 것」 표와 5·8항은 다른 설정 키 보존, self 응답의 번호 불일치, 창 교체 후 추가 요청·쓰기 중단을 코드와 같은 범위로 설명한다. 이미 보낸 POST는 서버에서 처리될 수 있다. 그 응답으로 닫힌 창이 파일을 덮지 않는다는 점까지 확인했다.
+- 새 고도화 후보·구조 부채 후보 없음.
+
+### 검증 범위와 소유자 호출
+
+- 검토자 환경 · Windows, Git 2.53.0.windows.2, Node v24.16.0, TypeScript 7.0.2. `git diff --check aea61a7..HEAD`와 `git diff --check origin/main...HEAD` 통과. 데스크톱 `tsc -p apps/desktop --outDir <임시 폴더>` 통과. 생성된 JS 3개의 해시가 기존 dist와 일치했다. 저장소 루트에서 `node --test --test-isolation=none apps/desktop/test/connect.test.mjs` 19건 통과. 큐 추가 시험은 그 dist의 주 프로세스 코드와 연결 함수를 Node로 실행하고 Electron 창·서버 응답만 모의했다.
+- 작성자는 데스크톱 tsc, 단위 시험 19건, Electron 거부 시험 통과를 보고했다. required 서버에서 소유자 다음에 구성원의 새 기기를 등록한 뒤 소유자 토큰이 유지됐고, 주 프로세스 검사기로 메뉴를 두 번 눌러도 설정 창 하나만 열리며 취소 시 기존 창 유지와 새 서버의 별도 파티션 사용을 확인했다고 보고했다.
+- 검토자가 다시 실행하지 않은 범위는 실제 Electron 거부·메뉴 시험, DevTools 로그인 흐름, 패키징, 서버·웹·Go 통합 시험이다. 비공개 DEC-0278 원문은 대조하지 않았다.
+- **소유자 호출 조건 1·2 해당.** 조건 1은 `apps/desktop/src/main.ts`, 서버 인증 경로의 `AuthApi.kt`·`AuthStartup.kt`·`Logins.kt`, `apps/web/src/auth/Login.tsx`다. 조건 2는 `apps/server/src/main/resources/application.properties`, `deploy/compose/.env.example`, `deploy/compose/compose.yaml`이다. 조건 3에 해당하지 않고 4·5의 이견·면제 요청은 접수되지 않았다. 소유자 호출 근거는 **확인 못 함**이다. 로컬 원격 추적 브랜치는 대상 커밋과 일치했다. `gh pr view 61 -R hanumoka/zm-baton`은 프록시 연결 거부로 실패해 원격 HEAD·PR 본문·소유자 결정 댓글·CI는 미확인이다. 실제 병합 전에는 소유자 결정 댓글 확인이 필요하다.
+
+**최종 판정 — 병합 가능**
