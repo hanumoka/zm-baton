@@ -23,7 +23,15 @@
 
 1. 빈 `zm_baton` DB에 서버(`main@fce9cc9`)를 띄우니 Flyway가 V1~V20을 적용했고 `/actuator/health`가 `UP`이었다. 웹 화면 `/`는 200이었다.
 2. `zm-baton login --server http://127.0.0.1:18081`로 기기를 등록했다. `zm-baton status`가 「서버 응답: 정상」을 보였다.
-3. `zm-baton ade serve --allowed-origins http://127.0.0.1:18081`이 `127.0.0.1:18082`에서만 받았다. 토큰 없는 요청과 허용하지 않은 `Origin` 요청은 둘 다 403이었다.
+3. `zm-baton ade serve --allowed-origins http://127.0.0.1:18081`이 `127.0.0.1:18082`에서만 받았다. `GET /api/ade/repos`로 출처 검사와 토큰 검사를 나눠 확인했다. 데몬은 `Origin`을 먼저 보고(없거나 허용 밖이면 403) 그다음 토큰을 본다(없거나 틀리면 401).
+
+   | `Origin` | 토큰(`Authorization: Bearer`) | 응답 |
+   |---|---|---|
+   | 없음 | 없음 | 403 |
+   | `http://evil.example` | 맞는 토큰 | 403 |
+   | `http://127.0.0.1:18081` | 없음 | 401 |
+   | `http://127.0.0.1:18081` | 틀린 토큰 | 401 |
+   | `http://127.0.0.1:18081` | 맞는 토큰 | 200 |
 4. `zm-baton agent`가 「agent started」를 남기고 기다렸다. 등록한 저장소가 없다는 경고만 나왔다. Ctrl+C(SIGINT)로 「agent stopped」를 남기고 끝났다.
 5. `apps/desktop`에서 `npm start`로 Electron이 떴다. 이 세션에는 화면을 찍을 권한이 없어 창 내용은 보지 못했다.
 
@@ -34,35 +42,44 @@
 1. `522f5f9`(V16까지 있는 커밋)로 서버를 별도 DB `zm_baton_v16`, 포트 18091에 띄웠다. V1~V16이 적용됐다.
 2. 같은 커밋의 `zm-baton import zm-docs --apply`로 소유자 허브의 커밋된 기록을 넣었다. 프로젝트 10건, 작업 34건, 결정 267건이다.
 3. 웹 API로 작업 3건, `DCS-` 결정 2건, 제품 문서 2건을 더 만들었다.
-4. 서버를 끄고 모든 표의 건수와 핵심 표의 내용 요약값을 남긴 뒤 `pg_dump -Fc`로 떴다.
-5. 새 DB `zm_baton_upg`에 `pg_restore`하고 `main@fce9cc9` 서버를 포트 18092에 띄웠다. Flyway가 V17~V20 네 개만 적용했다.
-6. 다시 셌다.
+4. 서버를 끄고 `pg_dump -Fc`(사용자 지정 형식 아카이브)로 떴다.
+5. 새 DB에 그 아카이브를 `pg_restore`하고 `main@fce9cc9` 서버를 포트 18092에 띄웠다. Flyway가 V17~V20 네 개만 적용했다. 서버를 끈 뒤 비교했다.
 
 | 확인 | 결과 |
 |---|---|
-| V16에 있던 표 건수 | 전부 같다. 다른 것은 `flyway_schema_history` 16 → 20뿐이다 |
-| 내용 요약값(md5) — `work_items`(id·제목·단계), `decisions`(id·질문·상태·절), `documents`(id·제목), `document_versions`(문서·판·본문), `projects`(id·이름), `audit_log`(id) | 여섯 개 모두 같다 |
+| V16에 있던 표 44개(`flyway_schema_history` 제외) 전체 행 — 표마다 V16 시점의 **모든 열**로 행 하나씩 md5를 내고, 정렬해 다시 md5를 낸다 | 44개 표, 966행 모두 건수와 요약값이 같다 |
+| 비교가 변화를 잡는가 — 업그레이드한 DB의 `audit_log` 한 행의 `details`에 값 하나를 더했다가 되돌림 | 더한 동안 `audit_log`만 달라졌고, 되돌리니 다시 같았다 |
+| `flyway_schema_history` | 16행 → 20행 |
 | V20 서버 API | `GET /api/work-items?limit=500` 37건, `GET /api/decisions?limit=500` 269건 |
 | V17~V20이 새로 만든 표 16개 | 모두 0건 |
 
-내용 요약값은 다음 질의로 낸다. 업그레이드 전후 DB에서 같은 질의를 돌려 비교한다.
+행을 문자열로 바꿀 때 `ROW(...)::text`를 쓰므로 `NULL`인 칸은 빈 칸으로 남고 그 행이 빠지지 않는다. 비교 순서는 다음과 같다.
+
+1. V16 DB에서 아래 질의를 돌려, 표마다 비교 질의 한 줄씩을 만든다. 열 목록이 V16 시점으로 고정된다.
+2. 만든 질의를 업그레이드 전 DB와 업그레이드 뒤 DB에서 각각 돌린다.
+3. 두 결과를 `diff`한다.
 
 ```sql
-SELECT 'work_items', md5(string_agg(id||'|'||title||'|'||stage, ',' ORDER BY id)) FROM work_items
-UNION ALL SELECT 'decisions', md5(string_agg(id||'|'||coalesce(question,'')||'|'||status||'|'||coalesce(sections::text,''), ',' ORDER BY id)) FROM decisions
-UNION ALL SELECT 'documents', md5(string_agg(id||'|'||title, ',' ORDER BY id)) FROM documents
-UNION ALL SELECT 'document_versions', md5(string_agg(doc_id||'|'||number||'|'||body_markdown, ',' ORDER BY doc_id, number)) FROM document_versions
-UNION ALL SELECT 'projects', md5(string_agg(id||'|'||name, ',' ORDER BY id)) FROM projects
-UNION ALL SELECT 'audit_log', md5(string_agg(id::text, ',' ORDER BY id)) FROM audit_log;
+SELECT format(
+  'SELECT %L AS t, count(*) AS n, coalesce(md5(string_agg(h, %L ORDER BY h)), %L) AS digest FROM (SELECT md5(ROW(%s)::text) AS h FROM %I) r;',
+  c.table_name, ',', 'empty', string_agg(quote_ident(c.column_name), ', ' ORDER BY c.ordinal_position), c.table_name)
+FROM information_schema.columns c
+WHERE c.table_schema = 'public'
+  AND c.table_name IN (SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename <> 'flyway_schema_history')
+GROUP BY c.table_name ORDER BY c.table_name;
 ```
+
+처음 돌렸을 때는 표 건수와 여섯 표의 일부 열만 비교했다. 독립 검토가 그것만으로는 전체 보존을 말할 수 없다고 지적해, 같은 V16 아카이브를 새 DB에 다시 복원해 위 방법으로 다시 쟀다.
 
 ## 3단계: 백업과 따로 둔 금고 키로 복원한다
 
-1. 업그레이드한 서버에서 `POST /api/vault/items`로 시험용 임의 값을 개인 범위에 등록했다(`kek_key_id` `kek-v1`). 곧바로 `reveal`하니 같은 값이었다.
-2. `pg_dump`로 떴다. 평문 덤프에 그 값의 원문과 금고 키 문자열은 없었다.
-3. 새 `postgres:17` 컨테이너(포트 15433, 다른 DB 비밀번호)에 `pg_restore`했다.
+1. 2단계의 첫 업그레이드 DB에서 서버를 띄우고 `POST /api/vault/items`(`scope` `personal`, `secret_ref`, `secret_value`)로 시험용 임의 값을 등록했다. 생성 응답의 `kek_key_id`는 `kek-v1`이었다. 곧바로 `POST /api/vault/items/{id}/reveal`(`reason` 필수)을 부르니 응답의 `plaintext`가 같은 값이었다.
+2. 백업을 두 가지로 떴다.
+   - 복원용: `pg_dump -Fc`(사용자 지정 형식 아카이브). 3번에서 `pg_restore`에 넣었다.
+   - 검사용: `pg_dump`(평문 SQL)를 파일로 남기지 않고 바로 `grep`했다. 그 값의 원문과 금고 키 문자열이 둘 다 없었다.
+3. 새 `postgres:17` 컨테이너(포트 15433, 다른 DB 비밀번호)에 복원용 아카이브를 `pg_restore`했다.
 4. 무작위로 만든 **다른 키**로 서버를 띄워 `reveal`하니 거절됐다. 서버 로그에는 `failed to unwrap vault DEK`가 남았고 응답은 500이었다(아래 「남은 것」).
-5. 백업 시점과 **같은 키**로 다시 띄워 `reveal`하니 원래 값과 같았다.
+5. 백업 시점과 **같은 키**(같은 `ZM_BATON_VAULT_KEK_ID`)로 다시 띄워 `reveal`하니 원래 값과 같았다.
 6. 복원한 DB의 `vault_access_requests`에 열람 2건, `audit_log`에 `vault.created` 1건·`vault.revealed` 2건이 있었다. 서버 로그 네 개 어디에도 원문은 없었다.
 
 ## 남은 것
