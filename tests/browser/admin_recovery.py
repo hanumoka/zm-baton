@@ -24,6 +24,9 @@ def main():
     assert urlparse(base).hostname in ('127.0.0.1', 'localhost'), 'use a local disposable preview'
     out = evidence_directory(os.environ['BATON_EVIDENCE_DIR'])
     login = json.loads(Path(os.environ['BATON_FIXTURE_LOGIN_FILE']).read_text(encoding='utf-8-sig'))
+    # An older server_admin.py wrote only preview-owner and the password both accounts share.
+    if 'member_login' not in login and login.get('login') == 'preview-owner':
+        login = {**login, 'member_login': 'preview-member'}
     assert login.get('member_login') == 'preview-member', 'requires the synthetic fixture from server_admin.py'
     member_login = {'login': login['member_login'], 'password': login['password']}
     login = {'login': login['login'], 'password': login['password']}

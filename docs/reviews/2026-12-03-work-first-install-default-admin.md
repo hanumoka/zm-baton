@@ -88,3 +88,38 @@
 - 소유자 결정 댓글·PR 본문의 여덟 항목·원격 최신 커밋·CI는 확인하지 못했다. `gh pr view 61`은 네트워크 연결 거부로 끝났다. 요청에 적힌 CLI 기능 결정과 PR 병합 결정은 별개다. 기본 관리자 비밀번호 정책과 DEC-0276 7항의 관리자 이전 정책은 요청대로 판정 범위에서 제외했다.
 
 **최종 판정 — 병합 막음**
+
+## 3차 검토 — b75d88e
+
+**판정은 병합 막음이다.** 새 설치에서 두 브라우저 시험이 계정을 주고받는 문제는 해소됐다. 다만 기존 미리보기의 복원 시험은 새 검사에서 중단된다. Unix에서는 터미널 속성 조회 실패와 에코 변경 도중의 중단을 구별하지 못하는 경로가 남았다.
+
+- 검토자 · Codex CLI 0.173.0 / GPT-6 / 독립 검토자 / 세션 `01a23b0d-397c-7d93-a41c-3f04f8f03bb6`. 실행 환경의 `CODEX_THREAD_ID`와 `CODEX_SESSION_ID`가 일치한다. 구현 커밋에는 Claude Opus 5.5 공동 작성 표시가 있고 이번 Codex 세션은 구현에 참여하지 않았다. 작성 세션 번호는 제공받지 못했다.
+- 적용 기준 · `AGENTS.md`, zm-baton 검토 기준 v0.5. PR #61의 검토 대상은 `b75d88e73fc0db4d22c2f5ee162aeff483afa3ec`, 공통 조상은 `45d75d6fa88ff7b0713a88b8fc6834f45f3b16c3`이다. 수정 범위는 `git diff 7999ca2..HEAD`로 확인했다. 아래 Go 파일에서 `auth.go`는 `apps/agent/internal/session/`, 터미널 관련 파일은 `apps/agent/cmd/zm-baton/` 아래에 있다.
+
+### 이전 지적과 고도화 후보
+
+| 번호 | 결과 | 근거 |
+|---|---|---|
+| 6 | 새 설치 경로 해소 | `tests/browser/server_admin.py:25`, `:85`, `:96`, `:122`에서 설치 암호를 난수로 바꾸고 구성원에게도 그 난수를 설정한다. 저장하는 필드는 `login`, `member_login`, `password`다. `tests/browser/admin_recovery.py:27`과 `:43`에서 두 계정을 각각 구성해 로그인한다. 작성자는 빈 required 서버에서 두 시험을 순서대로 통과했다. 기존 자료의 회귀는 아래 10번이다. |
+| 7 | 해소 | `auth.go:62`가 첫 로그인 POST 전에 전용 HTTP 클라이언트에 `ErrUseLastResponse`를 설정한다. `auth.go:205`에서 로그인마다 새 클라이언트를 만든다. 기기 등록·재발급·로그아웃까지 같은 객체를 써서 같은 출처를 포함한 모든 리디렉션을 거절한다. 먼저 실행하는 모드 조회에는 사람 비밀번호·쿠키·CSRF가 없다. `apps/agent/internal/session/auth_test.go:305`는 307 응답 뒤 목적지 요청이 0건인지 검사한다. |
+| 8 | 해소 | `terminal_other.go:15`가 파일·파이프를 제외하고 `:18`에서 문자 장치의 `stty -g` 성공까지 요구한다. 따라서 일반 로그인에서 `/dev/null`은 코드 승인으로 간다. `apps/agent/cmd/zm-baton/auth_test.go:219`가 null 장치를 직접 연다. Windows는 `terminal_windows.go:17`에서 콘솔 모드를 조회한다. |
+| 9 | 부분 해소 | `login_password.go:102`에서 Ctrl+C 수신을 먼저 등록하고, 에코 차단과 복원 함수 대입을 같은 뮤텍스로 보호한 뒤 프롬프트를 쓴다. 정상 입력·읽기 오류 모두 원래 모드를 복원한 뒤 신호 처리를 해제한다. 신호 처리 고루틴은 같은 락을 얻어 복원한 뒤 종료 코드 130으로 끝난다. Windows는 `terminal_windows.go:24`와 `:30`에서 저장한 모드 전체를 되돌리고, Unix도 `terminal_other.go:25`에서 저장한 모드를 사용한다. Unix 자식 명령이 중단되는 경우는 아래 12번이다. |
+| 후보 1 · 로그아웃 | 부분 해소 | `auth.go:281`의 지연 호출은 로그인 성공 뒤 등록 실패·재발급 403에도 별도 5초 컨텍스트로 정리한다. `auth.go:284`는 실패를 알리고 발급된 기기 토큰을 보존한다. `apps/agent/internal/session/auth_test.go:331`이 경고와 토큰을 검사한다. 쿠키 수신 뒤 로그인 응답 해석이 실패하거나 CSRF가 누락되면 `auth.go:73`, `:76`, `:270`에서 정리 등록 전에 반환한다. 서버 세션이 남을 가능성과 안내 누락은 고도화 후보로 남는다. 검토 항목 5·7, 심각도 중간, 확신 높음, 병합 막음 없음. |
+| 후보 2 · 전송 주소와 표준 입력 | 부분 해소 | `client.go:38`이 스킴을 HTTP·HTTPS로 한정하고 `auth.go:263`이 비밀번호를 읽기 전에 HTTPS, 소문자 localhost 또는 루프백 IP인지 검사한다. 사설망의 평문 HTTP는 거절하며 IPv6 루프백도 허용한다. `auth.go:301`의 문자열 비교 때문에 대소문자가 섞인 localhost는 거절된다. `login_password.go:37`은 터미널로 판별하면 명시적인 `--password-stdin`에도 숨김 입력을 쓴다. 판별 실패 경로는 11번이다. |
+
+### 남은 병합 막음 지적
+
+| 번호 | 위치 | 검토 항목 | 심각도 · 확신 | 병합 막음 | 근거와 수정 확인 기준 |
+|---|---|---|---|---|---|
+| 10 | `tests/browser/admin_recovery.py:27` | 1, 7 | 중간 · 높음 | 예 | 공통 조상의 `server_admin.py:115`가 만든 파일에는 `login`과 `password`만 있다. 복원된 미리보기에서 이 파일을 쓰면 `--before`를 포함해 브라우저를 열기도 전에 단언이 실패한다. 두 커밋에서 생산자의 사전식과 소비자의 검사식을 직접 읽어 합성값으로 평가한 결과는 `accepted False`였다. 새 형식을 유지하면서 종전 합성 관리자 `preview-owner`의 구형 자료도 기존 구성원 `preview-member`로 읽는지 확인해야 한다. |
+| 11 | `terminal_other.go:18`, `login_password.go:24`, `login_password.go:40` | 1, 5 | 중간 · 높음 | 예 | 실제 Unix 터미널이어도 PATH에서 `stty`를 찾지 못하면 판별 결과가 false다. 이때 `--password-stdin`은 에코를 끄지 않고 첫 줄을 읽는다. 터미널 속성을 조회할 수 없는 환경에서는 비밀번호 읽기 전에 오류를 내거나 터미널 여부를 독립적으로 판별해야 한다. 파일·파이프 입력과 `/dev/null`의 기존 동작도 함께 확인할 수 있다. |
+| 12 | `terminal_other.go:29`, `terminal_other.go:32`, `login_password.go:119` | 1, 7 | 중간 · 중간 | 예 | Unix에서 전경 프로세스 그룹의 Ctrl+C는 별도 프로세스인 `stty -echo`에도 전달될 수 있다. 자식이 속성을 바꾼 직후 정상 종료 전에 중단되면 호출자는 오류와 nil을 반환하고, 이미 읽은 원래 모드를 버린다. 고루틴이 뮤텍스를 얻더라도 복원 함수는 아직 빈 함수다. 사용자의 셸에 에코가 꺼진 채 남을 수 있어 기존 설정 보존 기준에 해당한다. 원래 모드를 확보한 뒤에는 변경 명령의 실패 경로에서도 복원하고, 변경 후 오류를 반환하는 경우에 복원이 시도되는지 확인해야 한다. 이 타이밍은 실행으로 재현하지 않았다. |
+
+### 검증 범위와 소유자 호출
+
+- Windows, Git 2.53.0.windows.2에서 두 범위 `7999ca2..HEAD`, `origin/main...HEAD`의 `git diff --check`가 통과했다. Python AST로 두 브라우저 파일의 구문과 위 10번의 호환성 검사식을 확인했다. `docs/stage1/auth.md:96`~108의 전송 주소·입력·로그아웃 안내와 `docs/stage1/server-administration.md:69`의 설치 암호 변경 절차를 구현과 대조했다. 별도 구조 부채 후보는 없다.
+- 작성자가 보고한 검증은 Linux `golang:1.27`의 `go vet ./...`·`go test ./...`, `GOOS=windows go vet ./cmd/...`와 Windows 빌드, 새 브라우저 자료로 두 시험 연속 통과, Windows CLI의 표준 입력 로그인과 상태 「정상」, `--web < /dev/null`의 코드 표시다. 마지막 명령은 명시적 웹 경로를 검사한다. 자동 전환은 null 장치 단위 시험이 다룬다.
+- 검토 세션에는 PATH에 Go가 없고 Docker 엔진 접근이 거부됐다. Go·서버·웹·브라우저 통합 시험은 재실행하지 않았다. 실제 Windows·Unix 콘솔에서 정상 입력과 Ctrl+C의 복원은 작성자와 검토자 모두 미검증이다. 308 및 기기 등록·재발급·로그아웃 리디렉션은 같은 클라이언트 경로를 코드로 확인했다.
+- **소유자 호출 조건 1·2 해당.** 조건 1은 서버 `auth/AuthApi.kt`, `auth/AuthStartup.kt`, `auth/Logins.kt`와 `apps/web/src/auth/Login.tsx`다. 조건 2는 `apps/server/src/main/resources/application.properties`, `deploy/compose/.env.example`, `deploy/compose/compose.yaml`이다. DB 마이그레이션 변경은 없다. 조건 3은 해당하지 않고 조건 4·5의 이견이나 면제 요청은 접수되지 않았다. 소유자 호출 근거는 **확인 못 함**이다. `gh pr view 61`은 네트워크 연결 거부로 실패해 원격 HEAD·PR 본문·결정 댓글·CI를 확인하지 못했다.
+
+**최종 판정 — 병합 막음**
