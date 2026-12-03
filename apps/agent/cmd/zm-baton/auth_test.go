@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -212,5 +213,20 @@ func TestLoginTakesThePasswordFromStandardInputForAScriptAndNeverPrintsIt(t *tes
 	out.Reset()
 	if code := run([]string{"login", "--server", url, "--password-stdin"}, strings.NewReader(cliPassword+"\n"), &out, &out); code != 1 || !strings.Contains(out.String(), "--user") {
 		t.Fatalf("--password-stdin without --user exited %d: %s", code, out.String())
+	}
+}
+
+func TestANullDeviceIsNoTerminalSoTheCodeIsShownInstead(t *testing.T) {
+	null, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	if isTerminal(null) {
+		t.Fatal("the null device was taken for a terminal")
+	}
+	ask, err := passwordSource(null, io.Discard, "owner", false, false)
+	if err != nil || ask != nil {
+		t.Fatalf("passwordSource = %v, %v", ask != nil, err)
 	}
 }

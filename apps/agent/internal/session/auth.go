@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -53,7 +54,12 @@ func (c *Client) Rekey(ctx context.Context, deviceID string) (DeviceLogin, error
 // SignIn signs a person in with their login name and password, as the Web screen does, so this client
 // can register a device in their name on a server in required mode. The sign-in cookie stays in this
 // client only; nothing of it is saved.
+//
+// From here on this client follows no redirect: a 307 or 308 would send the password again, and later
+// the CSRF header, to wherever the server pointed, and the cookie jar does not tell ports apart. A
+// redirect answer stays an answer, so the call fails with its status.
 func (c *Client) SignIn(ctx context.Context, login, password string) error {
+	c.http.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if c.http.Jar == nil {
 		jar, err := cookiejar.New(nil)
 		if err != nil {
@@ -250,7 +256,13 @@ func registerOrRekey(ctx context.Context, client *Client, opt LoginOptions, reus
 // passwordLogin signs in, registers (or rekeys) the device in the person's name, and signs out even
 // when registering fails. A refused sign-in is said in the server's words, without the HTTP error
 // itself: a 401 here means the password, not this device's token.
+//
+// A password goes over plain HTTP only to this PC (loopback): anywhere else the server must be HTTPS,
+// or the person uses the code approved on the Web (--web), which sends no password from here.
 func passwordLogin(ctx context.Context, client *Client, opt LoginOptions, reuse string) (DeviceLogin, bool, error) {
+	if !safeForPassword(client.base) {
+		return DeviceLogin{}, false, errors.New("이 서버 주소는 HTTPS가 아니어서 비밀번호를 보내지 않는다. https:// 주소를 쓰거나 zm-baton login --web으로 웹에서 코드를 허락한다")
+	}
 	login, password, err := opt.Password()
 	if err != nil {
 		return DeviceLogin{}, false, err
@@ -269,9 +281,28 @@ func passwordLogin(ctx context.Context, client *Client, opt LoginOptions, reuse 
 	defer func() {
 		out, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = client.SignOut(out)
+		if err := client.SignOut(out); err != nil && opt.Show != nil {
+			fmt.Fprintln(opt.Show, "로그아웃하지 못했다. 이 명령이 만든 로그인은 기한이 지나면 끝난다. 바로 끝내려면 웹 「나」에서 비밀번호를 바꾼다(다른 로그인이 모두 끝난다).")
+		}
 	}()
 	return registerOrRekey(ctx, client, opt, reuse)
+}
+
+// safeForPassword is true for an HTTPS server and for plain HTTP to this PC only.
+func safeForPassword(base string) bool {
+	u, err := url.Parse(base)
+	if err != nil {
+		return false
+	}
+	if u.Scheme == "https" {
+		return true
+	}
+	host := u.Hostname()
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func codeLogin(ctx context.Context, client *Client, opt LoginOptions, deviceID string) (DeviceLogin, error) {

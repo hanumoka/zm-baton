@@ -23,6 +23,9 @@ type authServer struct {
 	// password, when set, is the one sign-in accepts; device calls then need its cookie and CSRF token.
 	password  string
 	signedOut bool
+	// redirectTo, when set, answers the sign-in with a 307 to it; logoutFails answers sign-out with 500.
+	redirectTo  string
+	logoutFails bool
 }
 
 const fakeToken = "zmbd_synthetic-device-token"
@@ -41,6 +44,10 @@ func (s *authServer) handler(t *testing.T) http.HandlerFunc {
 			}
 		}
 		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/auth/login" && s.redirectTo != "":
+			http.Redirect(w, r, s.redirectTo+"/api/auth/login", http.StatusTemporaryRedirect)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/auth/logout" && s.logoutFails:
+			w.WriteHeader(http.StatusInternalServerError)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/auth/login":
 			var body map[string]string
 			_ = json.NewDecoder(r.Body).Decode(&body)
@@ -292,5 +299,43 @@ func TestALocalServerAsksNoPassword(t *testing.T) {
 	})
 	if err != nil || res.Config.DeviceID != "dev_new" {
 		t.Fatalf("login = %+v, %v", res, err)
+	}
+}
+
+func TestASignInRedirectIsNotFollowedSoThePasswordGoesNowhereElse(t *testing.T) {
+	other, otherURL := startAuthServer(t, "required")
+	s, url := startAuthServer(t, "required")
+	s.password, s.redirectTo = "synthetic password 1", otherURL
+	_, err := Login(context.Background(), LoginOptions{
+		Server: url, Name: "pc", Password: func() (string, string, error) { return "owner", "synthetic password 1", nil },
+	})
+	if err == nil || !strings.Contains(err.Error(), "307") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(other.seen) != 0 {
+		t.Fatalf("the redirect target was called: %v", other.seen)
+	}
+}
+
+func TestAPasswordGoesOverPlainHTTPToThisPCOnly(t *testing.T) {
+	for base, want := range map[string]bool{
+		"http://127.0.0.1:18081": true, "http://localhost:18081": true, "http://[::1]:18081": true,
+		"https://baton.example.org": true, "http://baton.example.org": false, "http://192.168.0.10:18081": false,
+	} {
+		if got := safeForPassword(base); got != want {
+			t.Errorf("safeForPassword(%s) = %v", base, got)
+		}
+	}
+}
+
+func TestAFailedSignOutIsSaidAndTheTokenIsKept(t *testing.T) {
+	s, url := startAuthServer(t, "required")
+	s.password, s.logoutFails = "synthetic password 1", true
+	var shown bytes.Buffer
+	res, err := Login(context.Background(), LoginOptions{
+		Server: url, Name: "pc", Show: &shown, Password: func() (string, string, error) { return "owner", "synthetic password 1", nil },
+	})
+	if err != nil || res.Config.DeviceToken != fakeToken || !strings.Contains(shown.String(), "로그아웃하지 못했다") {
+		t.Fatalf("login = %+v, %v, shown %q", res, err, shown.String())
 	}
 }

@@ -5,25 +5,36 @@ package main
 import (
 	"os"
 	"os/exec"
+	"strings"
 )
 
-// isTerminal is true for a terminal, false for a pipe or a file.
+// isTerminal is true for a terminal only. A character device is not enough (/dev/null is one), so
+// it asks stty for the terminal's settings, which only a terminal has.
 func isTerminal(f *os.File) bool {
 	info, err := f.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
+	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	_, err = stty(f, "-g")
+	return err == nil
 }
 
 // echoOff stops the terminal showing what is typed (stty, as on every Unix-like system), and returns
-// how to turn it back on.
+// how to put back the settings it had, echo included, rather than turning echo on regardless.
 func echoOff(f *os.File) (func(), error) {
-	off := exec.Command("stty", "-echo")
-	off.Stdin = f
-	if err := off.Run(); err != nil {
+	saved, err := stty(f, "-g")
+	if err != nil {
 		return nil, err
 	}
-	return func() {
-		on := exec.Command("stty", "echo")
-		on.Stdin = f
-		_ = on.Run()
-	}, nil
+	if _, err := stty(f, "-echo"); err != nil {
+		return nil, err
+	}
+	return func() { _, _ = stty(f, strings.TrimSpace(saved)) }, nil
+}
+
+func stty(f *os.File, arg string) (string, error) {
+	cmd := exec.Command("stty", arg)
+	cmd.Stdin = f
+	out, err := cmd.Output()
+	return string(out), err
 }

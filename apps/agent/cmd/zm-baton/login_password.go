@@ -8,16 +8,20 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 )
 
 // passwordSource says how `zm-baton login` gets a login name and password on a server that requires
 // sign-in (docs/stage1/auth.md), or nil for a code approved on the Web:
 //  1. --web: nil.
-//  2. --password-stdin: the first line of standard input, for --user. For a script; nothing is asked.
+//  2. --password-stdin: the first line of standard input, for --user. For a script; if it is a
+//     terminal after all, the line is read without echo.
 //  3. A terminal: asked there, the password without echo. Asked only once the server says it
 //     requires sign-in, so a local server asks nothing.
-//  4. Otherwise (no terminal, such as a pipe): nil, so the code is shown instead.
+//  4. Otherwise (a pipe, a file, /dev/null): nil, so the code is shown instead.
 func passwordSource(stdin io.Reader, stdout io.Writer, user string, web, fromStdin bool) (func() (string, string, error), error) {
+	in, _ := stdin.(*os.File)
+	terminal := in != nil && isTerminal(in)
 	switch {
 	case web && fromStdin:
 		return nil, errors.New("--web and --password-stdin cannot go together")
@@ -28,19 +32,22 @@ func passwordSource(stdin io.Reader, stdout io.Writer, user string, web, fromStd
 			return nil, errors.New("--password-stdin needs --user")
 		}
 		return func() (string, string, error) {
-			line, err := bufio.NewReader(stdin).ReadString('\n')
-			password := strings.TrimRight(line, "\r\n")
+			var password string
+			var err error
+			if terminal {
+				password, err = readHidden(in, stdout, "비밀번호(입력해도 화면에 보이지 않는다): ", bufio.NewReader(in))
+			} else {
+				password, err = firstLine(bufio.NewReader(stdin))
+			}
+			if err != nil {
+				return "", "", err
+			}
 			if password == "" {
-				if err != nil && err != io.EOF {
-					return "", "", err
-				}
 				return "", "", errors.New("no password on standard input")
 			}
 			return user, password, nil
 		}, nil
-	}
-	in, ok := stdin.(*os.File)
-	if !ok || !isTerminal(in) {
+	case !terminal:
 		return nil, nil
 	}
 	return func() (string, string, error) { return askInTerminal(in, stdout, user) }, nil
@@ -53,18 +60,15 @@ func askInTerminal(in *os.File, out io.Writer, user string) (string, string, err
 	fmt.Fprintln(out, "(웹에서 코드로 허락하려면 zm-baton login --web)")
 	if user == "" {
 		fmt.Fprint(out, "아이디: ")
-		line, err := r.ReadString('\n')
-		user = strings.TrimSpace(line)
-		if user == "" {
-			if err != nil && err != io.EOF {
-				return "", "", err
-			}
+		line, err := firstLine(r)
+		if err != nil {
+			return "", "", err
+		}
+		if user = strings.TrimSpace(line); user == "" {
 			return "", "", errors.New("아이디를 넣지 않았다")
 		}
 	}
-	fmt.Fprint(out, "비밀번호(입력해도 화면에 보이지 않는다): ")
-	password, err := readHidden(in, r)
-	fmt.Fprintln(out)
+	password, err := readHidden(in, out, "비밀번호(입력해도 화면에 보이지 않는다): ", r)
 	if err != nil {
 		return "", "", err
 	}
@@ -74,30 +78,58 @@ func askInTerminal(in *os.File, out io.Writer, user string) (string, string, err
 	return user, password, nil
 }
 
-// readHidden reads one line with the terminal's echo off, and turns the echo back on even when the
-// person presses Ctrl+C: the console keeps its mode after this process ends.
-func readHidden(in *os.File, r *bufio.Reader) (string, error) {
-	restore, err := echoOff(in)
-	if err != nil {
-		return "", fmt.Errorf("could not hide the password as it is typed (%v); use zm-baton login --web", err)
+// firstLine reads one line without its line ending; the end of input after some text is that line.
+func firstLine(r *bufio.Reader) (string, error) {
+	line, err := r.ReadString('\n')
+	if err != nil && (err != io.EOF || line == "") {
+		if err == io.EOF {
+			return "", nil
+		}
+		return "", err
 	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+// readHidden reads one line with the terminal's echo off, in this order, so nothing typed is shown
+// and the terminal never stays without echo:
+//  1. Ctrl+C is caught first: from then on it restores the terminal before the process ends.
+//  2. The echo goes off, and only then the prompt appears.
+//  3. After the line, the terminal's own earlier mode comes back, and only then is Ctrl+C let go.
+func readHidden(in *os.File, out io.Writer, prompt string, r *bufio.Reader) (string, error) {
+	var mu sync.Mutex
+	restore := func() {}
 	interrupted := make(chan os.Signal, 1)
 	signal.Notify(interrupted, os.Interrupt)
 	done := make(chan struct{})
 	go func() {
 		select {
 		case <-interrupted:
+			mu.Lock()
 			restore()
+			fmt.Fprintln(out)
 			os.Exit(130)
 		case <-done:
 		}
 	}()
-	line, err := r.ReadString('\n')
-	close(done)
-	signal.Stop(interrupted)
-	restore()
-	if err != nil && err != io.EOF {
-		return "", err
+	defer func() {
+		close(done)
+		signal.Stop(interrupted)
+	}()
+	mu.Lock()
+	back, err := echoOff(in)
+	if err == nil {
+		restore = back
 	}
-	return strings.TrimRight(line, "\r\n"), nil
+	mu.Unlock()
+	if err != nil {
+		return "", fmt.Errorf("could not hide the password as it is typed (%v); use zm-baton login --web", err)
+	}
+	fmt.Fprint(out, prompt)
+	line, err := firstLine(r)
+	mu.Lock()
+	restore()
+	restore = func() {}
+	mu.Unlock()
+	fmt.Fprintln(out)
+	return line, err
 }

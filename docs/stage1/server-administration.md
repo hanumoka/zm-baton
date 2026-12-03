@@ -67,6 +67,6 @@ macOS는 명령줄 확인 방법이 없어 정지를 거절한다. Unix의 자�
 4. 빈 시험 DB와 로그인 필수 서버를 준비한다. Python Playwright와 Chromium을 설치한다.
 5. `BATON_PREVIEW_URL`, `BATON_EVIDENCE_DIR`를 설정하고 `python tests/browser/server_admin.py`를 실행한다. 서버를 `ZM_BATON_ADMIN_USERNAME`·`ZM_BATON_ADMIN_PASSWORD`로 띄웠다면 같은 값을 `BATON_ADMIN_LOGIN`·`BATON_ADMIN_PASSWORD`로 준다. 주지 않으면 `admin`/`admin`으로 로그인한다.
 
-브라우저 시험은 첫 계정 로그인·최초 설정·관리자 이전·이전 관리자의 접근 거절·현재 관리자 보호를 실제 HTTP로 확인한다.
+브라우저 시험은 첫 계정 로그인·최초 설정·설치 비밀번호 변경·관리자 이전·이전 관리자의 접근 거절·현재 관리자 보호를 실제 HTTP로 확인한다.
 1440px·390px 화면과 결과를 증거 폴더에 남긴다. 실패하면 프로세스 종료 코드는 0이 아니다.
 그 폴더에는 시험 계정 비밀번호와 로그인 상태도 있으므로 Git에 넣지 않는다. 실제 운영 DB에 이 시험을 실행하지 않는다.

@@ -2,8 +2,9 @@
 
 Install Python Playwright and Chromium. Supply BATON_PREVIEW_URL and BATON_EVIDENCE_DIR, and
 BATON_ADMIN_LOGIN / BATON_ADMIN_PASSWORD when the server was started with ZM_BATON_ADMIN_USERNAME /
-ZM_BATON_ADMIN_PASSWORD (default admin / admin, zm-docs DEC-0276). Passwords are never printed or
-captured in screenshots.
+ZM_BATON_ADMIN_PASSWORD (default admin / admin, zm-docs DEC-0276). After the first setup the check
+changes the administrator's password to a random synthetic one, as an installer should, so the
+evidence folder never holds the install password. Passwords are never printed or captured in screenshots.
 """
 import json
 import os
@@ -80,6 +81,8 @@ def main():
         page.keyboard.press("Tab")
         page.keyboard.press("Enter")
         expect(page.get_by_role("heading", name="내 조직의 서버 시작하기")).not_to_be_visible()
+        # The installer changes the install password once 「나」 opens; this login stays signed in.
+        call(owner, "PUT", "/api/auth/password", {"current_password": admin_password, "new_password": password})
         page.goto(base + "/#server")
         expect(page.get_by_role("heading", name="서버 관리", exact=True)).to_be_visible()
         expect(page.get_by_role("heading", name="서버 관리자 변경", exact=True)).to_be_visible()
@@ -115,8 +118,9 @@ def main():
         call(member_ctx, "PUT", "/api/server/administrator", {"user_id": "usr_owner"})
         assert not errors, errors
         owner.storage_state(path=str(out / "owner-browser-state.json"))
-        (out / "preview-login.json").write_text(json.dumps({"login": admin_login, "password": admin_password}), encoding="utf-8")
-        (out / "browser-results.json").write_text(json.dumps({"passed": ["install account sign-in", "keyboard setup", "single initialization", "solo and team layouts", "administrator transfer", "old administrator denied", "active administrator protected"], "page_errors": errors}, ensure_ascii=False, indent=2), encoding="utf-8")
+        # admin_recovery.py signs both in with this file: the same synthetic password for both accounts.
+        (out / "preview-login.json").write_text(json.dumps({"login": admin_login, "member_login": "preview-member", "password": password}), encoding="utf-8")
+        (out / "browser-results.json").write_text(json.dumps({"passed": ["install account sign-in", "install password changed", "keyboard setup", "single initialization", "solo and team layouts", "administrator transfer", "old administrator denied", "active administrator protected"], "page_errors": errors}, ensure_ascii=False, indent=2), encoding="utf-8")
         browser.close()
     print("PASS: fresh installation, keyboard setup, administrator transfer; screenshots at 1440 and 390px")
 
