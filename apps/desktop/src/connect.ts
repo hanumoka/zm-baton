@@ -21,16 +21,27 @@ export function configDir(appData: string, env: NodeJS.ProcessEnv = process.env)
   return env.ZM_BATON_HOME || join(appData, 'zm-baton');
 }
 
-/** The file's JSON; null only when there is no file. Any other failure is thrown, so nothing replaces a file that could not be read. */
+const MISSING = Symbol('no file');
+
+/**
+ * The file's JSON, or MISSING only when there is no file (a file holding `null` is not missing). Any
+ * other failure is thrown, naming the file and the kind of failure but never its contents, which may
+ * hold a token.
+ */
 function readJson(file: string): unknown {
-  let text: string;
+  let t: string;
   try {
-    text = readFileSync(file, 'utf8');
+    t = readFileSync(file, 'utf8');
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw err;
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return MISSING;
+    throw new Error(`${file}을(를) 읽지 못했다(${code ?? 'error'})`);
   }
-  return JSON.parse(text.replace(/^﻿/, ''));
+  try {
+    return JSON.parse(t.replace(/^\uFEFF/, ''));
+  } catch {
+    throw new Error(`${file}이(가) JSON이 아니다`);
+  }
 }
 
 /**
@@ -44,7 +55,8 @@ function writeJson(dir: string, name: string, value: object) {
     writeFileSync(tmp, JSON.stringify(value, null, 2), { mode: 0o600, flag: 'wx' });
     renameSync(tmp, join(dir, name));
   } catch (err) {
-    rmSync(tmp, { force: true });
+    // EEXIST: the name was someone else's file, never made here; leave it.
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') rmSync(tmp, { force: true });
     throw err;
   }
 }
@@ -61,11 +73,11 @@ export function readDeviceConfig(dir: string): DeviceConfig | null {
   try {
     v = readJson(file);
   } catch (err) {
-    throw new Error(`설정 파일을 읽지 못했다(${file}): ${err instanceof Error ? err.message : String(err)}. 그 파일은 그대로 두었다`);
+    throw new Error(`설정 파일을 쓸 수 없다: ${err instanceof Error ? err.message : String(err)}. 그 파일은 그대로 두었다`);
   }
-  if (v === null) return null;
-  const c = v as Partial<DeviceConfig>;
-  if (!text(c.server) || !text(c.device_id) || (c.device_token !== undefined && typeof c.device_token !== 'string')) {
+  if (v === MISSING) return null;
+  const c = (v ?? {}) as Partial<DeviceConfig>;
+  if (typeof v !== 'object' || v === null || Array.isArray(v) || !text(c.server) || !text(c.device_id) || (c.device_token !== undefined && typeof c.device_token !== 'string')) {
     throw new Error(`설정 파일의 모양이 zm-baton 명령의 것과 다르다(${file}). 그 파일은 그대로 두었다`);
   }
   return c as DeviceConfig;
@@ -74,8 +86,10 @@ export function readDeviceConfig(dir: string): DeviceConfig | null {
 /** desktop.json holds only the server the app chose; one it cannot read is as if none was chosen. */
 export function readSettings(dir: string): DesktopSettings {
   try {
-    const v = readJson(join(dir, 'desktop.json')) as DesktopSettings | null;
-    return v && (v.server === undefined || typeof v.server === 'string') ? v : {};
+    const v = readJson(join(dir, 'desktop.json'));
+    if (v === MISSING || typeof v !== 'object' || v === null) return {};
+    const server = (v as DesktopSettings).server;
+    return typeof server === 'string' ? { server } : {};
   } catch {
     return {};
   }
@@ -139,7 +153,7 @@ export async function readSignIn(server: string, cookie: string, f: Fetch = fetc
   return { mode: body.mode, person, csrf };
 }
 
-export type ConnectResult = 'not-signed-in' | 'already' | 'connected' | 'rekeyed';
+export type ConnectResult = 'not-signed-in' | 'already' | 'connected' | 'rekeyed' | 'stale';
 
 /** A device the server issued, checked before it replaces anything on disk. */
 async function issued(res: Response, what: string): Promise<{ device_id: string; device_token: string }> {
@@ -161,12 +175,30 @@ async function issued(res: Response, what: string): Promise<{ device_id: string;
  *  5. Registers a new device in the person's name.
  * Steps 4-5 send the cookie and the sign-in's CSRF token, as the Web screen would, and follow no
  * redirect. The token is written to config.json and returned to nobody.
+ *
+ * `who` is the sign-in already read, if any. `current` is asked right before config.json is written: when
+ * it says no (the window that asked is gone), nothing is written and the result is 'stale'. The check and
+ * the write are one synchronous step, so no other connect can write between them.
  */
-export async function connectDevice(o: { server: string; cookie: string; dir: string; name: string; os: string; fetch?: Fetch }): Promise<{ result: ConnectResult; person: string | null }> {
+export async function connectDevice(o: {
+  server: string;
+  cookie: string;
+  dir: string;
+  name: string;
+  os: string;
+  fetch?: Fetch;
+  who?: SignIn | null;
+  current?: () => boolean;
+}): Promise<{ result: ConnectResult; person: string | null }> {
   const f = o.fetch ?? fetch;
-  const who = await readSignIn(o.server, o.cookie, f);
+  const who = o.who === undefined ? await readSignIn(o.server, o.cookie, f) : o.who;
   if (!who) return { result: 'not-signed-in', person: null };
   const done = (result: ConnectResult) => ({ result, person: who.person });
+  const keep = (got: { device_id: string; device_token: string }, result: ConnectResult) => {
+    if (o.current && !o.current()) return done('stale');
+    writeJson(o.dir, 'config.json', { server: o.server, ...got });
+    return done(result);
+  };
   const saved = readDeviceConfig(o.dir);
   const mine = saved && saved.server.replace(/\/+$/, '') === o.server ? saved : null;
   let someoneElses = false;
@@ -174,8 +206,13 @@ export async function connectDevice(o: { server: string; cookie: string; dir: st
     const self = await call(f, `${o.server}/api/devices/self`, { headers: { Authorization: `Bearer ${mine.device_token}`, Accept: 'application/json' } });
     if (self.ok) {
       const body = (await self.json().catch(() => null)) as { device_id?: unknown; user_id?: unknown } | null;
-      if (body?.user_id === who.person && body?.device_id === mine.device_id) return done('already');
-      someoneElses = body?.user_id !== who.person;
+      // Only an answer naming both a device and its owner decides anything; one that names the saved
+      // token's device as another device of this same person contradicts itself. Either way: change nothing.
+      if (!text(body?.device_id) || !text(body?.user_id) || (body.user_id === who.person && body.device_id !== mine.device_id)) {
+        throw new Error('서버가 저장된 기기 토큰을 알 수 없는 모양으로 확인했다. 설정 파일은 그대로 두었다');
+      }
+      if (body.user_id === who.person) return done('already');
+      someoneElses = true;
     } else if (self.status !== 401) {
       throw new Error(`저장된 기기 토큰을 확인하지 못했다(HTTP ${self.status}). 설정 파일은 그대로 두었다`);
     }
@@ -184,17 +221,13 @@ export async function connectDevice(o: { server: string; cookie: string; dir: st
   if (mine?.device_id && !someoneElses) {
     const res = await call(f, `${o.server}/api/devices/${encodeURIComponent(mine.device_id)}/token`, { method: 'POST', headers: send });
     if (res.ok) {
-      const got = await issued(res, '새 토큰을 받은');
-      writeJson(o.dir, 'config.json', { server: o.server, ...got });
-      return done('rekeyed');
+      return keep(await issued(res, '새 토큰을 받은'), 'rekeyed');
     }
     if (![403, 404, 405].includes(res.status)) throw new Error(`기기 토큰을 받지 못했다(HTTP ${res.status}). 설정 파일은 그대로 두었다`);
   }
   const res = await call(f, `${o.server}/api/devices`, { method: 'POST', headers: send, body: JSON.stringify({ name: o.name, os: o.os }) });
   if (res.status !== 201) throw new Error(`이 PC를 기기로 등록하지 못했다(HTTP ${res.status}). 설정 파일은 그대로 두었다`);
-  const got = await issued(res, '등록한');
-  writeJson(o.dir, 'config.json', { server: o.server, ...got });
-  return done('connected');
+  return keep(await issued(res, '등록한'), 'connected');
 }
 
 /** The OS name as the zm-baton command sends it (Go's runtime.GOOS). */

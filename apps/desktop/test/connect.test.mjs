@@ -137,7 +137,7 @@ test('a saved device of another server is replaced by this one', async () => {
 });
 
 test('a config.json that cannot be read, or is not the command\'s, is left byte for byte and nothing is registered', async () => {
-  for (const broken of ['{"server":', '[]', '{"server":"http://x"}', '{"server":"http://x","device_id":"d","device_token":5}']) {
+  for (const broken of ['{"server":', 'null', '[]', '"text"', '{"server":"http://x"}', '{"server":"http://x","device_id":"d","device_token":5}']) {
     const dir = folder();
     save(dir, broken);
     const { f, seen } = fake({ 'GET /api/auth/state': [200, signedIn()], 'POST /api/devices': [201, issued] });
@@ -154,4 +154,42 @@ test('a refused registration, or one without an id and token, is an error and wr
     await assert.rejects(connect(dir, f), /./);
     assert.deepEqual(readdirSync(dir), []);
   }
+});
+
+test('the error about a broken config.json names the file, never what is in it', async () => {
+  const dir = folder();
+  save(dir, '{"server":"http://x","device_id":"d","device_token":"zmbd_secret_synthetic",');
+  const { f } = fake({ 'GET /api/auth/state': [200, signedIn()] });
+  const err = await connect(dir, f).catch((e) => e);
+  assert.match(err.message, /config\.json/);
+  assert.doesNotMatch(err.message, /zmbd_secret_synthetic/);
+});
+
+test('a self answer that names no owner, or this person with another device, changes nothing', async () => {
+  for (const body of [{}, { device_id: 'dev_old' }, { device_id: 'dev_elsewhere', user_id: 'usr_owner' }]) {
+    const dir = folder();
+    const before = JSON.stringify({ server: S, device_id: 'dev_old', device_token: 'zmbd_old' });
+    save(dir, before);
+    const { f, seen } = fake({ 'GET /api/auth/state': [200, signedIn()], 'GET /api/devices/self': [200, body], 'POST /api/devices': [201, issued] });
+    await assert.rejects(connect(dir, f), /그대로 두었다/, JSON.stringify(body));
+    assert.ok(!seen.some((s) => s.key.startsWith('POST')), JSON.stringify(body));
+    assert.equal(readFileSync(join(dir, 'config.json'), 'utf8'), before);
+  }
+});
+
+test('a connect whose window is gone by the time the server answers writes nothing', async () => {
+  const dir = folder();
+  save(dir, { server: S, device_id: 'dev_b', device_token: 'zmbd_b' });
+  const { f } = fake({ 'GET /api/auth/state': [200, signedIn()], 'POST /api/devices': [201, issued] });
+  const out = await connectDevice({ server: 'http://127.0.0.1:18082', cookie: 'c', dir, name: 'pc', os: 'windows', fetch: f, current: () => false });
+  assert.equal(out.result, 'stale');
+  assert.equal(config(dir).device_id, 'dev_b');
+});
+
+test('a sign-in already read is used as it is: the state is not asked twice', async () => {
+  const dir = folder();
+  const { f, seen } = fake({ 'POST /api/devices': [201, issued] });
+  const out = await connectDevice({ server: S, cookie: 'c', dir, name: 'pc', os: 'windows', fetch: f, who: { mode: 'required', person: 'usr_owner', csrf: 'csrf-synthetic' } });
+  assert.equal(out.result, 'connected');
+  assert.ok(!seen.some((s) => s.key === 'GET /api/auth/state'));
 });
