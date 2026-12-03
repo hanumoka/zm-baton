@@ -328,6 +328,17 @@ async function changeServer(): Promise<boolean> {
 }
 
 /**
+ * Every connect of the app runs one after another, whichever window asked: two windows of the same server
+ * would otherwise both ask a new token for the same device, and the second token makes the first void.
+ */
+let connectQueue: Promise<unknown> = Promise.resolve();
+function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
+  const run = connectQueue.then(work, work);
+  connectQueue = run.catch(() => undefined);
+  return run;
+}
+
+/**
  * Watches one server's window: once a person is signed in there, this PC becomes their device
  * (connect.ts). It checks again when the signed-in person changes, says a result once per person, and
  * says once that the sign-in state cannot be read. Its work counts only while its window is the app's
@@ -374,7 +385,9 @@ class DeviceWatch {
       this.handled = who.person;
       const name = hostname();
       try {
-        const { result } = await connectDevice({ server: this.origin, cookie, dir: dir(), name, os: osName(), who, current: this.current });
+        const { result } = await oneAtATime(() =>
+          this.current() ? connectDevice({ server: this.origin, cookie, dir: dir(), name, os: osName(), who, current: this.current }) : Promise.resolve({ result: 'stale' as const, person: who.person }),
+        );
         if (result === 'connected' || result === 'rekeyed') {
           this.tell('info', '이 PC를 내 기기로 연결했다', `기기 이름: ${name}\n이제 이 PC의 zm-baton 명령과 AI 세션 기록이 이 서버(${this.origin})로 간다. 「나」 → 「내 기기」에서 보인다.`);
         }

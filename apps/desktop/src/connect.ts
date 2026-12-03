@@ -11,8 +11,8 @@ import { join } from 'node:path';
 /** config.json, as the zm-baton command writes it. */
 export type DeviceConfig = { server: string; device_id: string; device_token?: string };
 
-/** desktop.json: what only the app keeps. */
-export type DesktopSettings = { server?: string };
+/** desktop.json: what only the app keeps. Keys this version does not know are kept as they are. */
+export type DesktopSettings = { server?: string; [key: string]: unknown };
 
 export type Fetch = typeof fetch;
 
@@ -83,13 +83,17 @@ export function readDeviceConfig(dir: string): DeviceConfig | null {
   return c as DeviceConfig;
 }
 
-/** desktop.json holds only the server the app chose; one it cannot read is as if none was chosen. */
+/**
+ * desktop.json as it is, so saving a new server keeps every other key; a `server` that is not a string
+ * counts as none. A file it cannot read is as if none was chosen.
+ */
 export function readSettings(dir: string): DesktopSettings {
   try {
     const v = readJson(join(dir, 'desktop.json'));
-    if (v === MISSING || typeof v !== 'object' || v === null) return {};
-    const server = (v as DesktopSettings).server;
-    return typeof server === 'string' ? { server } : {};
+    if (v === MISSING || typeof v !== 'object' || v === null || Array.isArray(v)) return {};
+    const settings = { ...(v as DesktopSettings) };
+    if (typeof settings.server !== 'string') delete settings.server;
+    return settings;
   } catch {
     return {};
   }
@@ -176,9 +180,10 @@ async function issued(res: Response, what: string): Promise<{ device_id: string;
  * Steps 4-5 send the cookie and the sign-in's CSRF token, as the Web screen would, and follow no
  * redirect. The token is written to config.json and returned to nobody.
  *
- * `who` is the sign-in already read, if any. `current` is asked right before config.json is written: when
- * it says no (the window that asked is gone), nothing is written and the result is 'stale'. The check and
- * the write are one synchronous step, so no other connect can write between them.
+ * `who` is the sign-in already read, if any. `current` is asked before every request that changes
+ * something on the server and right before config.json is written: once it says no (the window that
+ * asked is gone), nothing more is sent or written and the result is 'stale'. The caller runs one connect
+ * at a time (main.ts), so a connect that is no longer current never overlaps one that is.
  */
 export async function connectDevice(o: {
   server: string;
@@ -194,8 +199,9 @@ export async function connectDevice(o: {
   const who = o.who === undefined ? await readSignIn(o.server, o.cookie, f) : o.who;
   if (!who) return { result: 'not-signed-in', person: null };
   const done = (result: ConnectResult) => ({ result, person: who.person });
+  const gone = () => !!o.current && !o.current();
   const keep = (got: { device_id: string; device_token: string }, result: ConnectResult) => {
-    if (o.current && !o.current()) return done('stale');
+    if (gone()) return done('stale');
     writeJson(o.dir, 'config.json', { server: o.server, ...got });
     return done(result);
   };
@@ -206,9 +212,9 @@ export async function connectDevice(o: {
     const self = await call(f, `${o.server}/api/devices/self`, { headers: { Authorization: `Bearer ${mine.device_token}`, Accept: 'application/json' } });
     if (self.ok) {
       const body = (await self.json().catch(() => null)) as { device_id?: unknown; user_id?: unknown } | null;
-      // Only an answer naming both a device and its owner decides anything; one that names the saved
-      // token's device as another device of this same person contradicts itself. Either way: change nothing.
-      if (!text(body?.device_id) || !text(body?.user_id) || (body.user_id === who.person && body.device_id !== mine.device_id)) {
+      // Only an answer naming both the saved device and its owner decides anything. One naming another
+      // device contradicts the saved file, whoever it says owns it. Either way: change nothing.
+      if (!text(body?.device_id) || !text(body?.user_id) || body.device_id !== mine.device_id) {
         throw new Error('서버가 저장된 기기 토큰을 알 수 없는 모양으로 확인했다. 설정 파일은 그대로 두었다');
       }
       if (body.user_id === who.person) return done('already');
@@ -219,12 +225,14 @@ export async function connectDevice(o: {
   }
   const send = { Cookie: o.cookie, Accept: 'application/json', 'Content-Type': 'application/json', ...(who.csrf ? { 'X-CSRF-Token': who.csrf } : {}) };
   if (mine?.device_id && !someoneElses) {
+    if (gone()) return done('stale');
     const res = await call(f, `${o.server}/api/devices/${encodeURIComponent(mine.device_id)}/token`, { method: 'POST', headers: send });
     if (res.ok) {
       return keep(await issued(res, '새 토큰을 받은'), 'rekeyed');
     }
     if (![403, 404, 405].includes(res.status)) throw new Error(`기기 토큰을 받지 못했다(HTTP ${res.status}). 설정 파일은 그대로 두었다`);
   }
+  if (gone()) return done('stale');
   const res = await call(f, `${o.server}/api/devices`, { method: 'POST', headers: send, body: JSON.stringify({ name: o.name, os: o.os }) });
   if (res.status !== 201) throw new Error(`이 PC를 기기로 등록하지 못했다(HTTP ${res.status}). 설정 파일은 그대로 두었다`);
   return keep(await issued(res, '등록한'), 'connected');

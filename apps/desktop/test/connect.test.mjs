@@ -5,7 +5,7 @@ import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { configDir, connectDevice, normalizeServer, probeServer, readSignIn } from '../dist/connect.js';
+import { configDir, connectDevice, normalizeServer, probeServer, readSettings, readSignIn, saveSettings } from '../dist/connect.js';
 
 const S = 'http://127.0.0.1:18081';
 
@@ -165,8 +165,8 @@ test('the error about a broken config.json names the file, never what is in it',
   assert.doesNotMatch(err.message, /zmbd_secret_synthetic/);
 });
 
-test('a self answer that names no owner, or this person with another device, changes nothing', async () => {
-  for (const body of [{}, { device_id: 'dev_old' }, { device_id: 'dev_elsewhere', user_id: 'usr_owner' }]) {
+test('a self answer that names no owner, or a device other than the saved one (whoever owns it), changes nothing', async () => {
+  for (const body of [{}, { device_id: 'dev_old' }, { device_id: 'dev_elsewhere', user_id: 'usr_owner' }, { device_id: 'dev_elsewhere', user_id: 'usr_other' }]) {
     const dir = folder();
     const before = JSON.stringify({ server: S, device_id: 'dev_old', device_token: 'zmbd_old' });
     save(dir, before);
@@ -192,4 +192,29 @@ test('a sign-in already read is used as it is: the state is not asked twice', as
   const out = await connectDevice({ server: S, cookie: 'c', dir, name: 'pc', os: 'windows', fetch: f, who: { mode: 'required', person: 'usr_owner', csrf: 'csrf-synthetic' } });
   assert.equal(out.result, 'connected');
   assert.ok(!seen.some((s) => s.key === 'GET /api/auth/state'));
+});
+
+test('a connect whose window goes away while it waits for the server sends nothing more', async () => {
+  const dir = folder();
+  save(dir, { server: S, device_id: 'dev_old', device_token: 'zmbd_stale' });
+  let live = true;
+  const { f: inner, seen } = fake({ 'GET /api/devices/self': [401, {}], 'POST /api/devices/dev_old/token': [200, { device_id: 'dev_old', device_token: 'zmbd_x' }] });
+  const f = async (url, init) => {
+    const res = await inner(url, init);
+    if (new URL(url).pathname === '/api/devices/self') live = false; // the window is replaced while self is answered
+    return res;
+  };
+  const out = await connectDevice({ server: S, cookie: 'c', dir, name: 'pc', os: 'windows', fetch: f, who: { mode: 'required', person: 'usr_owner', csrf: 'x' }, current: () => live });
+  assert.equal(out.result, 'stale');
+  assert.ok(!seen.some((s) => s.key.startsWith('POST')), 'no new token for a window that is gone');
+  assert.equal(config(dir).device_token, 'zmbd_stale');
+});
+
+test('choosing a server keeps the other keys of desktop.json', () => {
+  const dir = folder();
+  writeFileSync(join(dir, 'desktop.json'), JSON.stringify({ server: 'http://old', extra: { enabled: true } }));
+  saveSettings(dir, { ...readSettings(dir), server: S });
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'desktop.json'), 'utf8')), { server: S, extra: { enabled: true } });
+  writeFileSync(join(dir, 'desktop.json'), JSON.stringify({ server: 5, keep: 1 }));
+  assert.deepEqual(readSettings(dir), { keep: 1 });
 });
