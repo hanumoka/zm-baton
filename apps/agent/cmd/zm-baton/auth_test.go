@@ -16,6 +16,8 @@ import (
 
 const cliToken = "zmbd_synthetic-cli"
 
+const cliPassword = "synthetic cli password"
+
 type cliServer struct {
 	mu      sync.Mutex
 	mode    string
@@ -40,6 +42,17 @@ func newCLIServer(t *testing.T, mode string) (*cliServer, string) {
 			io.WriteString(w, `{"status":"UP"}`)
 		case "/api/auth/state":
 			io.WriteString(w, `{"mode":"`+s.mode+`"}`)
+		case "/api/auth/login":
+			body, _ := io.ReadAll(r.Body)
+			if !strings.Contains(string(body), `"password":"`+cliPassword+`"`) {
+				w.WriteHeader(http.StatusUnauthorized)
+				io.WriteString(w, `{"message":"아이디나 비밀번호가 맞지 않다"}`)
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: "zmb_login", Value: "synthetic", Path: "/"})
+			io.WriteString(w, `{"mode":"required","csrf_token":"csrf-synthetic"}`)
+		case "/api/auth/logout":
+			io.WriteString(w, `{"mode":"required"}`)
 		case "/api/devices":
 			w.WriteHeader(http.StatusCreated)
 			io.WriteString(w, `{"device_id":"dev_cli","device_token":"`+cliToken+`"}`)
@@ -167,5 +180,37 @@ func TestA401SaysHowToGetATokenAgain(t *testing.T) {
 	code := report(&out, &session.StatusError{Op: "add repository", Status: http.StatusUnauthorized, Message: "이 서버는 기기 토큰을 요구한다"})
 	if code != 1 || !strings.Contains(out.String(), "zm-baton login으로 기기 토큰을 다시 받는다") {
 		t.Fatalf("report = %d: %s", code, out.String())
+	}
+}
+
+func TestLoginTakesThePasswordFromStandardInputForAScriptAndNeverPrintsIt(t *testing.T) {
+	s, url := newCLIServer(t, "required")
+	home := t.TempDir()
+	t.Setenv("ZM_BATON_HOME", home)
+	var out bytes.Buffer
+	if code := run([]string{"login", "--server", url, "--user", "owner", "--password-stdin"}, strings.NewReader(cliPassword+"\r\n"), &out, &out); code != 0 {
+		t.Fatalf("login exited %d: %s", code, out.String())
+	}
+	if strings.Contains(out.String(), cliPassword) || strings.Contains(out.String(), cliToken) {
+		t.Fatal("a secret was printed")
+	}
+	if cfg, err := session.LoadConfig(home); err != nil || cfg.DeviceToken != cliToken {
+		t.Fatalf("config = %+v, %v", cfg, err)
+	}
+	s.mu.Lock()
+	calls := strings.Join(s.auth, "\n")
+	s.mu.Unlock()
+	if !strings.Contains(calls, "/api/auth/logout") || strings.Contains(calls, "/api/device-logins") {
+		t.Fatalf("calls:\n%s", calls)
+	}
+
+	out.Reset()
+	if code := run([]string{"login", "--server", url, "--force", "--user", "owner", "--password-stdin"}, strings.NewReader("wrong\n"), &out, &out); code != 1 ||
+		!strings.Contains(out.String(), "로그인하지 못했다") || strings.Contains(out.String(), "기기 토큰을 다시 받는다") {
+		t.Fatalf("a wrong password exited %d: %s", code, out.String())
+	}
+	out.Reset()
+	if code := run([]string{"login", "--server", url, "--password-stdin"}, strings.NewReader(cliPassword+"\n"), &out, &out); code != 1 || !strings.Contains(out.String(), "--user") {
+		t.Fatalf("--password-stdin without --user exited %d: %s", code, out.String())
 	}
 }

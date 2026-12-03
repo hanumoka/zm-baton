@@ -25,8 +25,8 @@ API 키가 없으면 명확한 준비 실패를 보고한다. 모의 실행 결�
 ## 등록과 실행
 
 1. 실행 전용 사용자로 `ZM_BATON_HOME`을 지속 저장 폴더로 정한다.
-2. `zm-baton login --server https://baton.example.org --name server-worker`를 실행한다.
-   출력된 기기 코드를 관리자가 웹에서 승인한다. 받은 기기 토큰은 그 폴더에만 저장한다.
+2. `zm-baton login --server https://baton.example.org --name server-worker --web`을 실행한다.
+   출력된 기기 코드를 관리자가 웹에서 승인한다. 관리자 비밀번호를 그 서버에 치지 않으려고 `--web`을 쓴다. 받은 기기 토큰은 그 폴더에만 저장한다.
 3. `zm-baton repo add --worktrees /srv/zm-baton/runs /srv/zm-baton/repository`로 저장소를 등록한다.
 4. 웹의 AI 계정에서 `api_key` 계정을 등록한다. 이 기기에 연결하고 턴·시간·실행 비용·하루 비용 상한을 정한다.
    자격 위치는 값이 아니라 `env:ANTHROPIC_API_KEY`라는 이름이다.

@@ -26,9 +26,11 @@ import (
 
 const usage = `zm-baton — connects AI sessions you open yourself to the zm-baton server
 
-  zm-baton login [--server URL] [--name NAME] [--force]
+  zm-baton login [--server URL] [--name NAME] [--force] [--user NAME] [--web]
                                                register this device and keep its device token;
-                                               a device without a token gets one for itself
+                                               a device without a token gets one for itself;
+                                               a server that requires sign-in asks your login
+                                               name and password (--web: approve a code instead)
   zm-baton hooks install [--project DIR]      make the Claude Code plugin and show how to turn it on
   zm-baton hooks uninstall [--project DIR]    show how to turn it off
   zm-baton session work [--ref REF]... [--private|--share] "<what, where>"
@@ -68,7 +70,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "hook":
 		return runHook(args[1:], stdin, stdout)
 	case "login":
-		return report(stderr, login(args[1:], stdout))
+		return report(stderr, login(args[1:], stdin, stdout))
 	case "hooks":
 		return report(stderr, hooks(args[1:], stdout))
 	case "session":
@@ -166,16 +168,26 @@ func hookLog(dir string) (*slog.Logger, func()) {
 //     id, repositories and history.
 //  3. Otherwise a new device is registered.
 //
-// On a server in local mode this is one call. On a server in required mode the command shows a page
-// and a code, a signed-in person approves the code on the Web, and the command waits up to 10
-// minutes. The device token goes into config.json in the config folder and is never printed.
-func login(args []string, stdout io.Writer) error {
+// On a server in local mode this is one call. On a server in required mode the command asks the
+// person's login name and password in the terminal (the password is not shown as it is typed), signs
+// in with them, registers the device and signs out. With --web, or when no terminal is there to ask
+// in, it shows a page and a code instead, a signed-in person approves the code on the Web, and the
+// command waits up to 10 minutes. --password-stdin reads the password from standard input, for a
+// script. The device token goes into config.json in the config folder and is never printed.
+func login(args []string, stdin io.Reader, stdout io.Writer) error {
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
 	server := fs.String("server", "", "zm-baton server URL (default: the saved one, else http://127.0.0.1:18081)")
 	host, _ := os.Hostname()
 	name := fs.String("name", host, "a name for this device")
 	force := fs.Bool("force", false, "register a new device even when this one is registered")
+	user := fs.String("user", "", "your login name on a server that requires sign-in (asked when not given)")
+	web := fs.Bool("web", false, "on a server that requires sign-in, approve a code on the Web instead of typing a password")
+	passwordStdin := fs.Bool("password-stdin", false, "read the password from standard input (needs --user)")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	password, err := passwordSource(stdin, stdout, strings.TrimSpace(*user), *web, *passwordStdin)
+	if err != nil {
 		return err
 	}
 	dir, err := session.Dir()
@@ -201,6 +213,7 @@ func login(args []string, stdout io.Writer) error {
 	defer cancel()
 	res, err := session.Login(ctx, session.LoginOptions{
 		Server: strings.TrimRight(url, "/"), Name: *name, OS: runtime.GOOS, Existing: existing, Force: *force, Show: stdout,
+		Password: password,
 	})
 	if err != nil {
 		return err

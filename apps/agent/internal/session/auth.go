@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"time"
 )
@@ -47,6 +48,37 @@ func (c *Client) Rekey(ctx context.Context, deviceID string) (DeviceLogin, error
 	var out DeviceLogin
 	err := c.do(ctx, http.MethodPost, "/api/devices/"+url.PathEscape(deviceID)+"/token", "", nil, http.StatusOK, &out, "get a device token")
 	return out, err
+}
+
+// SignIn signs a person in with their login name and password, as the Web screen does, so this client
+// can register a device in their name on a server in required mode. The sign-in cookie stays in this
+// client only; nothing of it is saved.
+func (c *Client) SignIn(ctx context.Context, login, password string) error {
+	if c.http.Jar == nil {
+		jar, err := cookiejar.New(nil)
+		if err != nil {
+			return err
+		}
+		c.http.Jar = jar
+	}
+	var out struct {
+		CSRF string `json:"csrf_token"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/api/auth/login", "", map[string]string{"login": login, "password": password}, http.StatusOK, &out, "sign in"); err != nil {
+		return err
+	}
+	if out.CSRF == "" {
+		return errors.New("sign in: the server gave no CSRF token")
+	}
+	c.csrf = out.CSRF
+	return nil
+}
+
+// SignOut ends the sign-in SignIn made.
+func (c *Client) SignOut(ctx context.Context) error {
+	err := c.do(ctx, http.MethodPost, "/api/auth/logout", "", nil, http.StatusOK, nil, "sign out")
+	c.csrf = ""
+	return err
 }
 
 // DeviceSelf is the device the server sees behind this device's token (GET /api/devices/self).
@@ -137,6 +169,10 @@ type LoginOptions struct {
 	Force    bool
 	// Show is where the code and the page to open are written for the person (required mode).
 	Show io.Writer
+	// Password, when set, gives the person's login name and password on a server in required mode: the
+	// command signs in with them, registers the device in the person's name and signs out, instead of
+	// showing a code to approve on the Web. It is called only once the server says it requires sign-in.
+	Password func() (login, password string, err error)
 	// Sleep waits between polls; tests replace it.
 	Sleep func(context.Context, time.Duration) error
 }
@@ -153,8 +189,10 @@ type LoginResult struct {
 // Login logs this device in, in order:
 //  1. It asks the server its mode (an older server counts as local).
 //  2. Local mode: it registers a new device, or gets a token for the saved device that has none.
-//  3. Required mode: it asks for a code, shows the person the page to open and the code, and polls
-//     until the person approves it on the Web, denies it, or the code expires (10 minutes).
+//  3. Required mode with Password: it signs the person in with their login name and password, does
+//     what local mode does in their name, and signs out.
+//  4. Required mode otherwise: it asks for a code, shows the person the page to open and the code, and
+//     polls until the person approves it on the Web, denies it, or the code expires (10 minutes).
 //
 // The token it gets is returned in Config and is never printed.
 func Login(ctx context.Context, opt LoginOptions) (LoginResult, error) {
@@ -171,29 +209,69 @@ func Login(ctx context.Context, opt LoginOptions) (LoginResult, error) {
 		reuse = opt.Existing.DeviceID
 	}
 	if state.Mode != "required" {
-		if reuse != "" {
-			got, err := client.Rekey(ctx, reuse)
-			var status *StatusError
-			if err == nil {
-				return LoginResult{Config{opt.Server, got.DeviceID, got.DeviceToken}, state.Mode, true}, nil
-			}
-			// A server from before tokens has no such endpoint, and a device the server no longer knows
-			// (revoked) cannot get one: register a new device as before.
-			if !errors.As(err, &status) || (status.Status != http.StatusNotFound && status.Status != http.StatusMethodNotAllowed) {
-				return LoginResult{}, err
-			}
-		}
-		got, err := client.RegisterDevice(ctx, opt.Name, opt.OS)
+		got, rekeyed, err := registerOrRekey(ctx, client, opt, reuse)
 		if err != nil {
 			return LoginResult{}, err
 		}
-		return LoginResult{Config{opt.Server, got.DeviceID, got.DeviceToken}, state.Mode, false}, nil
+		return LoginResult{Config{opt.Server, got.DeviceID, got.DeviceToken}, state.Mode, rekeyed}, nil
+	}
+	if opt.Password != nil {
+		got, rekeyed, err := passwordLogin(ctx, client, opt, reuse)
+		if err != nil {
+			return LoginResult{}, err
+		}
+		return LoginResult{Config{opt.Server, got.DeviceID, got.DeviceToken}, state.Mode, rekeyed}, nil
 	}
 	got, err := codeLogin(ctx, client, opt, reuse)
 	if err != nil {
 		return LoginResult{}, err
 	}
 	return LoginResult{Config{opt.Server, got.DeviceID, got.DeviceToken}, state.Mode, got.DeviceID == reuse && reuse != ""}, nil
+}
+
+// registerOrRekey gets a token for the saved device that has none, or registers a new device. A server
+// from before tokens has no rekey endpoint, and a device the server no longer knows (revoked) cannot get
+// one: both register a new device as before.
+func registerOrRekey(ctx context.Context, client *Client, opt LoginOptions, reuse string) (DeviceLogin, bool, error) {
+	if reuse != "" {
+		got, err := client.Rekey(ctx, reuse)
+		if err == nil {
+			return got, true, nil
+		}
+		var status *StatusError
+		if !errors.As(err, &status) || (status.Status != http.StatusNotFound && status.Status != http.StatusMethodNotAllowed) {
+			return DeviceLogin{}, false, err
+		}
+	}
+	got, err := client.RegisterDevice(ctx, opt.Name, opt.OS)
+	return got, false, err
+}
+
+// passwordLogin signs in, registers (or rekeys) the device in the person's name, and signs out even
+// when registering fails. A refused sign-in is said in the server's words, without the HTTP error
+// itself: a 401 here means the password, not this device's token.
+func passwordLogin(ctx context.Context, client *Client, opt LoginOptions, reuse string) (DeviceLogin, bool, error) {
+	login, password, err := opt.Password()
+	if err != nil {
+		return DeviceLogin{}, false, err
+	}
+	if err := client.SignIn(ctx, login, password); err != nil {
+		var status *StatusError
+		if errors.As(err, &status) && status.Status >= 400 && status.Status < 500 {
+			why := status.Message
+			if why == "" {
+				why = http.StatusText(status.Status)
+			}
+			return DeviceLogin{}, false, fmt.Errorf("로그인하지 못했다: %s", why)
+		}
+		return DeviceLogin{}, false, err
+	}
+	defer func() {
+		out, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = client.SignOut(out)
+	}()
+	return registerOrRekey(ctx, client, opt, reuse)
 }
 
 func codeLogin(ctx context.Context, client *Client, opt LoginOptions, deviceID string) (DeviceLogin, error) {

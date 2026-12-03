@@ -24,6 +24,8 @@ type Client struct {
 	// device's own calls (registering a session, its repositories, import, export). Empty for a device
 	// registered before tokens (docs/stage1/auth.md).
 	deviceToken string
+	// csrf is the CSRF token of a person's sign-in (SignIn), sent on every changing request while it lasts.
+	csrf string
 }
 
 // NewClient checks the server URL. Credentials in the URL are refused so they never reach logs,
@@ -168,6 +170,9 @@ func (c *Client) do(ctx context.Context, method, path, token string, in any, wan
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if c.csrf != "" && method != http.MethodGet && method != http.MethodHead {
+		req.Header.Set("X-CSRF-Token", c.csrf)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
