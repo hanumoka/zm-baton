@@ -40,6 +40,11 @@ data class AuthState(
 	@JsonProperty("setup_pending") val setupPending: Boolean,
 	@JsonProperty("server_admin") val serverAdmin: Boolean = false,
 	@JsonProperty("server_setup_pending") val serverSetupPending: Boolean = false,
+	/**
+	 * The installer has not finished the first setup yet (organisation and own name): the sign-in screen
+	 * says the first account is the one from the install settings, `admin`/`admin` by default (DEC-0276).
+	 */
+	@JsonProperty("first_install") val firstInstall: Boolean = false,
 )
 
 data class LoginIn(val login: String, val password: String)
@@ -115,7 +120,8 @@ class AuthController(
 		val csrf = if (settings.required && signedIn != null && token != null) logins.csrfFor(token) else null
 		val pending = settings.required && logins.ownersWithoutPassword().isNotEmpty()
 		val admin = person != null && administration.isAdministrator(person)
-		return AuthState(settings.mode.wire, settings.secure, ref, csrf, pending, admin, admin && administration.setupPending())
+		val setupNotDone = settings.required && administration.setupPending()
+		return AuthState(settings.mode.wire, settings.secure, ref, csrf, pending, admin, admin && setupNotDone, setupNotDone)
 	}
 }
 

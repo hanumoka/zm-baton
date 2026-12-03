@@ -1,5 +1,6 @@
 package io.github.hanumoka.zmbaton.server
 
+import io.github.hanumoka.zmbaton.server.auth.InstallLogin
 import io.github.hanumoka.zmbaton.server.auth.LoginService
 import io.github.hanumoka.zmbaton.server.auth.LoginThrottle
 import io.github.hanumoka.zmbaton.server.auth.Tokens
@@ -17,6 +18,7 @@ import java.time.ZoneOffset
 import java.util.UUID
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
@@ -87,9 +89,14 @@ class AuthRequiredTests @Autowired constructor(
 	}
 
 	@Test
-	fun `the first password with the one-time setup token from the server's log, then sign-in as that person`() {
-		// The start made a token for the owner, who had no password (AuthStartup); only its hash is kept.
-		assertTrue(count("select count(*) from setup_tokens where user_id = 'usr_owner' and reason = 'first_password'") >= 1 || logins.loginName("usr_owner") != null)
+	fun `the start made the first account from the install settings, and it signs in as that person at once`() {
+		// AuthStartup gave the owner, who had no password, the sign-in of the install settings (DEC-0276):
+		// here the test's own config/application.properties. No setup token is involved.
+		assertEquals(AuthHttp.OWNER_LOGIN, logins.loginName("usr_owner"))
+		assertTrue(count("select count(*) from audit_log where action = 'auth.password_set' and target_id = 'usr_owner' and details ->> 'with' = 'install_setting'") >= 1)
+		assertEquals(0, count("select count(*) from setup_tokens where user_id = 'usr_owner' and reason = 'first_password' and used_at is null and dropped_at is null"))
+		val anon = web()
+		assertTrue("first_install" in anon.obj(anon.call("GET", "/api/auth/state").second), "the sign-in screen learns whether the first setup is done")
 		val w = web().signIn(logins)
 		val (status, body) = w.call("GET", "/api/me")
 		assertEquals(200, status, body)
@@ -104,6 +111,34 @@ class AuthRequiredTests @Autowired constructor(
 		assertEquals(201, created, createdBody)
 		val workId = w.obj(createdBody)["id"] as String
 		assertEquals(1, count("select count(*) from audit_log where action = 'work_item.created' and target_id = :id and actor_kind = 'person' and actor_id = 'usr_owner'", "id" to workId))
+	}
+
+	@Test
+	fun `the install sign-in never overwrites a password, takes admin-admin by default, and holds an installer's own password to the rules`() {
+		web().signIn(logins)
+		// The owner already has a password: a later start with other settings changes nothing.
+		assertFalse(logins.createInstallLogin("usr_owner", "someone-else", "another long password", default = false))
+		assertEquals(AuthHttp.OWNER_LOGIN, logins.loginName("usr_owner"))
+		web().signIn(logins)
+
+		val person = "usr_" + UUID.randomUUID().toString().replace("-", "")
+		jdbc.sql("insert into users (id, display_name) values (:id, 'first')").param("id", person).update()
+		jdbc.sql("insert into memberships (org_id, user_id, roles) values ('org_owner', :id, '{requester}')").param("id", person).update()
+		// An installer's own password still follows the password rules; nothing is made when it does not.
+		assertFailsWith<BadRequestException> { logins.createInstallLogin(person, "first-" + person.takeLast(6), "short", default = false) }
+		assertNull(logins.loginName(person))
+		// The default admin / admin is short and equals the name, and is allowed by the owner's decision.
+		val login = "admin-" + person.takeLast(6)
+		val pending = logins.issueSetupToken(person, "first_password").first
+		assertTrue(logins.createInstallLogin(person, login, InstallLogin.DEFAULT_PASSWORD, default = true))
+		assertEquals(1, count("select count(*) from audit_log where action = 'auth.password_set' and target_id = :p and details ->> 'with' = 'install_default'", "p" to person))
+		val w = web()
+		val ok = w.send("POST", "/api/auth/login", """{"login":"$login","password":"${InstallLogin.DEFAULT_PASSWORD}"}""", signedIn = false)
+		assertEquals(200, ok.status, ok.body)
+		// The setup token an earlier start issued for the first password is dropped.
+		val used = w.send("POST", "/api/auth/setup", """{"setup_token":"$pending","login":"$login","password":"a third long password"}""", signedIn = false)
+		assertEquals(401, used.status)
+		assertTrue(jdbc.sql("select password_hash from person_passwords where user_id = :p").param("p", person).query(String::class.java).single().startsWith("$2"), "BCrypt")
 	}
 
 	@Test

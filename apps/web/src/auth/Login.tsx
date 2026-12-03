@@ -12,8 +12,9 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
  * The sign-in screen of a server in `required` mode (docs/stage1/auth.md): a login name and a
- * password. While no owner has a password, it opens on 「처음 비밀번호 정하기」 with the one-time setup
- * token the server wrote to its log. Nothing else of the screen is drawn until someone signs in.
+ * password. Until the first setup is done it says which account the install made (DEC-0276: the
+ * install settings, or admin/admin). A person without a password uses a setup token from the
+ * organisation owner instead. Nothing else of the screen is drawn until someone signs in.
  */
 export function Login({ state, onSignedIn }: Props) {
   const [mode, setMode] = useState<'login' | 'setup'>(state.setup_pending ? 'setup' : 'login');
@@ -24,7 +25,7 @@ export function Login({ state, onSignedIn }: Props) {
           <Icon name="lock" />
           <span>zm-baton</span>
         </p>
-        {mode === 'login' ? <SignIn onSignedIn={onSignedIn} /> : <Setup firstOwner={state.setup_pending} onSignedIn={onSignedIn} />}
+        {mode === 'login' ? <SignIn firstInstall={state.first_install === true} onSignedIn={onSignedIn} /> : <Setup firstOwner={state.setup_pending} onSignedIn={onSignedIn} />}
         <p className="au-switch">
           {mode === 'login' ? (
             <>
@@ -47,7 +48,7 @@ export function Login({ state, onSignedIn }: Props) {
   );
 }
 
-function SignIn({ onSignedIn }: { onSignedIn: (s: AuthState) => void }) {
+function SignIn({ firstInstall, onSignedIn }: { firstInstall: boolean; onSignedIn: (s: AuthState) => void }) {
   const [login, setLogin] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
@@ -73,6 +74,12 @@ function SignIn({ onSignedIn }: { onSignedIn: (s: AuthState) => void }) {
       <h1 id="au-title" className="dt-title">
         로그인
       </h1>
+      {firstInstall && (
+        <p className="wn-lead">
+          처음 설치한 서버다. 설치 설정(<code>ZM_BATON_ADMIN_USERNAME</code>·<code>ZM_BATON_ADMIN_PASSWORD</code>)에 적은 아이디와
+          비밀번호로 로그인한다. 적지 않았다면 아이디 <code>admin</code>, 비밀번호 <code>admin</code>이다. 로그인한 뒤 「나」에서 비밀번호를 바꾼다.
+        </p>
+      )}
       {error && (
         <p role="alert" className="wd-refused">
           <Icon name="alert" />

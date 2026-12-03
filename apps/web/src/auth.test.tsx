@@ -40,6 +40,14 @@ describe('the sign-in screen', () => {
     expect(html).toContain('설정 코드로 비밀번호 정하기');
   });
 
+  it('names the install account (admin / admin by default) until the first setup is done, and only then', () => {
+    const first = renderToStaticMarkup(<Login state={required({ first_install: true })} onSignedIn={() => {}} />);
+    expect(first).toContain('처음 설치한 서버다');
+    expect(first).toContain('<code>ZM_BATON_ADMIN_PASSWORD</code>');
+    expect(first).toContain('아이디 <code>admin</code>, 비밀번호 <code>admin</code>');
+    expect(renderToStaticMarkup(<Login state={required()} onSignedIn={() => {}} />)).not.toContain('처음 설치한 서버다');
+  });
+
   it('opens on the first password while no owner has one, and says where the setup token is', () => {
     const html = renderToStaticMarkup(<Login state={required({ setup_pending: true })} onSignedIn={() => {}} />);
     expect(html).toContain('처음 비밀번호 정하기');

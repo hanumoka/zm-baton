@@ -18,6 +18,8 @@ export type AuthState = {
   setup_pending: boolean;
   server_admin?: boolean;
   server_setup_pending?: boolean;
+  /** The first setup is not done: the sign-in screen names the install account (admin/admin by default). */
+  first_install?: boolean;
 };
 
 export type MyDevice = {
