@@ -1,6 +1,6 @@
 """Actual server administration regression on a disposable restored preview only.
 
-Requires the synthetic preview-owner/preview-member accounts from server_admin.py.
+Requires the synthetic administrator/preview-member accounts from server_admin.py.
 Supply BATON_PREVIEW_URL, BATON_EVIDENCE_DIR and BATON_FIXTURE_LOGIN_FILE (the private
 preview-login.json). --before captures the previous UI without changing administration.
 After a check, administration is restored to the original owner even on failure.
@@ -24,7 +24,12 @@ def main():
     assert urlparse(base).hostname in ('127.0.0.1', 'localhost'), 'use a local disposable preview'
     out = evidence_directory(os.environ['BATON_EVIDENCE_DIR'])
     login = json.loads(Path(os.environ['BATON_FIXTURE_LOGIN_FILE']).read_text(encoding='utf-8-sig'))
-    assert login['login'] == 'preview-owner', 'requires the synthetic fixture'
+    # An older server_admin.py wrote only preview-owner and the password both accounts share.
+    if 'member_login' not in login and login.get('login') == 'preview-owner':
+        login = {**login, 'member_login': 'preview-member'}
+    assert login.get('member_login') == 'preview-member', 'requires the synthetic fixture from server_admin.py'
+    member_login = {'login': login['member_login'], 'password': login['password']}
+    login = {'login': login['login'], 'password': login['password']}
     results = []
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
@@ -39,7 +44,7 @@ def main():
             return res.json() if res.body() else None
 
         call(owner, 'POST', '/api/auth/login', login)
-        call(member, 'POST', '/api/auth/login', {**login, 'login': 'preview-member'})
+        call(member, 'POST', '/api/auth/login', member_login)
         original = call(owner, 'GET', '/api/server')
         assert original['organization_name'].startswith('Preview')
         original_id = original['administrator_user_id']

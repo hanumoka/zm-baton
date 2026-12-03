@@ -58,6 +58,8 @@ services:
       ZM_BATON_AUTH: ${ZM_BATON_AUTH:-local}
       # In required mode, a person to make a one-time setup token for at start (a forgotten password).
       ZM_BATON_AUTH_SETUP: ${ZM_BATON_AUTH_SETUP:-}
+      ZM_BATON_ADMIN_USERNAME: ${ZM_BATON_ADMIN_USERNAME:-}
+      ZM_BATON_ADMIN_PASSWORD: ${ZM_BATON_ADMIN_PASSWORD:-}
       # Relaying a session's permission requests and questions to the first screen: off (the
       # default) or on. It takes effect only with ZM_BATON_AUTH=required, so that only a signed-in
       # person answers (docs/hardening-backlog.md H-21, docs/stage1/sessions.md).

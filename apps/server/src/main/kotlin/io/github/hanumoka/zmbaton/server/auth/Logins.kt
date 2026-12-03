@@ -225,6 +225,42 @@ class LoginService(
 		return token to expires
 	}
 
+	/**
+	 * The first account's sign-in, made at the first start of a `required` server (zm-docs DEC-0276):
+	 * the installer's name and password from the install settings, or `admin`/`admin` when none is given.
+	 * Only while [person] has no password: an existing password is never overwritten. The installer's own
+	 * password follows the usual rules; the default does not, by the owner's decision. Returns whether
+	 * a sign-in was made.
+	 */
+	fun createInstallLogin(person: String, login: String, password: String, default: Boolean): Boolean {
+		val name = login.trim()
+		if (default) {
+			if (!LOGIN_NAME.matches(name)) throw BadRequestException("아이디는 2~50자의 글자·숫자와 . _ @ - 다")
+		} else {
+			validate(name, password)
+		}
+		val made = tx.execute {
+			val status = jdbc.sql("select status from users where id = :p for update").param("p", person)
+				.query(String::class.java).optional().orElse(null)
+			if (status != "active") return@execute false
+			val taken = jdbc.sql("select count(*) from person_passwords where lower(login) = lower(:login) and user_id <> :p")
+				.param("login", name).param("p", person).query(Long::class.javaObjectType).single()
+			if (taken > 0) throw ConflictException("그 아이디는 다른 사람이 쓴다")
+			val inserted = jdbc.sql(
+				"insert into person_passwords (user_id, login, password_hash) values (:p, :login, :hash) on conflict (user_id) do nothing",
+			).param("p", person).param("login", name).param("hash", hash(password)).update() == 1
+			if (inserted) {
+				// The first password needs no setup token any more: drop the ones an earlier start issued.
+				jdbc.sql("update setup_tokens set dropped_at = now() where user_id = :p and used_at is null and dropped_at is null")
+					.param("p", person).update()
+				sessions.audit("system", SessionService.SYSTEM_ACTOR, "auth.password_set", "usr", person,
+					mapOf("with" to if (default) "install_default" else "install_setting"))
+			}
+			inserted
+		} ?: false
+		return made
+	}
+
 	fun loginName(person: String): String? =
 		jdbc.sql("select login from person_passwords where user_id = :p").param("p", person).query(String::class.java).optional().orElse(null)
 

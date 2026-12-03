@@ -59,6 +59,11 @@ class AuthLocalTests @Autowired constructor(
 		assertEquals("usr_owner", (state["person"] as Map<*, *>)["id"])
 		assertNull(state["csrf_token"])
 		assertEquals(false, state["setup_pending"])
+		// The server administrator still learns the first setup is not done here; only the sign-in screen's note is required mode's.
+		val adminSetupPending = jdbc.sql("select administrator_user_id = 'usr_owner' and initialized_at is null from server_installation where id = 1")
+			.query(Boolean::class.javaObjectType).single()
+		assertEquals(adminSetupPending, state["server_setup_pending"])
+		assertEquals(false, state["first_install"])
 		assertEquals(409, http.call("POST", "/api/auth/login", """{"login":"owner","password":"whatever it is"}""").first)
 		assertEquals(409, http.call("PUT", "/api/auth/password", """{"current_password":"a","new_password":"b"}""").first)
 		// Outside a request (a server-internal caller) the owner too.

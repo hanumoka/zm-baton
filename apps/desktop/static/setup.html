@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src file:; style-src file:; form-action 'none'; base-uri 'none'">
+<title>zm-baton — 서버 연결</title>
+<link rel="stylesheet" href="setup.css">
+</head>
+<body>
+<main>
+  <form id="connect" aria-labelledby="title">
+    <h1 id="title">서버 연결</h1>
+    <p>이 앱이 쓸 zm-baton 서버 주소를 넣는다. 이 PC에서 서버를 띄웠다면 그대로 <b>연결</b>을 누른다.</p>
+    <label for="server">서버 주소</label>
+    <input id="server" name="server" autocomplete="url" spellcheck="false" placeholder="http://127.0.0.1:18081" autofocus>
+    <p id="problem" role="alert" hidden></p>
+    <button id="go" type="submit">연결</button>
+    <p class="next">연결하면 서버의 로그인 화면이 열린다. 로그인하면 이 앱이 이 PC를 내 기기로 연결한다.</p>
+  </form>
+</main>
+<script src="setup.js"></script>
+</body>
+</html>
