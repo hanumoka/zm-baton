@@ -356,8 +356,13 @@ class DeviceWatch {
 
   private current = () => !this.win.isDestroyed() && mainWin === this.win;
 
+  /**
+   * A note, not a question: shown as a box of its own, not attached to the window. A box attached to a
+   * window locks that window until it is closed, and on Windows the pointer disappears over the locked
+   * window, so a person who did not see the box found the app frozen (owner, 2026-12-03).
+   */
   private tell(type: 'info' | 'warning', message: string, detail: string) {
-    if (this.current()) void dialog.showMessageBox(this.win, { type, title: 'zm-baton', message, detail });
+    if (this.current()) void dialog.showMessageBox({ type, title: 'zm-baton', message, detail });
   }
 
   async tick() {
