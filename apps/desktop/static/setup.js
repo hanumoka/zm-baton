@@ -8,8 +8,14 @@
   const button = document.getElementById('go');
   const problem = document.getElementById('problem');
 
+  const say = (message) => {
+    problem.textContent = message;
+    problem.hidden = false;
+  };
+
   void bridge.suggested().then((s) => {
-    if (!field.value) field.value = s;
+    if (s && !field.value) field.value = s.server;
+    if (s && s.problem) say(s.problem);
     field.select();
   });
 
@@ -20,8 +26,7 @@
     problem.hidden = true;
     const result = await bridge.connect(field.value);
     if (!result.ok) {
-      problem.textContent = result.message || '연결하지 못했다';
-      problem.hidden = false;
+      say(result.message || '연결하지 못했다');
       button.disabled = false;
       button.textContent = '연결';
       field.focus();

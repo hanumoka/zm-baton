@@ -4,7 +4,8 @@
 
 - 서버 주소의 순서: `ZM_BATON_SERVER_URL` → 설정 폴더의 `desktop.json` → 「서버 연결」 창. 메뉴 「서버 바꾸기…」로 다시 고른다.
 - preload는 「서버 연결」 창(앱 자신의 `static/setup.html`)에만 붙는다. 서버의 페이지에는 아무것도 열어 주지 않는다.
-- 기기 연결은 주 프로세스가 한다(`src/connect.ts`). 창의 로그인 쿠키와 CSRF 토큰으로 `POST /api/devices`를 부르고 리디렉션을 따르지 않는다. 시험 확인 모드에서는 하지 않는다.
+- 기기 연결은 주 프로세스가 한다(`src/connect.ts`). 창의 로그인 쿠키와 CSRF 토큰으로 `POST /api/devices`를 부르고 리디렉션을 따르지 않는다. 로그인한 사람이 바뀌면 다시 확인한다. 시험 확인 모드에서는 하지 않는다.
+- 서버마다 세션(`persist:server-<출처의 해시>`)을 따로 쓴다. 쿠키는 포트로 나뉘지 않으므로(RFC 6265 §8.5) 같은 호스트의 다른 서버와 로그인이 섞이지 않게 하기 위해서다. 창과 주 프로세스의 요청이 같은 세션의 쿠키를 쓴다.
 
 - 창에는 Node 기능을 주지 않는다(`contextIsolation`, `sandbox`, `nodeIntegration: false`).
 - 서버(`ZM_BATON_SERVER_URL`, 기본 `http://127.0.0.1:18081/`) 밖으로의 이동을 막는다. 직접 이동·리디렉션·iframe 이동·새 창이 대상이다.

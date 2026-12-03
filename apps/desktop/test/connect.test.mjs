@@ -1,11 +1,11 @@
 // The desktop app's setup without Electron (src/connect.ts): server addresses, and connecting this
 // PC once a person is signed in. Node built-ins only; the tokens are synthetic.
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { configDir, connectDevice, normalizeServer, probeServer } from '../dist/connect.js';
+import { configDir, connectDevice, normalizeServer, probeServer, readSignIn } from '../dist/connect.js';
 
 const S = 'http://127.0.0.1:18081';
 
@@ -17,13 +17,17 @@ function fake(routes) {
     const key = `${init.method ?? 'GET'} ${u.pathname}`;
     seen.push({ key, headers: init.headers ?? {}, body: init.body, redirect: init.redirect });
     const [status, body] = routes[key] ?? [404, { message: 'no' }];
-    return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+    return new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
   };
   return { f, seen };
 }
 
-const signedIn = { mode: 'required', person: { id: 'usr_owner' }, csrf_token: 'csrf-synthetic' };
+const signedIn = (person = 'usr_owner') => ({ mode: 'required', person: { id: person }, csrf_token: 'csrf-synthetic' });
 const issued = { device_id: 'dev_new', device_token: 'zmbd_synthetic' };
+const folder = () => mkdtempSync(join(tmpdir(), 'zmb-'));
+const save = (dir, v) => writeFileSync(join(dir, 'config.json'), typeof v === 'string' ? v : JSON.stringify(v));
+const config = (dir) => JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8'));
+const connect = (dir, f) => connectDevice({ server: S, cookie: 'zmb_login=c', dir, name: 'pc', os: 'windows', fetch: f });
 
 test('a typed address becomes an origin, and anything else is refused in plain words', () => {
   assert.equal(normalizeServer(' 127.0.0.1:18081 '), S);
@@ -45,63 +49,109 @@ test('a server that does not answer as zm-baton is said so', async () => {
   assert.deepEqual(await probeServer(S, fake({ 'GET /api/auth/state': [200, { mode: 'required' }] }).f), { mode: 'required' });
 });
 
+test('the sign-in state: nobody, someone, or an answer that is not the state at all (an error, not nobody)', async () => {
+  assert.equal(await readSignIn(S, '', fake({ 'GET /api/auth/state': [200, { mode: 'required', person: null, csrf_token: null }] }).f), null);
+  assert.equal(await readSignIn(S, '', fake({ 'GET /api/auth/state': [200, { mode: 'required', person: { id: 'usr_a' }, csrf_token: null }] }).f), null);
+  assert.deepEqual(await readSignIn(S, 'c', fake({ 'GET /api/auth/state': [200, signedIn()] }).f), { mode: 'required', person: 'usr_owner', csrf: 'csrf-synthetic' });
+  assert.deepEqual(await readSignIn(S, '', fake({ 'GET /api/auth/state': [200, { mode: 'local', person: { id: 'usr_local' }, csrf_token: null }] }).f), { mode: 'local', person: 'usr_local', csrf: null });
+  await assert.rejects(readSignIn(S, 'c', fake({ 'GET /api/auth/state': [500, { message: 'down' }] }).f), /HTTP 500/);
+  await assert.rejects(readSignIn(S, 'c', fake({ 'GET /api/auth/state': [200, '<html>'] }).f), /로그인 상태를 읽지 못했다/);
+});
+
 test('nobody signed in: nothing is registered', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'zmb-'));
+  const dir = folder();
   const { f, seen } = fake({ 'GET /api/auth/state': [200, { mode: 'required', person: null, csrf_token: null }] });
-  assert.equal(await connectDevice({ server: S, cookie: '', dir, name: 'pc', os: 'windows', fetch: f }), 'not-signed-in');
+  assert.deepEqual(await connect(dir, f), { result: 'not-signed-in', person: null });
   assert.equal(seen.length, 1);
 });
 
 test('signed in: registers this PC with the cookie and CSRF token, writes config.json, follows no redirect', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'zmb-'));
-  const { f, seen } = fake({ 'GET /api/auth/state': [200, signedIn], 'POST /api/devices': [201, issued] });
-  assert.equal(await connectDevice({ server: S, cookie: 'zmb_login=c', dir, name: 'pc', os: 'windows', fetch: f }), 'connected');
+  const dir = folder();
+  const { f, seen } = fake({ 'GET /api/auth/state': [200, signedIn()], 'POST /api/devices': [201, issued] });
+  assert.deepEqual(await connect(dir, f), { result: 'connected', person: 'usr_owner' });
   const post = seen.find((s) => s.key === 'POST /api/devices');
   assert.equal(post.headers.Cookie, 'zmb_login=c');
   assert.equal(post.headers['X-CSRF-Token'], 'csrf-synthetic');
   assert.deepEqual(JSON.parse(post.body), { name: 'pc', os: 'windows' });
   assert.ok(seen.every((s) => s.redirect === 'error'));
-  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')), { server: S, ...issued });
+  assert.deepEqual(config(dir), { server: S, ...issued });
+  assert.deepEqual(readdirSync(dir), ['config.json'], 'no temporary file is left');
 });
 
-test('a saved token the server still takes: nothing to do', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'zmb-'));
-  writeFileSync(join(dir, 'config.json'), JSON.stringify({ server: S, device_id: 'dev_old', device_token: 'zmbd_old' }));
-  const { f, seen } = fake({ 'GET /api/auth/state': [200, signedIn], 'GET /api/devices/self': [200, { device_id: 'dev_old' }] });
-  assert.equal(await connectDevice({ server: S, cookie: 'c', dir, name: 'pc', os: 'windows', fetch: f }), 'already');
+test('a saved token of this person and this device: nothing to do', async () => {
+  const dir = folder();
+  save(dir, { server: S, device_id: 'dev_old', device_token: 'zmbd_old' });
+  const { f, seen } = fake({ 'GET /api/auth/state': [200, signedIn()], 'GET /api/devices/self': [200, { device_id: 'dev_old', user_id: 'usr_owner' }] });
+  assert.equal((await connect(dir, f)).result, 'already');
   assert.equal(seen.find((s) => s.key === 'GET /api/devices/self').headers.Authorization, 'Bearer zmbd_old');
   assert.ok(!seen.some((s) => s.key.startsWith('POST')));
 });
 
-test('a saved device the server no longer takes gets a token for itself, or a new device when unknown', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'zmb-'));
-  writeFileSync(join(dir, 'config.json'), JSON.stringify({ server: S + '/', device_id: 'dev_old', device_token: 'zmbd_stale' }));
+test('another person signs in on the same server: this PC becomes theirs, and the first person\'s device gets no new token', async () => {
+  const dir = folder();
+  save(dir, { server: S, device_id: 'dev_first', device_token: 'zmbd_first' });
+  const { f, seen } = fake({
+    'GET /api/auth/state': [200, signedIn('usr_second')],
+    'GET /api/devices/self': [200, { device_id: 'dev_first', user_id: 'usr_first' }],
+    'POST /api/devices': [201, issued],
+  });
+  assert.deepEqual(await connect(dir, f), { result: 'connected', person: 'usr_second' });
+  assert.ok(!seen.some((s) => s.key === 'POST /api/devices/dev_first/token'));
+  assert.equal(config(dir).device_id, 'dev_new');
+});
+
+test('a saved device the server no longer takes (401) gets a token for itself, or a new device when unknown', async () => {
+  const dir = folder();
+  save(dir, { server: S + '/', device_id: 'dev_old', device_token: 'zmbd_stale' });
   const rekey = fake({
-    'GET /api/auth/state': [200, signedIn],
+    'GET /api/auth/state': [200, signedIn()],
     'GET /api/devices/self': [401, { message: '모르는 기기 토큰이다' }],
     'POST /api/devices/dev_old/token': [200, { device_id: 'dev_old', device_token: 'zmbd_fresh' }],
   });
-  assert.equal(await connectDevice({ server: S, cookie: 'c', dir, name: 'pc', os: 'windows', fetch: rekey.f }), 'rekeyed');
-  assert.equal(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')).device_token, 'zmbd_fresh');
+  assert.equal((await connect(dir, rekey.f)).result, 'rekeyed');
+  assert.equal(config(dir).device_token, 'zmbd_fresh');
 
-  writeFileSync(join(dir, 'config.json'), JSON.stringify({ server: S, device_id: 'dev_gone', device_token: 'zmbd_stale' }));
-  const fresh = fake({ 'GET /api/auth/state': [200, signedIn], 'GET /api/devices/self': [401, {}], 'POST /api/devices': [201, issued] });
-  assert.equal(await connectDevice({ server: S, cookie: 'c', dir, name: 'pc', os: 'windows', fetch: fresh.f }), 'connected');
-  assert.equal(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')).device_id, 'dev_new');
+  save(dir, { server: S, device_id: 'dev_gone', device_token: 'zmbd_stale' });
+  const fresh = fake({ 'GET /api/auth/state': [200, signedIn()], 'GET /api/devices/self': [401, {}], 'POST /api/devices': [201, issued] });
+  assert.equal((await connect(dir, fresh.f)).result, 'connected');
+  assert.equal(config(dir).device_id, 'dev_new');
+});
+
+test('a server in trouble (5xx on self) never replaces a token that may still work', async () => {
+  const dir = folder();
+  const before = JSON.stringify({ server: S, device_id: 'dev_old', device_token: 'zmbd_old' });
+  save(dir, before);
+  const { f, seen } = fake({ 'GET /api/auth/state': [200, signedIn()], 'GET /api/devices/self': [503, { message: 'busy' }] });
+  await assert.rejects(connect(dir, f), /HTTP 503/);
+  assert.ok(!seen.some((s) => s.key.startsWith('POST')));
+  assert.equal(readFileSync(join(dir, 'config.json'), 'utf8'), before);
 });
 
 test('a saved device of another server is replaced by this one', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'zmb-'));
-  writeFileSync(join(dir, 'config.json'), JSON.stringify({ server: 'http://127.0.0.1:9999', device_id: 'dev_other', device_token: 'zmbd_other' }));
-  const { f, seen } = fake({ 'GET /api/auth/state': [200, signedIn], 'POST /api/devices': [201, issued] });
-  assert.equal(await connectDevice({ server: S, cookie: 'c', dir, name: 'pc', os: 'windows', fetch: f }), 'connected');
+  const dir = folder();
+  save(dir, { server: 'http://127.0.0.1:9999', device_id: 'dev_other', device_token: 'zmbd_other' });
+  const { f, seen } = fake({ 'GET /api/auth/state': [200, signedIn()], 'POST /api/devices': [201, issued] });
+  assert.equal((await connect(dir, f)).result, 'connected');
   assert.ok(!seen.some((s) => s.key.includes('/api/devices/self')), 'the other server token is never sent here');
-  assert.equal(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')).server, S);
+  assert.equal(config(dir).server, S);
 });
 
-test('a refused registration is an error and writes nothing', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'zmb-'));
-  const { f } = fake({ 'GET /api/auth/state': [200, signedIn], 'POST /api/devices': [403, { message: 'no' }] });
-  await assert.rejects(connectDevice({ server: S, cookie: 'c', dir, name: 'pc', os: 'windows', fetch: f }), /HTTP 403/);
-  assert.throws(() => readFileSync(join(dir, 'config.json')));
+test('a config.json that cannot be read, or is not the command\'s, is left byte for byte and nothing is registered', async () => {
+  for (const broken of ['{"server":', '[]', '{"server":"http://x"}', '{"server":"http://x","device_id":"d","device_token":5}']) {
+    const dir = folder();
+    save(dir, broken);
+    const { f, seen } = fake({ 'GET /api/auth/state': [200, signedIn()], 'POST /api/devices': [201, issued] });
+    await assert.rejects(connect(dir, f), /설정 파일/, broken);
+    assert.ok(!seen.some((s) => s.key.startsWith('POST')), broken);
+    assert.equal(readFileSync(join(dir, 'config.json'), 'utf8'), broken);
+  }
+});
+
+test('a refused registration, or one without an id and token, is an error and writes nothing', async () => {
+  for (const answer of [[403, { message: 'no' }], [201, {}], [201, { device_id: 'dev_x', device_token: '' }]]) {
+    const dir = folder();
+    const { f } = fake({ 'GET /api/auth/state': [200, signedIn()], 'POST /api/devices': answer });
+    await assert.rejects(connect(dir, f), /./);
+    assert.deepEqual(readdirSync(dir), []);
+  }
 });

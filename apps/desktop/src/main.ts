@@ -5,11 +5,12 @@
 // On a first start it opens 「서버 연결」, where a person types the server address. Once they sign in
 // on the server's own sign-in screen, the app connects this PC as their device: the device token
 // goes into the config.json the zm-baton command and hooks read. ZM_BATON_SERVER_URL skips the setup.
-import { app, BrowserWindow, dialog, ipcMain, Menu, session } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, session, type Session } from 'electron';
+import { createHash } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
-import { configDir, connectDevice, normalizeServer, osName, probeServer, readDeviceConfig, readSettings, saveSettings } from './connect.js';
+import { configDir, connectDevice, normalizeServer, osName, probeServer, readDeviceConfig, readSignIn, readSettings, saveSettings } from './connect.js';
 
 const DEFAULT_SERVER = 'http://127.0.0.1:18081';
 let serverUrl = new URL(process.env.ZM_BATON_SERVER_URL ?? `${DEFAULT_SERVER}/`);
@@ -44,9 +45,9 @@ const csp = [
   "frame-ancestors 'none'",
 ].join('; ');
 
-function fromServer(url: string): boolean {
+function fromServer(url: string, origin = serverUrl.origin): boolean {
   try {
-    return new URL(url).origin === serverUrl.origin;
+    return new URL(url).origin === origin;
   } catch {
     return false;
   }
@@ -108,36 +109,38 @@ async function check(win: BrowserWindow, file: string): Promise<'ended' | 'timed
   return outcome;
 }
 
-function guardWindow(win: BrowserWindow) {
+/** Keeps a window on one server: `origin` is fixed when the window is made, whatever server is chosen later. */
+function guardWindow(win: BrowserWindow, origin: string) {
   const contents = win.webContents;
+  const home = `${origin}/`;
   contents.setWindowOpenHandler(({ url }) => {
     blocked.push({ how: 'new-window', url });
     return { action: 'deny' };
   });
   // Main-frame navigations, redirects (including the first load's) and frame navigations.
   contents.on('will-navigate', (event) => {
-    if (!fromServer(event.url)) {
+    if (!fromServer(event.url, origin)) {
       blocked.push({ how: 'navigate', url: event.url });
       event.preventDefault();
     }
   });
   contents.on('will-redirect', (event) => {
-    if (!fromServer(event.url)) {
+    if (!fromServer(event.url, origin)) {
       blocked.push({ how: 'redirect', url: event.url });
       event.preventDefault();
     }
   });
   contents.on('will-frame-navigate', (event) => {
-    if (!event.isMainFrame && !fromServer(event.url)) {
+    if (!event.isMainFrame && !fromServer(event.url, origin)) {
       blocked.push({ how: 'frame', url: event.url });
       event.preventDefault();
     }
   });
   // Last line: if the main frame still ends up off the server, go back to the server.
   contents.on('did-navigate', (_event, url) => {
-    if (!fromServer(url)) {
+    if (!fromServer(url, origin)) {
       blocked.push({ how: 'arrived', url });
-      void contents.loadURL(serverUrl.href);
+      void contents.loadURL(home);
     }
   });
 }
@@ -145,127 +148,237 @@ function guardWindow(win: BrowserWindow) {
 // ------------------------------------------------------------------ server setup and device
 
 /**
- * 「서버 연결」: a small window of the app's own page, the only one with a preload. It resolves with
- * the server's origin once that answers as a zm-baton server, or null if the person closes it.
+ * Each server gets its own session (cookies, storage), so a sign-in cookie of one server never goes to
+ * another on the same host: cookies are not kept apart by port (RFC 6265 §8.5). The window and the main
+ * process's requests use the same one. Every session denies all permissions and adds the CSP.
  */
-let settingUp = false;
+const prepared = new WeakSet<Session>();
+function sessionFor(origin: string): Session {
+  const ses = session.fromPartition(`persist:server-${createHash('sha256').update(origin).digest('hex').slice(0, 24)}`);
+  if (prepared.has(ses)) return ses;
+  prepared.add(ses);
+  ses.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  ses.setPermissionCheckHandler(() => false);
+  ses.setDevicePermissionHandler(() => false);
+  ses.webRequest.onHeadersReceived({ urls: [`${origin}/*`] }, (details, callback) => {
+    const headers = { ...details.responseHeaders };
+    const name = Object.keys(headers).find((k) => k.toLowerCase() === 'content-security-policy') ?? 'Content-Security-Policy';
+    headers[name] = [...(headers[name] ?? []), csp];
+    callback({ responseHeaders: headers });
+  });
+  return ses;
+}
 
-function askServer(suggested: string): Promise<string | null> {
-  settingUp = true;
-  return new Promise((resolve) => {
+type Setup = { server: string; close: () => void };
+let setupOpen: Promise<Setup | null> | null = null;
+
+/**
+ * 「서버 연결」: a small window of the app's own page, the only one with a preload. Only one is open at a
+ * time. It resolves once the address answers as a zm-baton server, with a way to close it after the
+ * server's window is up (so the app never has no window between the two), or with null if the person
+ * closes it. `problem` is said on the screen from the start, as when the saved server does not answer.
+ */
+function askServer(suggested: string, problem: string | null, parent: BrowserWindow | null): Promise<Setup | null> {
+  if (setupOpen) return Promise.resolve(null);
+  const opened = new Promise<Setup | null>((resolve) => {
     const win = new BrowserWindow({
       width: 560,
-      height: 540,
+      height: 560,
       title: 'zm-baton — 서버 연결',
       autoHideMenuBar: true,
+      ...(parent && !parent.isDestroyed() ? { parent, modal: true } : {}),
       webPreferences: { ...webPreferences, preload: join(__dirname, 'setup-preload.js') },
     });
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     win.webContents.on('will-navigate', (event) => event.preventDefault());
-    let done = false;
-    const finish = (server: string | null) => {
-      if (done) return;
-      done = true;
+    let settled = false;
+    const unhook = () => {
       ipcMain.removeHandler('zm-baton:suggested-server');
       ipcMain.removeHandler('zm-baton:connect');
-      resolve(server);
+    };
+    const close = () => {
       if (!win.isDestroyed()) win.close();
     };
-    ipcMain.handle('zm-baton:suggested-server', (e) => (e.sender === win.webContents ? suggested : ''));
+    ipcMain.handle('zm-baton:suggested-server', (e) => (e.sender === win.webContents ? { server: suggested, problem } : null));
     ipcMain.handle('zm-baton:connect', async (e, typed: unknown) => {
-      if (e.sender !== win.webContents) return { ok: false };
+      if (e.sender !== win.webContents || settled) return { ok: false };
       try {
         const server = normalizeServer(String(typed));
         await probeServer(server);
-        finish(server);
+        settled = true;
+        unhook();
+        resolve({ server, close });
         return { ok: true };
       } catch (err) {
         return { ok: false, message: err instanceof Error ? err.message : String(err) };
       }
     });
-    win.on('closed', () => finish(null));
+    win.on('closed', () => {
+      setupOpen = null;
+      if (settled) return;
+      settled = true;
+      unhook();
+      resolve(null);
+    });
     void win.loadFile(join(__dirname, '..', 'static', 'setup.html'));
   });
+  setupOpen = opened;
+  return opened;
 }
 
 const dir = () => configDir(app.getPath('appData'));
 
-/** The server to show: the environment, else the one chosen before, else 「서버 연결」. */
-async function chooseServer(): Promise<boolean> {
-  if (process.env.ZM_BATON_SERVER_URL) return true;
-  const saved = readSettings(dir()).server;
-  if (saved) {
-    serverUrl = new URL(`${saved}/`);
-    return true;
+/** What to suggest in 「서버 연결」: the saved server, else the one config.json names, else this PC's. */
+function suggestion(): string {
+  let fromConfig: string | undefined;
+  try {
+    fromConfig = readDeviceConfig(dir())?.server;
+  } catch {
+    // A config.json the app cannot read only means no suggestion from it.
   }
-  return pickServer();
+  return readSettings(dir()).server ?? fromConfig ?? DEFAULT_SERVER;
 }
 
-async function pickServer(): Promise<boolean> {
-  const suggested = readSettings(dir()).server ?? readDeviceConfig(dir())?.server ?? DEFAULT_SERVER;
-  const server = await askServer(suggested);
-  if (!server) return false;
-  saveSettings(dir(), { ...readSettings(dir()), server });
-  serverUrl = new URL(`${server}/`);
-  return true;
+/** Asks for a server and keeps it. */
+async function pickServer(problem: string | null, parent: BrowserWindow | null): Promise<Setup | null> {
+  const chosen = await askServer(suggestion(), problem, parent);
+  if (chosen) saveSettings(dir(), { ...readSettings(dir()), server: chosen.server });
+  return chosen;
 }
 
-let connecting = false;
-let connectedTo: string | null = null;
+let mainWin: BrowserWindow | null = null;
 
 /**
- * Called after each page load and every few seconds: once a person is signed in to the window, this
- * PC becomes their device (connect.ts). It tells the person once, and keeps quiet when nothing is due.
+ * Opens the server's window. It replaces the one before (another server means another session), and
+ * a failed first load asks what to do instead of quitting.
  */
-async function connectWhenSignedIn(win: BrowserWindow) {
-  const server = serverUrl.origin;
-  if (connecting || connectedTo === server || checkFile) return;
-  connecting = true;
-  try {
-    const cookies = await session.defaultSession.cookies.get({ url: serverUrl.href });
-    const cookie = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
-    const name = hostname();
-    const result = await connectDevice({ server, cookie, dir: dir(), name, os: osName() });
-    if (result === 'not-signed-in') return;
-    connectedTo = server;
-    if (result !== 'already' && !win.isDestroyed()) {
-      void dialog.showMessageBox(win, {
-        type: 'info',
-        title: 'zm-baton',
-        message: '이 PC를 내 기기로 연결했다',
-        detail: `기기 이름: ${name}\n이제 이 PC의 zm-baton 명령과 AI 세션 기록이 이 서버(${server})로 간다. 「나」 → 「내 기기」에서 보인다.`,
-      });
-    }
-  } catch (err) {
-    connectedTo = server; // once per server and start: a failure is said, not retried every few seconds
-    if (!win.isDestroyed()) {
-      void dialog.showMessageBox(win, {
+function openServerWindow(origin: string) {
+  serverUrl = new URL(`${origin}/`);
+  const before = mainWin;
+  // A copy: Electron writes into the object it is given.
+  const win = new BrowserWindow({ width: 1200, height: 800, title: 'zm-baton', webPreferences: { ...webPreferences, session: sessionFor(origin) } });
+  mainWin = win;
+  guardWindow(win, origin);
+  setMenu();
+  const device = new DeviceWatch(win, origin);
+  win.webContents.on('did-finish-load', () => void device.tick());
+  win.webContents.on('did-navigate-in-page', () => void device.tick());
+  const timer = setInterval(() => void device.tick(), 3000);
+  win.on('closed', () => {
+    clearInterval(timer);
+    if (mainWin === win) mainWin = null;
+  });
+  if (before && !before.isDestroyed()) before.close();
+  void load(win, origin);
+}
+
+async function load(win: BrowserWindow, origin: string) {
+  for (;;) {
+    try {
+      await win.loadURL(`${origin}/`);
+      return;
+    } catch (err) {
+      if (win.isDestroyed()) return;
+      const { response } = await dialog.showMessageBox(win, {
         type: 'warning',
         title: 'zm-baton',
-        message: '이 PC를 기기로 연결하지 못했다',
-        detail: `${err instanceof Error ? err.message : String(err)}\n앱을 다시 열면 다시 시도한다. 터미널에서 zm-baton login --web으로도 연결할 수 있다.`,
+        message: `서버(${origin})의 화면을 열지 못했다`,
+        detail: `${err instanceof Error ? err.message : String(err)}\n서버가 떠 있는지 확인한다.`,
+        buttons: ['다시 시도', '서버 바꾸기…', '끝내기'],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true,
       });
+      if (win.isDestroyed()) return;
+      if (response === 1) {
+        await changeServer();
+        return;
+      }
+      if (response === 2) {
+        app.quit();
+        return;
+      }
     }
-  } finally {
-    connecting = false;
   }
 }
 
-function setMenu(win: BrowserWindow) {
+async function changeServer() {
+  const parent = mainWin;
+  const chosen = await pickServer(null, parent);
+  if (!chosen) return;
+  openServerWindow(chosen.server);
+  chosen.close();
+}
+
+/**
+ * Watches one server's window: once a person is signed in there, this PC becomes their device
+ * (connect.ts). It checks again when the signed-in person changes, says a result once per person, and
+ * says once that the sign-in state cannot be read.
+ */
+class DeviceWatch {
+  private busy = false;
+  private handled: string | null = null; // the person last connected, or told of a failure
+  private stateTrouble = false;
+
+  constructor(
+    private readonly win: BrowserWindow,
+    private readonly origin: string,
+  ) {}
+
+  private tell(type: 'info' | 'warning', message: string, detail: string) {
+    if (!this.win.isDestroyed()) void dialog.showMessageBox(this.win, { type, title: 'zm-baton', message, detail });
+  }
+
+  async tick() {
+    if (this.busy || this.win.isDestroyed()) return;
+    this.busy = true;
+    try {
+      const ses = this.win.webContents.session;
+      const cookie = (await ses.cookies.get({ url: `${this.origin}/` })).map((c) => `${c.name}=${c.value}`).join('; ');
+      let who;
+      try {
+        who = await readSignIn(this.origin, cookie);
+      } catch (err) {
+        if (!this.stateTrouble) {
+          this.stateTrouble = true;
+          this.tell('warning', '서버에서 로그인 상태를 읽지 못했다', `${err instanceof Error ? err.message : String(err)}\n이 PC를 기기로 연결하는 일은 서버가 답하면 이어서 한다.`);
+        }
+        return;
+      }
+      this.stateTrouble = false;
+      if (!who) {
+        this.handled = null; // signed out: whoever signs in next is checked again
+        return;
+      }
+      if (this.handled === who.person) return;
+      this.handled = who.person;
+      const name = hostname();
+      try {
+        const { result } = await connectDevice({ server: this.origin, cookie, dir: dir(), name, os: osName() });
+        if (result === 'not-signed-in') this.handled = null;
+        else if (result !== 'already') {
+          this.tell('info', '이 PC를 내 기기로 연결했다', `기기 이름: ${name}\n이제 이 PC의 zm-baton 명령과 AI 세션 기록이 이 서버(${this.origin})로 간다. 「나」 → 「내 기기」에서 보인다.`);
+        }
+      } catch (err) {
+        this.tell(
+          'warning',
+          '이 PC를 기기로 연결하지 못했다',
+          `${err instanceof Error ? err.message : String(err)}\n앱을 다시 열면 다시 시도한다. 터미널에서는 zm-baton login --server ${this.origin} 으로도 연결할 수 있다.`,
+        );
+      }
+    } finally {
+      this.busy = false;
+    }
+  }
+}
+
+function setMenu() {
   Menu.setApplicationMenu(
     Menu.buildFromTemplate([
       {
         label: 'zm-baton',
         submenu: [
-          {
-            label: '서버 바꾸기…',
-            click: async () => {
-              if (await pickServer()) {
-                connectedTo = null;
-                await win.loadURL(serverUrl.href);
-              }
-            },
-          },
+          { label: '서버 바꾸기…', click: () => void changeServer() },
           { role: 'reload', label: '새로 고침' },
           { type: 'separator' },
           { role: 'quit', label: '끝내기' },
@@ -276,53 +389,55 @@ function setMenu(win: BrowserWindow) {
   );
 }
 
-app.whenReady().then(async () => {
-  const ses = session.defaultSession;
-  ses.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
-  ses.setPermissionCheckHandler(() => false);
-  ses.setDevicePermissionHandler(() => false);
-  ses.webRequest.onHeadersReceived({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
-    if (!fromServer(details.url)) {
-      callback({});
+/**
+ * The first window: ZM_BATON_SERVER_URL as it is; else the saved server if it answers; else
+ * 「서버 연결」, saying why when the saved server did not answer. Closing 「서버 연결」 here quits.
+ */
+async function start() {
+  if (process.env.ZM_BATON_SERVER_URL) {
+    openServerWindow(serverUrl.origin);
+    return;
+  }
+  const saved = readSettings(dir()).server;
+  let problem: string | null = null;
+  if (saved) {
+    try {
+      await probeServer(saved);
+      openServerWindow(saved);
       return;
+    } catch (err) {
+      problem = `저장한 서버(${saved})에 연결하지 못했다. ${err instanceof Error ? err.message : String(err)}`;
     }
-    const headers = { ...details.responseHeaders };
-    const name = Object.keys(headers).find((k) => k.toLowerCase() === 'content-security-policy') ?? 'Content-Security-Policy';
-    headers[name] = [...(headers[name] ?? []), csp];
-    callback({ responseHeaders: headers });
-  });
-
-  if (!checkFile && !(await chooseServer())) {
+  }
+  const chosen = await pickServer(problem, null);
+  if (!chosen) {
     app.quit();
     return;
   }
+  openServerWindow(chosen.server);
+  chosen.close();
+}
 
-  // A copy: Electron writes into the object it is given.
-  const win = new BrowserWindow({ width: 1200, height: 800, title: 'zm-baton', show: !checkFile, webPreferences: { ...webPreferences } });
-  guardWindow(win);
-  settingUp = false;
-  if (!checkFile) {
-    setMenu(win);
-    win.webContents.on('did-finish-load', () => void connectWhenSignedIn(win));
-    win.webContents.on('did-navigate-in-page', () => void connectWhenSignedIn(win));
-    const timer = setInterval(() => void connectWhenSignedIn(win), 3000);
-    win.on('closed', () => clearInterval(timer));
-  }
-
-  let outcome: string | undefined;
+/** Compat test only (ZM_BATON_DESKTOP_CHECK): one hidden window, no setup, no device, then quit. */
+async function runCheck(file: string) {
+  const origin = serverUrl.origin;
+  const win = new BrowserWindow({ width: 1200, height: 800, title: 'zm-baton', show: false, webPreferences: { ...webPreferences, session: sessionFor(origin) } });
+  guardWindow(win, origin);
+  let outcome: string;
   try {
     await win.loadURL(serverUrl.href);
-    if (checkFile) outcome = await check(win, checkFile);
+    outcome = await check(win, file);
   } catch (err) {
-    if (checkFile) writeCheck(checkFile, { mode: checkMode, outcome: 'error', error: String(err), url: win.webContents.getURL() });
+    writeCheck(file, { mode: checkMode, outcome: 'error', error: String(err), url: win.webContents.getURL() });
     app.exit(1);
     return;
   }
   if (outcome === 'timed_out') app.exit(2);
-  else if (checkFile) app.quit();
-});
+  else app.quit();
+}
 
-app.on('window-all-closed', () => {
-  // The setup window closing before the main one opens is not the end.
-  if (BrowserWindow.getAllWindows().length === 0 && !settingUp) app.quit();
-});
+app.whenReady().then(() => (checkFile ? runCheck(checkFile) : start()));
+
+// A window is open at every moment of a server change (the next opens before the last closes), so no
+// windows left means the person closed the app.
+app.on('window-all-closed', () => app.quit());

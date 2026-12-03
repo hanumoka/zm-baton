@@ -3,6 +3,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
 contextBridge.exposeInMainWorld('zmBaton', {
-  suggested: (): Promise<string> => ipcRenderer.invoke('zm-baton:suggested-server'),
+  suggested: (): Promise<{ server: string; problem: string | null } | null> => ipcRenderer.invoke('zm-baton:suggested-server'),
   connect: (address: string): Promise<{ ok: boolean; message?: string }> => ipcRenderer.invoke('zm-baton:connect', String(address)),
 });
