@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSy
 import { tmpdir } from 'node:os';
 import { join, parse, sep, win32 } from 'node:path';
 import { after, before, describe, test } from 'node:test';
-import { addProject, findCli, inspectFolder, notAllFiles, plan, prepare, refuseFolder, refuseRepoName, register, repoName, run, tempDirs, within } from '../dist/project.js';
+import { addProject, findCli, inheritedGitEnv, inspectFolder, notAllFiles, plan, prepare, refuseFolder, refuseRepoName, register, repoName, run, tempDirs, within } from '../dist/project.js';
 
 const base = mkdtempSync(join(tmpdir(), 'zmb-project-'));
 const saved = {};
@@ -49,6 +49,26 @@ describe('run', () => {
   test('a program that ends without reading its input is no failure of run (EPIPE): its exit code says', async () => {
     const r = await run(process.execPath, ['-e', 'process.exit(3)'], { input: 'x'.repeat(8 * 1024 * 1024) });
     assert.equal(r.code, 3);
+  });
+  test('Git variables that point at another repository or index are not passed on; the caller\'s own are', async () => {
+    const keep = { GIT_DIR: process.env.GIT_DIR, GIT_INDEX_FILE: process.env.GIT_INDEX_FILE };
+    process.env.GIT_DIR = 'elsewhere';
+    process.env.GIT_INDEX_FILE = 'elsewhere-index';
+    try {
+      const show = 'process.stdout.write(JSON.stringify([process.env.GIT_DIR ?? null, process.env.GIT_INDEX_FILE ?? null, process.env.GIT_CONFIG_GLOBAL ?? null]))';
+      assert.deepEqual(JSON.parse((await run(process.execPath, ['-e', show])).stdout), [null, null, process.env.GIT_CONFIG_GLOBAL]);
+      assert.deepEqual(JSON.parse((await run(process.execPath, ['-e', show], { env: { GIT_INDEX_FILE: 'mine' } })).stdout), [null, 'mine', process.env.GIT_CONFIG_GLOBAL]);
+    } finally {
+      for (const [k, v] of Object.entries(keep)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+  test('inheritedGitEnv names them, in any letter case only on Windows', () => {
+    assert.deepEqual(inheritedGitEnv({ GIT_INDEX_FILE: 'x', GIT_DIR: 'y', GIT_CONFIG_GLOBAL: 'z', PATH: 'p' }, 'linux'), ['GIT_DIR', 'GIT_INDEX_FILE']);
+    assert.deepEqual(inheritedGitEnv({ git_index_file: 'x' }, 'win32'), ['git_index_file']);
+    assert.deepEqual(inheritedGitEnv({ git_index_file: 'x' }, 'linux'), []);
   });
 });
 
@@ -587,6 +607,29 @@ describe('「파일을 모두 넣어」 under Git\'s index lock', () => {
     assert.throws(() => git(d, 'rev-parse', '--verify', '-q', 'HEAD'));
     assert.equal(git(d, 'diff', '--cached', '--name-only'), 'local.txt');
     assert.deepEqual(leftovers(d), []);
+  });
+  test('an index the app\'s environment puts inside the project: files are not put in, that index is left alone', async () => {
+    const d = folder({ 'a.txt': 'a', 'b.txt': 'b' });
+    git(d, 'init', '-q', '-b', 'main');
+    const keep = process.env.GIT_INDEX_FILE;
+    process.env.GIT_INDEX_FILE = join(d, 'staging');
+    try {
+      git(d, 'add', 'a.txt'); // the person's Git, with the variable, stages into that file
+      const f = await inspectFolder(d);
+      assert.match(f.notAllFiles.join(' '), /환경 변수\(GIT_INDEX_FILE\)를 물려받았다/);
+      await assert.rejects(addProject(f, 'files', 'zm-baton', run, refused), /GIT_INDEX_FILE/);
+      assert.throws(() => git(d, 'rev-parse', '--verify', '-q', 'HEAD'));
+      assert.equal(git(d, 'diff', '--cached', '--name-only'), 'a.txt');
+      // the empty first commit goes into the folder's own repository; that index stays as it was
+      await assert.rejects(addProject(await inspectFolder(d), 'empty', 'zm-baton', run, refused), /그대로 있다/);
+      assert.equal(git(d, 'ls-tree', '-r', '--name-only', 'HEAD'), '');
+      assert.equal(git(d, 'diff', '--cached', '--name-only'), 'a.txt');
+      assert.deepEqual(readdirSync(d).filter((n) => n.startsWith('staging')), ['staging']);
+      assert.deepEqual(readdirSync(join(d, '.git')).filter((n) => n.startsWith('zm-baton-') || n.startsWith('index')), []);
+    } finally {
+      if (keep === undefined) delete process.env.GIT_INDEX_FILE;
+      else process.env.GIT_INDEX_FILE = keep;
+    }
   });
   test('a Git folder kept inside the project under another name: files are not put in, nothing is made', async () => {
     const d = folder({ 'a.txt': 'a', 'b.txt': 'b' });

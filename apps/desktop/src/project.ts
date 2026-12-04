@@ -13,12 +13,44 @@ export type Ran = { code: number; stdout: string; stderr: string };
 export type Run = (file: string, args: string[], opts?: { cwd?: string; input?: string; env?: Record<string, string> }) => Promise<Ran>;
 
 /** Runs a program without a shell and without a window; output is read as UTF-8. */
+/**
+ * Git's variables that point it at another repository, index, object store or configuration than the
+ * folder's own (`git rev-parse --local-env-vars`, Git 2.53). The app works on the folder the person
+ * picked, as Git does by default, so it never passes them on to what it runs (Git, the zm-baton command).
+ */
+const LOCAL_GIT_ENV = [
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_CONFIG',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_IMPLICIT_WORK_TREE',
+  'GIT_GRAFT_FILE',
+  'GIT_INDEX_FILE',
+  'GIT_NO_REPLACE_OBJECTS',
+  'GIT_REPLACE_REF_BASE',
+  'GIT_PREFIX',
+  'GIT_SHALLOW_FILE',
+  'GIT_COMMON_DIR',
+];
+// Windows reads environment names in any letter case.
+const isLocalGitEnv = (name: string, platform = process.platform) => LOCAL_GIT_ENV.includes(platform === 'win32' ? name.toUpperCase() : name);
+
+/** The variables of LOCAL_GIT_ENV the app was started with, by the names it got them under. */
+export function inheritedGitEnv(env: NodeJS.ProcessEnv = process.env, platform = process.platform): string[] {
+  return Object.keys(env).filter((k) => env[k] !== undefined && isLocalGitEnv(k, platform)).sort();
+}
+
 export const run: Run = (file, args, opts = {}) =>
   new Promise((done, fail) => {
+    const env: NodeJS.ProcessEnv = {};
+    for (const [k, v] of Object.entries(process.env)) if (!isLocalGitEnv(k)) env[k] = v;
     const child = execFile(
       file,
       args,
-      { cwd: opts.cwd, windowsHide: true, timeout: 120_000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8', env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...opts.env } },
+      { cwd: opts.cwd, windowsHide: true, timeout: 120_000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8', env: { ...env, GIT_TERMINAL_PROMPT: '0', ...opts.env } },
       (err, stdout, stderr) => {
         const e = err as (NodeJS.ErrnoException & { code?: string | number }) | null;
         if (e && typeof e.code === 'string') return fail(e); // ENOENT and the like: it never ran
@@ -185,6 +217,12 @@ export async function notAllFiles(dir: string, root: string | null, git: Run = r
     }
     const problems: string[] = [];
     if (nested.length) problems.push(`안에 Git 저장소가 있다(${some(nested)}). 그 파일은 커밋에 들어가지 않고 그 저장소의 커밋 번호만 들어간다`);
+    const inherited = inheritedGitEnv();
+    if (inherited.length) {
+      problems.push(
+        `앱이 Git의 저장소·스테이징 위치를 바꾸는 환경 변수(${inherited.join(', ')})를 물려받았다. 앱은 그것을 쓰지 않으므로, 그 변수를 쓰는 터미널의 Git이 보는 스테이징과 앱이 넣을 파일이 다를 수 있다`,
+      );
+    }
     if (root) {
       const gitDir = await git('git', [...at, 'rev-parse', '--absolute-git-dir']);
       if (gitDir.code !== 0) throw new Error(`Git이 이 저장소의 Git 폴더를 읽지 못했다: ${said(gitDir)}`);
@@ -389,6 +427,11 @@ async function filesTree(pin: Pin, git: Run): Promise<void> {
   const where = await git('git', [...pinned(pin), 'rev-parse', '--git-path', 'index']);
   if (where.code !== 0) throw new Error(`Git의 스테이징 파일을 찾지 못했다: ${said(where)}`);
   const index = resolve(pin.root, printed(where.stdout));
+  const inGitDir = relative(pin.gitDir, index);
+  if (!inGitDir || inGitDir === '..' || inGitDir.startsWith(`..${sep}`) || isAbsolute(inGitDir)) {
+    // Its lock and the app's folder would sit where `git add -A` takes them into the commit.
+    throw new Error(`Git의 스테이징 파일(${index})이 Git 폴더 밖에 있다. 파일을 모두 넣지 않았다. 빈 첫 커밋을 고르거나 직접 커밋한다`);
+  }
   const lock = `${index}.lock`;
   let scratch: string;
   try {
@@ -487,7 +530,12 @@ async function whereOpen(fd: number, exec: Run = run): Promise<string | null> {
   }
   if (process.platform === 'darwin') {
     // -F n prints one field per line; the path is the line that starts with "n".
-    const r = await exec('/usr/sbin/lsof', ['-a', '-p', String(process.pid), '-d', String(fd), '-F', 'n']);
+    let r: Ran;
+    try {
+      r = await exec('/usr/sbin/lsof', ['-a', '-p', String(process.pid), '-d', String(fd), '-F', 'n']);
+    } catch {
+      return null; // lsof did not run: the message names what is left
+    }
     const line = r.code === 0 ? r.stdout.split('\n').find((l) => l.startsWith('n')) : undefined;
     return line ? line.slice(1) : null;
   }

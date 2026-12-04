@@ -593,3 +593,32 @@ Windows에서 Git이 제외하는 파일을 앱이 첫 커밋에 넣는 경우�
 - **소유자 호출 조건 1·4 해당.** 조건 1은 `apps/desktop/src/main.ts`와 `.github/workflows/ci.yml`이다. 조건 4는 `apps/desktop/src/project.ts`, `apps/agent/internal/session/git.go`, `apps/agent/cmd/zm-baton/handoff.go`, `docs/hardening-backlog.md`의 31·33·35번 분류 이견이다. 소유자는 2026-12-04에 셋을 이 PR에서 고치기로 결정했고, 조건 1 결정과 함께 병합 전 PR 댓글로 남길 예정이다. 로컬 원격 추적 브랜치는 검토 커밋과 일치했다. `gh pr view 63 -R hanumoka/zm-baton`은 프록시 연결 거부로 원격 PR 본문·최신 커밋·CI·결정 댓글을 읽지 못했다. 소유자 호출 근거는 **확인 못 함**이다. 조건 2·3·5는 해당 근거가 없다.
 
 **최종 판정 — 병합 막음**
+
+## 18차 검토 — 9745900
+
+17차 41번의 `metadata` 배치는 Windows에서 해소됐다. 다만 같은 첫 커밋 경로에서 작업 트리 안에 대체 인덱스를 둔 경우, 앱이 만든 잠금이 커밋에 들어가고 등록 직후 삭제 상태로 표시됐다.
+
+- 검토자 · Codex CLI 0.173.0 / GPT-6 / 독립 검토자 / 세션 `01a23f98-496a-7e21-813c-5fb9514124f6` (`CODEX_THREAD_ID`). 검토 커밋에 Claude Opus 5.5 공동 작성 표시가 있고 이 세션은 구현 후 검토만 맡았다. 작성 세션 번호는 확인하지 못했다.
+- 적용 기준 · `AGENTS.md`, zm-baton 검토 기준 v0.5. PR #63의 기준 커밋은 `3dcba26f89bbd3cff1cffeb7cf3a413872a50a35`, 검토 커밋은 `9745900fc6f3c08ed1e93138305edb02d61324ff`다. 1~17차 기록과 `git diff b4c22a3..HEAD`를 대조하고 메뉴 선택에서 첫 커밋과 CLI의 `repo add --top`, 저장소 키 확인·등록까지 추적했다. `afca6f4..HEAD`에 Go 변경은 없다.
+
+### 이전 지적의 처리
+
+| 번호 | 18차 판단 · 확신 | 근거 |
+|---|---|---|
+| 40 | 17차의 macOS 전용 경로 누락 해소 · 중간 | macOS는 잠금이 열린 동안 `/usr/sbin/lsof`에 앱 PID와 파일 디스크립터를 지정한다. 반환한 경로의 장치·inode가 열린 잠금과 일치해야 삭제하고, 이동한 작업 폴더의 ID도 따로 확인한다. 이동에 성공한 시험은 OS에 관계없이 복원 후 실제 `git add`와 잔여 파일 검사를 수행한다. macOS에서 경로 조회와 복구가 실제로 성공하는지는 확인하지 못했다. |
+| 41 | 분리된 Git 관리 폴더 사례 해소 · 높음 | `git init --separate-git-dir metadata` 뒤 `a.txt`를 스테이징했다. 검사에서 문제가 한 건 나왔고 파일 포함 선택은 HEAD 생성과 등록 전에 거절됐다. 스테이징에는 `a.txt`만 남았다. 같은 배치의 빈 커밋 선택은 빈 트리를 만들고 기존 스테이징을 보존했다. 일반 `.git` 대조군에서는 HEAD에 `a.txt`만 있고 상태가 깨끗했다. |
+
+### 병합 막음 지적
+
+| 번호 | 위치 | 항목 | 심각도 · 확신 | 근거와 수정 확인 기준 |
+|---|---|---|---|---|
+| 42 | `apps/desktop/src/project.ts:188–194,389–417` | 1·5·7 | 높음 · 높음(Windows 재현) | 일반 `.git` 저장소에서 앱과 Git이 상속하는 `GIT_INDEX_FILE`을 프로젝트 안의 `staging` 절대 경로로 지정하고 `a.txt`를 스테이징했다. 기본 폴더 검사를 통과했고 `inspectFolder`의 문제 목록은 비었다. 「파일을 모두 넣어」는 등록 대역까지 한 번 호출했다. `git ls-tree -r --name-only HEAD`에는 `a.txt`, `staging`, `staging.lock`이 들어갔고 직후 `git status --porcelain`은 인덱스의 수정과 잠금의 삭제를 표시했다. 관리 폴더는 보통 위치에 있어 41번 검사를 통과하지만, 실제 인덱스 옆에 만든 잠금은 작업 트리에 노출된다. 동시 작업은 필요 없다. 이 배치에서 인덱스와 잠금이 첫 커밋에 들어가지 않거나, 파일 포함 선택을 커밋·등록 전에 거절하고 기존 스테이징이 보존돼야 한다. |
+
+### 검증 범위와 소유자 호출
+
+- 검토자 실행 · Windows, Git 2.53.0.windows.2, Node.js v24.16.0, TypeScript 7.0.2, Python 3.13.12. `git diff --check b4c22a3..HEAD`, `git diff --check origin/main..HEAD`, 데스크톱·웹 각각의 `tsc -p … --noEmit`이 통과했다. Node의 Git 직접 실행은 샌드박스에서 `EPERM`이었다. 41·42번은 현재 TypeScript의 `refuseFolder`·`inspectFolder`·`addProject`를 호출하고 Python이 실제 Git 명령·환경·표준 입력을 중계했다. 등록은 성공 대역을 썼다.
+- 작성자 보고 · 데스크톱 단위 시험은 Windows 92건 통과·1건 건너뜀, Linux `node:24`에서 93건씩 2회 통과했다. 타입 검사와 현재 앱·`afca6f4` CLI의 종단 간 20단계도 통과했다고 보고했다. 검토자는 전체 단위 시험, Electron 종단 간 절차, 이전 커밋의 시험 실패를 독립 실행하지 않았다. 작성자와 검토자 모두 macOS 실기는 확인하지 못했다. 배포 패키지 대상은 Windows다.
+- 고도화 후보 · H-115~H-119 유지. 31·33·35번(H-120~H-122)은 소유자가 이번 PR에서 수정하기로 한 항목이며 17차에 확인한 수정 경로가 유지된다. macOS에서 `lsof` 실행 자체가 예외로 거절되면 `whereOpen`이 예외를 전파해 뒤의 핸들 닫기와 잔여 파일 안내를 건너뛰는 경우는 고도화 후보다. 42번은 첫 커밋 결과와 직후 상태가 실제로 달라 병합을 막는다.
+- **소유자 호출 조건 1·4 해당.** 조건 1의 파일은 `apps/desktop/src/main.ts`, `.github/workflows/ci.yml`이다. 조건 4는 `apps/desktop/src/project.ts`, `apps/agent/internal/session/git.go`, `apps/agent/cmd/zm-baton/handoff.go`, `docs/hardening-backlog.md`의 31·33·35번 분류 이견이다. 소유자의 2026-12-04 결정은 세 항목을 이 PR에서 고치는 것이며, 전달받은 내용에 따르면 조건 1 결정과 함께 병합 전 PR 댓글로 남길 예정이다. 로컬 원격 추적 브랜치는 검토 커밋과 일치했다. `gh pr view 63 -R hanumoka/zm-baton`은 프록시 연결 거부로 원격 PR 본문·최신 커밋·CI·결정 댓글을 확인하지 못했다. 소유자 호출 근거는 **확인 못 함**이다. 조건 2·3·5는 해당 근거가 없다.
+
+**최종 판정 — 병합 막음**
