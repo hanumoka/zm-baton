@@ -78,7 +78,10 @@ export function WorktreeList({
         </div>
 
         {worktrees.length === 0 ? (
-          <p className="ade-sub">표시할 Worktree가 없다. 로컬에서 `zm-baton repo add`로 저장소를 등록하면 여기에 나온다.</p>
+          <p className="ade-sub">
+            표시할 Worktree가 없다. 데스크톱 앱 메뉴 「zm-baton → 프로젝트 폴더 더하기…」나 터미널의 <code>zm-baton repo add</code>로
+            저장소를 등록하면 여기에 나온다.
+          </p>
         ) : (
           <ul className="ade-list">
             {worktrees.map((wt) => {

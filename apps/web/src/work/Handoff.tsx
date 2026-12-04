@@ -258,7 +258,8 @@ export function HandoffForm({
           저장소(등록한 PC)
           {noRepo ? (
             <span className="ctl-why">
-              등록한 저장소가 없다. 맡길 PC의 터미널에서 <code>zm-baton repo add &lt;폴더&gt;</code>를 실행한다.
+              등록한 저장소가 없다. 맡길 PC의 데스크톱 앱 메뉴 「zm-baton → 프로젝트 폴더 더하기…」로 더하거나, 그 PC의 터미널에서{' '}
+              <code>zm-baton repo add &lt;폴더&gt;</code>를 실행한다.
             </span>
           ) : (
             <span className="select">

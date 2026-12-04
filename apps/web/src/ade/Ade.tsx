@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   adeApi,
+  askDesktopAde,
+  desktopBridge,
   normalizeLoopbackBaseUrl,
   readStoredAdeBaseUrl,
   readStoredAdeToken,
@@ -32,12 +34,17 @@ type Props = {
  * `127.0.0.1` so the central JVM server never runs local shells, PTYs or Git worktrees.
  */
 export function Ade({ allowed, rolesLoading = false, onError, onRead }: Props) {
+  // Inside the zm-baton desktop app the app starts this PC's ADE and hands over its address and token
+  // (DEC-0281), so nothing is typed and a stored token of an ADE since restarted is never used.
+  const desktop = desktopBridge();
   const [baseUrl, setBaseUrl] = useState(() => readStoredAdeBaseUrl());
   const [token, setToken] = useState(() => readStoredAdeToken());
   const [connectedCfg, setConnectedCfg] = useState<{ baseUrl: string; token: string } | null>(() => {
+    if (desktop) return null;
     const t = readStoredAdeToken();
     return t ? { baseUrl: readStoredAdeBaseUrl(), token: t } : null;
   });
+  const [asking, setAsking] = useState(false);
 
   const [health, setHealth] = useState<AdeHealth | null>(null);
   const [repos, setRepos] = useState<AdeRepo[]>([]);
@@ -117,6 +124,30 @@ export function Ade({ allowed, rolesLoading = false, onError, onRead }: Props) {
     },
     [onRead, reportError],
   );
+
+  const askDesktop = useCallback(async () => {
+    if (!desktop) return;
+    setAsking(true);
+    try {
+      const r = await askDesktopAde(desktop);
+      if ('problem' in r) {
+        setConnectedCfg(null);
+        setErr(r.problem);
+        return;
+      }
+      writeStoredAdeBaseUrl(r.cfg.baseUrl);
+      writeStoredAdeToken(r.cfg.token);
+      setBaseUrl(r.cfg.baseUrl);
+      setErr(null);
+      setConnectedCfg(r.cfg);
+    } finally {
+      setAsking(false);
+    }
+  }, [desktop]);
+
+  useEffect(() => {
+    if (allowed && desktop) void askDesktop();
+  }, [allowed, desktop, askDesktop]);
 
   const selectionRef = useRef({ repo: '', worktree: '', file: '' });
   selectionRef.current = { repo: selectedRepoKey, worktree: selectedWorktreePath, file: selectedFile };
@@ -308,11 +339,30 @@ export function Ade({ allowed, rolesLoading = false, onError, onRead }: Props) {
       {!connected ? (
         <section className="ade-connect-card" aria-label="로컬 Go 에이전트 연결">
           <h2>로컬 Go 에이전트에 연결한다</h2>
-          <p>
-            내장 ADE는 코어 서버가 아니라 개발자 PC의 로컬 Go 에이전트(<code>127.0.0.1</code>)에서만 실행된다.
-            아래 명령을 로컬 터미널에서 실행한 뒤 안내된 토큰 파일(<code>ade-token</code>)의 값을 붙여 넣는다.
-          </p>
-          <pre className="ade-cmd-hint">zm-baton ade serve --addr 127.0.0.1:18082</pre>
+          {desktop ? (
+            <>
+              <p>
+                내장 ADE는 코어 서버가 아니라 이 PC의 로컬 Go 에이전트(<code>127.0.0.1</code>)에서만 실행된다. 데스크톱 앱이 이 화면을 열 때
+                ADE를 켜고 저절로 연결한다. 연결하지 못하면 그 이유가 위에 나온다. 이유를 해결한 뒤 「앱에서 다시 연결」을 누른다.
+              </p>
+              <p className="ade-sub">
+                저장소가 없으면 앱 메뉴 「zm-baton → 프로젝트 폴더 더하기…」로 폴더를 더한다.
+              </p>
+              <button type="button" className="btn primary" onClick={() => void askDesktop()} disabled={asking}>
+                {asking ? '앱이 ADE를 켜는 중...' : '앱에서 다시 연결'}
+              </button>
+            </>
+          ) : (
+            <>
+              <p>
+                내장 ADE는 코어 서버가 아니라 개발자 PC의 로컬 Go 에이전트(<code>127.0.0.1</code>)에서만 실행된다.
+                아래 명령을 로컬 터미널에서 실행한 뒤 안내된 토큰 파일(<code>ade-session-token</code>)의 값을 붙여 넣는다.
+              </p>
+              <pre className="ade-cmd-hint">zm-baton ade serve --addr 127.0.0.1:18082</pre>
+            </>
+          )}
+          {/* Inside the app the app connects: no form, so nothing to type or tab into (DEC-0281). */}
+          {!desktop && (
           <form className="ade-connect-form" onSubmit={handleConnect}>
             <div className="ade-field">
               <label htmlFor="ade-base-url">로컬 에이전트 주소 (127.0.0.1 전용)</label>
@@ -332,7 +382,7 @@ export function Ade({ allowed, rolesLoading = false, onError, onRead }: Props) {
                 type="password"
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
-                placeholder="ade-token 파일의 토큰 값"
+                placeholder="ade-session-token 파일의 토큰 값"
                 autoComplete="off"
               />
             </div>
@@ -340,6 +390,7 @@ export function Ade({ allowed, rolesLoading = false, onError, onRead }: Props) {
               {busy ? '연결 확인 중...' : '연결'}
             </button>
           </form>
+          )}
         </section>
       ) : (
         <div className="ade-grid">

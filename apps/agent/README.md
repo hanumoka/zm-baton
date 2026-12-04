@@ -73,7 +73,7 @@ go build -o bin/zm-baton-agent.exe ./cmd/zm-baton-agent
 
 같은 모듈의 `zm-baton` 명령에 있다(`cmd/zm-baton/handoff.go`, `internal/agent/handoff.go`, `internal/workspace`). 협업 계약 v1 「위임」·「실행마다 별도 작업 트리」를 따른다. 쓰는 순서는 [docs/stage1/handoff.md](../../docs/stage1/handoff.md)에 있다.
 
-1. `zm-baton repo add [폴더] [--worktrees 폴더]`가 이 기기에서 맡긴 일을 실행할 저장소를 등록한다. 서버에는 저장소 키(`git:<첫 커밋>`)·폴더 이름·자격 증명을 뺀 원격 주소만 보내고, 절대 경로는 설정 폴더의 `repos.json`에만 둔다. 저장소와 작업 트리 폴더가 임시 폴더 안이면 거부한다. `repo list`·`repo remove`가 있다.
+1. `zm-baton repo add [폴더] [--worktrees 폴더]`가 이 기기에서 맡긴 일을 실행할 저장소를 등록한다. 서버에는 저장소 키(`git:<첫 커밋>`)·폴더 이름·자격 증명을 뺀 원격 주소만 보내고, 절대 경로는 설정 폴더의 `repos.json`에만 둔다. 저장소와 작업 트리 폴더가 임시 폴더 안이면 거부한다. `--top`을 주면 그 폴더가 저장소의 맨 위 폴더일 때만 등록한다(데스크톱 앱이 쓴다). `repo list`·`repo remove`가 있다.
 2. `zm-baton agent`가 이 기기 몫의 위임(`GET /api/runs?state=requested&device_id=…`) 가운데 `repos.json`에 있는 저장소의 것만 청구한다.
 3. 청구한 실행마다 그 저장소에 새 작업 트리(`<작업 트리 폴더>/<실행 시도 번호>`)와 전용 브랜치(`zm-baton/<실행 시도 번호>`)를 만든다. 기준 커밋은 위임의 기준 브랜치 끝, 없으면 저장소의 지금 커밋이다.
 4. 그 작업 트리에서 서버가 만든 지시로 Claude Code를 띄운다. 도구는 위임이 정한 것(알려진 다섯 가지 `Read`·`Glob`·`Grep`·`Edit`·`Write` 안)만 `--allowedTools`로 넘기고, `--restricted`를 더해 사용자 설정의 권한 모드·허용 규칙이 넓히지 못하게 한다. 실행기 환경에 `ZM_BATON_OFF=1`을 넣어 소유자의 zm-baton 훅이 이 실행을 직접 연 세션으로 등록하지 않게 한다.

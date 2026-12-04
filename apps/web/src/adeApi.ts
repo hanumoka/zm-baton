@@ -170,7 +170,11 @@ async function adeFetch<T>(cfg: AdeClientConfig, method: string, path: string, b
       signal,
     });
   } catch {
-    throw new Error('로컬 Go 에이전트(127.0.0.1)에 연결할 수 없다. 터미널에서 `zm-baton ade serve`가 켜져 있는지 확인한다');
+    throw new Error(
+      desktopBridge()
+        ? '로컬 Go 에이전트(127.0.0.1)에 연결할 수 없다. 「앱에서 다시 연결」을 누르면 앱이 ADE를 다시 켠다'
+        : '로컬 Go 에이전트(127.0.0.1)에 연결할 수 없다. 터미널에서 `zm-baton ade serve`가 켜져 있는지 확인한다',
+    );
   }
   const text = await res.text();
   let parsed: Record<string, unknown> = {};
@@ -230,3 +234,39 @@ export const adeApi = {
   closeTerminal: (cfg: AdeClientConfig, id: string) =>
     adeFetch<{ closed: boolean }>(cfg, 'POST', `/api/ade/terminals/${encodeURIComponent(id)}/close`, {}),
 };
+
+/**
+ * What the zm-baton desktop app offers its own window (apps/desktop/src/server-preload.ts, zm-docs
+ * DEC-0281): this PC's ADE, started by the app if need be. A browser has none.
+ */
+export type DesktopBridge = {
+  ade: () => Promise<{ baseUrl: string; token: string } | { problem: string } | null>;
+};
+
+export function desktopBridge(scope: unknown = globalThis): DesktopBridge | null {
+  const b = (scope as { zmBatonDesktop?: unknown } | null)?.zmBatonDesktop as Partial<DesktopBridge> | undefined;
+  return b && typeof b.ade === 'function' ? (b as DesktopBridge) : null;
+}
+
+/**
+ * Asks the desktop app for the ADE. The answer is held to the same rules as a typed one: a 127.0.0.1
+ * address and a token without spaces, else it is refused.
+ */
+export async function askDesktopAde(bridge: DesktopBridge): Promise<{ cfg: AdeClientConfig } | { problem: string }> {
+  let r: Awaited<ReturnType<DesktopBridge['ade']>>;
+  try {
+    r = await bridge.ade();
+  } catch (e) {
+    return { problem: `앱에 ADE를 묻지 못했다: ${e instanceof Error ? e.message : String(e)}` };
+  }
+  if (!r) return { problem: '앱이 이 화면에 ADE를 알려 주지 않았다. 앱 창에서 다시 연다' };
+  if ('problem' in r) return { problem: String(r.problem) };
+  try {
+    const baseUrl = normalizeLoopbackBaseUrl(String(r.baseUrl));
+    const token = String(r.token).trim();
+    if (!token || /\s/.test(token)) return { problem: '앱이 알려 준 ADE 토큰이 올바르지 않다' };
+    return { cfg: { baseUrl, token } };
+  } catch (e) {
+    return { problem: e instanceof Error ? e.message : String(e) };
+  }
+}

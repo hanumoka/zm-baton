@@ -82,7 +82,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "agent":
 		return agentCmd(args[1:], stderr)
 	case "ade":
-		return report(stderr, adeCmd(args[1:], stdout, stderr))
+		return report(stderr, adeCmd(args[1:], stdin, stdout, stderr))
 	case "status":
 		return report(stderr, status(stdout))
 	case "help", "-h", "--help":

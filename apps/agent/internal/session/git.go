@@ -28,21 +28,30 @@ type Repo struct {
 
 // RepoAt reads the repository that contains dir. It returns an error when dir is not inside
 // a Git working tree; then the session registers without a repository and gets no conflict checks.
+//
+// One Git call names the top folder, the Git folder and the prefix together. Every later call names
+// that Git folder (GIT_DIR, GIT_WORK_TREE), so Git does not look for the repository again: if the .git
+// is moved meanwhile they fail, and the key is never read from another repository (one above).
 func RepoAt(ctx context.Context, dir string) (*Repo, error) {
-	root, err := git(ctx, dir, "rev-parse", "--show-toplevel")
+	out, err := gitRaw(ctx, dir, "rev-parse", "--show-toplevel", "--absolute-git-dir", "--show-prefix")
 	if err != nil {
 		return nil, err
 	}
+	lines := strings.Split(out, "\n")
+	if len(lines) != 4 || lines[3] != "" || lines[0] == "" || lines[1] == "" {
+		return nil, errors.New("git rev-parse: a path Git printed has a line break in it")
+	}
+	root, gitDir := lines[0], lines[1]
 	r := &Repo{Root: filepath.Clean(filepath.FromSlash(root))}
-	r.Prefix, _ = git(ctx, dir, "rev-parse", "--show-prefix")
-	r.Prefix = strings.TrimSuffix(r.Prefix, "/")
-	if branch, err := git(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+	r.Prefix = strings.TrimSuffix(lines[2], "/")
+	pin := []string{"GIT_DIR=" + gitDir, "GIT_WORK_TREE=" + root}
+	if branch, err := gitPinned(ctx, root, pin, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
 		r.Branch = branch
 	}
-	if remote, err := git(ctx, dir, "config", "--get", "remote.origin.url"); err == nil {
+	if remote, err := gitPinned(ctx, root, pin, "config", "--get", "remote.origin.url"); err == nil {
 		r.Remote = CleanRemote(remote)
 	}
-	if roots, err := git(ctx, dir, "rev-list", "--max-parents=0", "HEAD"); err == nil && roots != "" {
+	if roots, err := gitPinned(ctx, root, pin, "rev-list", "--max-parents=0", "HEAD"); err == nil && roots != "" {
 		list := strings.Fields(roots)
 		sort.Strings(list) // several roots (merged histories): the smallest is stable
 		r.Key = "git:" + list[0]
@@ -153,20 +162,43 @@ func CleanRemote(remote string) string {
 
 var errNoGit = errors.New("git is not available")
 
-// git runs one read-only git command. GIT_OPTIONAL_LOCKS=0 keeps it from taking the index lock
-// that another tool working in the same folder might need.
+// git runs one read-only git command and returns its output without the space around it.
 func git(ctx context.Context, dir string, args ...string) (string, error) {
+	out, err := gitRaw(ctx, dir, args...)
+	return strings.TrimSpace(out), err
+}
+
+// gitPrinted is git for a path Git prints on one line: only the line break goes. A folder name may
+// end in a space (a no-break space, too); trimming it would name a sibling folder.
+func gitPrinted(ctx context.Context, dir string, args ...string) (string, error) {
+	out, err := gitRaw(ctx, dir, args...)
+	return strings.TrimSuffix(out, "\n"), err
+}
+
+// gitPinned is git with env added (RepoAt names the repository with GIT_DIR and GIT_WORK_TREE).
+func gitPinned(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+	out, err := gitRawEnv(ctx, dir, env, args...)
+	return strings.TrimSpace(out), err
+}
+
+// gitRaw runs one read-only git command. GIT_OPTIONAL_LOCKS=0 keeps it from taking the index lock
+// that another tool working in the same folder might need.
+func gitRaw(ctx context.Context, dir string, args ...string) (string, error) {
+	return gitRawEnv(ctx, dir, nil, args...)
+}
+
+func gitRawEnv(ctx context.Context, dir string, env []string, args ...string) (string, error) {
 	path, err := exec.LookPath("git")
 	if err != nil {
 		return "", errNoGit
 	}
 	cmd := exec.CommandContext(ctx, path, append([]string{"-C", dir}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = append(append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0"), env...)
 	var out, errOut bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errOut
 	if err := cmd.Run(); err != nil {
 		return "", errors.New("git " + args[0] + ": " + strings.TrimSpace(errOut.String()))
 	}
-	return strings.TrimSpace(out.String()), nil
+	return out.String(), nil
 }

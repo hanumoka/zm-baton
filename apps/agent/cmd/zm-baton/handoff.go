@@ -10,8 +10,12 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/hanumoka/zm-baton/apps/agent/internal/agent"
 	"github.com/hanumoka/zm-baton/apps/agent/internal/api"
@@ -27,7 +31,7 @@ var tempDirs = agent.TempDirs
 // the folder name and the remote without credentials.
 func repoCmd(args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("use: zm-baton repo add [DIR] [--worktrees DIR] | repo list | repo remove DIR|KEY")
+		return errors.New("use: zm-baton repo add [DIR] [--worktrees DIR] [--top] | repo list | repo remove DIR|KEY")
 	}
 	switch args[0] {
 	case "add":
@@ -53,14 +57,43 @@ func device() (string, session.Config, error) {
 	return dir, cfg, nil
 }
 
+// sameFolder says whether a and b name one folder, however written (case, slashes, a junction or link).
+func sameFolder(a, b string) bool {
+	x, errA := os.Stat(a)
+	y, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(x, y)
+}
+
+// edgeSpace is a first or last character that Go, JavaScript (the desktop app) or Kotlin (the server) may
+// drop as space: control characters, Unicode spaces, line and paragraph separators, U+180E and U+FEFF.
+// They disagree on which of these they drop, so a name with none of them at either end reads the same.
+func edgeSpace(r rune) bool {
+	return unicode.In(r, unicode.Cc, unicode.Zs, unicode.Zl, unicode.Zp) || r == '\u180e' || r == '\ufeff'
+}
+
+// repoNameProblem says why name cannot be a repository name: the server keeps its trimmed folder name
+// of 1-100 characters (UTF-16, as the server counts) without a slash, a backslash or a colon (server
+// Delegations.addRepository), and a name with space or control characters at an end is refused too, so
+// the trimming cannot differ. The desktop app checks the same. Checked before anything is made here.
+func repoNameProblem(name string) error {
+	first, _ := utf8.DecodeRuneInString(name)
+	last, _ := utf8.DecodeLastRuneInString(name)
+	if units := len(utf16.Encode([]rune(name))); units > 0 && units <= 100 && !strings.ContainsAny(name, `/\:`) &&
+		!edgeSpace(first) && !edgeSpace(last) {
+		return nil
+	}
+	return fmt.Errorf("the folder name %q cannot be a repository name on the server (1-100 characters, no / \\ or :, no space or control character at either end); rename the folder, then add it", name)
+}
+
 func repoAdd(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("repo add", flag.ContinueOnError)
 	worktrees := fs.String("worktrees", "", "folder that holds each run's worktree (default: <repository folder>-zm-baton-runs beside it)")
+	top := fs.Bool("top", false, "add DIR only if it is its repository's top folder (the desktop app passes this)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() > 1 {
-		return errors.New("use: zm-baton repo add [DIR] [--worktrees DIR]")
+		return errors.New("use: zm-baton repo add [DIR] [--worktrees DIR] [--top]")
 	}
 	folder := "."
 	if fs.NArg() == 1 {
@@ -76,6 +109,9 @@ func repoAdd(args []string, stdout io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("%s is not inside a Git checkout: %w", folder, err)
 	}
+	if *top && !sameFolder(folder, info.Root) {
+		return fmt.Errorf("%s is not the top folder of its repository (%s); pick the folder again", folder, info.Root)
+	}
 	if info.Key == "" {
 		return errors.New("the repository has no commit yet; commit once, then add it")
 	}
@@ -83,9 +119,19 @@ func repoAdd(args []string, stdout io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("the repository cannot be used: %w", err)
 	}
+	name := filepath.Base(root)
+	if err := repoNameProblem(name); err != nil {
+		return err
+	}
 	trees := *worktrees
 	if trees == "" {
-		trees = filepath.Join(filepath.Dir(root), filepath.Base(root)+"-zm-baton-runs")
+		runs := name + "-zm-baton-runs"
+		// Linux file systems (ext4, XFS, Btrfs) take a folder name of up to 255 bytes. Windows (255 UTF-16
+		// units) and macOS (APFS: 255 characters) count characters: a name the server takes always fits.
+		if runtime.GOOS == "linux" && len(runs) > 255 {
+			return fmt.Errorf("the worktree folder name %q would be over 255 bytes; rename the folder, or pass --worktrees DIR", runs)
+		}
+		trees = filepath.Join(filepath.Dir(root), runs)
 	}
 	if trees, err = filepath.Abs(trees); err != nil {
 		return err
@@ -93,6 +139,8 @@ func repoAdd(args []string, stdout io.Writer) error {
 	if inside(trees, root) {
 		return fmt.Errorf("the worktree folder %s is inside the repository; pick a folder outside it", trees)
 	}
+	// The worktree folder stays even if the server refuses below: removing it by its path could remove what
+	// someone put at that path meanwhile. Adding the repository again uses it.
 	if err := os.MkdirAll(trees, 0o755); err != nil {
 		return err
 	}
@@ -100,7 +148,7 @@ func repoAdd(args []string, stdout io.Writer) error {
 		return fmt.Errorf("the worktree folder cannot be used: %w", err)
 	}
 	repo := session.LocalRepo{
-		Key: info.Key, Name: filepath.Base(root), Root: root, Worktrees: trees, Remote: info.Remote,
+		Key: info.Key, Name: name, Root: root, Worktrees: trees, Remote: info.Remote,
 		AddedAt: time.Now().UTC(),
 	}
 	client, err := session.ClientFor(cfg, 10*time.Second)
