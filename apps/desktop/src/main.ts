@@ -576,7 +576,7 @@ async function addProjectFolder() {
       });
       if (response !== 0 || win.isDestroyed()) return;
     }
-    // A refusal by `repo add` or the server takes back what the app made (project.ts addProject).
+    // A refusal by `repo add` or the server leaves what was made and says so (project.ts addProject).
     const { root, said } = await addProject(folder, first, cli);
     const origin = windowOrigins.get(win);
     let adeLine = '';

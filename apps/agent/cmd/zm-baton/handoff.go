@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 	"unicode"
@@ -114,7 +115,13 @@ func repoAdd(args []string, stdout io.Writer) error {
 	}
 	trees := *worktrees
 	if trees == "" {
-		trees = filepath.Join(filepath.Dir(root), name+"-zm-baton-runs")
+		runs := name + "-zm-baton-runs"
+		// Linux and macOS take a folder name of up to 255 bytes; Windows takes 255 UTF-16 units, always
+		// enough for a name the server takes.
+		if runtime.GOOS != "windows" && len(runs) > 255 {
+			return fmt.Errorf("the worktree folder name %q would be over 255 bytes; rename the folder, or pass --worktrees DIR", runs)
+		}
+		trees = filepath.Join(filepath.Dir(root), runs)
 	}
 	if trees, err = filepath.Abs(trees); err != nil {
 		return err
@@ -122,18 +129,20 @@ func repoAdd(args []string, stdout io.Writer) error {
 	if inside(trees, root) {
 		return fmt.Errorf("the worktree folder %s is inside the repository; pick a folder outside it", trees)
 	}
-	// A worktree folder this call makes goes again if the repository is not added after all. os.Remove
-	// takes only an empty folder, so nothing put in it meanwhile is lost.
-	if _, err := os.Stat(trees); errors.Is(err, os.ErrNotExist) {
+	// A worktree folder this call makes goes again if the server does not take the repository. Only one it
+	// made: nothing, not even a link, was at that path before, and making it worked. os.Remove takes only
+	// an empty folder, so nothing put in it meanwhile is lost.
+	_, before := os.Lstat(trees)
+	if err := os.MkdirAll(trees, 0o755); err != nil {
+		return err
+	}
+	if errors.Is(before, os.ErrNotExist) {
 		made := trees
 		defer func() {
 			if !added {
 				_ = os.Remove(made)
 			}
 		}()
-	}
-	if err := os.MkdirAll(trees, 0o755); err != nil {
-		return err
 	}
 	if trees, err = agent.CheckWorkdir(trees, tempDirs()); err != nil {
 		return fmt.Errorf("the worktree folder cannot be used: %w", err)

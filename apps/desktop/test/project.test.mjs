@@ -1,7 +1,7 @@
 // 「프로젝트 폴더 더하기…」 without Electron (zm-docs DEC-0281): real Git in temporary folders, a fake zm-baton command.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, parse, sep, win32 } from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -121,6 +121,16 @@ describe('refuseRepoName', () => {
   });
 });
 
+describe('refuseRepoName and the worktree folder beside', () => {
+  test('on Linux and macOS the worktree folder beside must fit in 255 bytes', () => {
+    const long = '가'.repeat(81); // 243 bytes, 257 with -zm-baton-runs
+    assert.match(refuseRepoName(long, 'linux'), /작업 트리 폴더/);
+    assert.match(refuseRepoName(long, 'darwin'), /작업 트리 폴더/);
+    assert.equal(refuseRepoName(long, 'win32'), null);
+    assert.equal(refuseRepoName('가'.repeat(80), 'linux'), null);
+  });
+});
+
 describe('repoName', () => {
   test('a folder reached through a junction or link is named as its real folder', async () => {
     const parent = folder();
@@ -150,7 +160,7 @@ describe('inspectFolder', () => {
     const f = await inspectFolder(chosen);
     assert.equal(f.root, chosen);
     assert.equal(f.hasCommit, false);
-    assert.equal((await prepare(f, 'empty')).root, chosen);
+    assert.equal(await prepare(f, 'empty'), chosen);
     assert.equal(git(chosen, 'rev-list', '--count', 'HEAD'), '1');
     assert.equal(git(sibling, 'rev-list', '--count', 'HEAD'), '1');
     const seen = [];
@@ -240,7 +250,7 @@ describe('inspectFolder', () => {
 describe('prepare', () => {
   test('an empty folder becomes a repository on main with an empty first commit', async () => {
     const d = folder();
-    const { root } = await prepare(await inspectFolder(d), 'empty');
+    const root = await prepare(await inspectFolder(d), 'empty');
     assert.equal(root.toLowerCase(), d.toLowerCase());
     assert.equal(git(d, 'branch', '--show-current'), 'main');
     assert.equal(git(d, 'ls-tree', '-r', 'HEAD'), '');
@@ -340,64 +350,43 @@ describe('prepare', () => {
 
 describe('addProject', () => {
   const refused = async () => ({ code: 1, stdout: '', stderr: 'the server refused' });
-  const has = (d, ...args) => {
-    try {
-      git(d, ...args);
+  const ok = async (_f, args) => ({ code: 0, stdout: `added ${args[2]}`, stderr: '' });
+  test('a refused registration leaves what was made and says so; adding again only registers', async () => {
+    const d = folder({ 'index.html': '<p>hi</p>' });
+    await assert.rejects(addProject(await inspectFolder(d), 'files', 'zm-baton', run, refused), (err) => {
+      assert.match(err.message, /저장소를 등록하지 못했다: the server refused/);
+      assert.match(err.message, /Git 저장소와 첫 커밋은 그대로 두었다/);
       return true;
-    } catch {
-      return false;
-    }
-  };
-  for (const first of ['empty', 'files']) {
-    test(`a refused registration takes back the new repository (${first})`, async () => {
-      const d = folder({ 'index.html': '<p>hi</p>' });
-      await assert.rejects(addProject(await inspectFolder(d), first, 'zm-baton', run, refused), (err) => {
-        assert.match(err.message, /저장소를 등록하지 못했다: the server refused/);
-        assert.match(err.message, /되돌렸다/);
-        return true;
-      });
-      assert.equal(existsSync(join(d, '.git')), false);
-      assert.equal(readFileSync(join(d, 'index.html'), 'utf8'), '<p>hi</p>');
     });
-  }
-  test('a refused registration takes back the first commit and the staging of a repository made by hand', async () => {
-    const d = folder({ 'a.txt': 'a', 'b.txt': 'b' });
-    git(d, 'init', '-q', '-b', 'main');
-    git(d, 'add', 'a.txt');
-    await assert.rejects(addProject(await inspectFolder(d), 'files', 'zm-baton', run, refused), /되돌렸다/);
-    assert.equal(has(d, 'rev-parse', '--verify', '--quiet', 'HEAD'), false);
-    assert.equal(git(d, 'diff', '--cached', '--name-only'), 'a.txt');
-    assert.equal(git(d, 'status', '--porcelain'), 'A  a.txt\n?? b.txt');
-  });
-  test('a commit made on the branch meanwhile is left, and said', async () => {
-    const d = folder();
-    const p = await prepare(await inspectFolder(d), 'empty');
-    git(d, 'commit', '-q', '--allow-empty', '-m', 'mine');
-    const left = await p.undo();
-    assert.match(left.join(' '), /그사이 브랜치가 바뀌어/);
-    assert.equal(git(d, 'rev-list', '--count', 'HEAD'), '2');
-  });
-  test('prepare takes back what it made when a later step fails', async () => {
-    const d = folder({ 'a.txt': 'a' });
-    const failing = (file, args, opts) =>
-      args.includes('commit-tree') ? Promise.resolve({ code: 1, stdout: '', stderr: 'boom' }) : run(file, args, opts);
-    await assert.rejects(prepare(await inspectFolder(d), 'files', failing), /되돌렸다/);
-    assert.equal(existsSync(join(d, '.git')), false);
-  });
-  test('a .git that Git does not read is refused before anything is made', async () => {
-    const d = folder({ 'a.txt': 'a' });
-    mkdirSync(join(d, '.git'));
-    const f = await inspectFolder(d);
-    assert.equal(f.root, null);
-    await assert.rejects(prepare(f, 'empty'), /Git이 저장소로 읽지 못하는 .git/);
-    assert.deepEqual(readdirSync(join(d, '.git')), []);
-  });
-  test('a registration that works keeps everything', async () => {
-    const d = folder();
-    const ok = async (_f, args) => ({ code: 0, stdout: `added ${args[2]}\n`, stderr: '' });
-    const r = await addProject(await inspectFolder(d), 'empty', 'zm-baton', run, ok);
+    const first = git(d, 'rev-parse', 'HEAD');
+    const again = await inspectFolder(d);
+    assert.equal(again.hasCommit, true);
+    const r = await addProject(again, 'empty', 'zm-baton', run, ok);
     assert.equal(r.said, `added ${r.root}`);
-    assert.equal(git(d, 'rev-list', '--count', 'HEAD'), '1');
+    assert.equal(git(d, 'rev-parse', 'HEAD'), first);
+  });
+  test('what the person does meanwhile is never touched by a refused registration', async () => {
+    const d = folder({ 'a.txt': 'a' });
+    const late = async () => {
+      git(d, 'switch', '-q', '-c', 'mine');
+      git(d, 'commit', '-q', '--allow-empty', '-m', 'mine');
+      writeFileSync(join(d, 'a.txt'), 'staged while waiting');
+      git(d, 'add', 'a.txt');
+      return refused();
+    };
+    await assert.rejects(addProject(await inspectFolder(d), 'files', 'zm-baton', run, late), /그대로 두었다/);
+    assert.equal(git(d, 'rev-list', '--count', 'mine'), '2');
+    assert.equal(git(d, 'show', ':a.txt'), 'staged while waiting');
+  });
+  test('a repository that had a commit gets the plain error', async () => {
+    const d = folder();
+    git(d, 'init', '-q', '-b', 'main');
+    git(d, 'commit', '-q', '--allow-empty', '-m', 'one');
+    await assert.rejects(addProject(await inspectFolder(d), 'empty', 'zm-baton', run, refused), (err) => {
+      assert.match(err.message, /the server refused/);
+      assert.doesNotMatch(err.message, /그대로 두었다/);
+      return true;
+    });
   });
 });
 
