@@ -1,7 +1,7 @@
 // 「프로젝트 폴더 더하기…」 without Electron (zm-docs DEC-0281): real Git in temporary folders, a fake zm-baton command.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, parse, sep, win32 } from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -493,6 +493,29 @@ describe('「파일을 모두 넣어」 under Git\'s index lock', () => {
     await assert.rejects(addProject(await inspectFolder(d), 'files', 'zm-baton', during(act), refused), /안에 Git 저장소가 있다\(inner\/\)/);
     assert.throws(() => git(d, 'rev-parse', '--verify', '-q', 'HEAD'));
     assert.deepEqual(leftovers(d), []);
+  });
+  test('a file of the person\'s beside the index is never used or removed', async () => {
+    const d = folder({ 'b.txt': 'b' });
+    git(d, 'init', '-q', '-b', 'main');
+    writeFileSync(join(d, '.git', 'index.zm-baton'), 'mine');
+    await assert.rejects(addProject(await inspectFolder(d), 'files', 'zm-baton', run, refused), /그대로 있다/);
+    assert.equal(git(d, 'ls-tree', '-r', '--name-only', 'HEAD'), 'b.txt');
+    assert.equal(readFileSync(join(d, '.git', 'index.zm-baton'), 'utf8'), 'mine');
+  });
+  test('when the index cannot be replaced after the commit: the lock goes and the message says how to recover', async () => {
+    const d = folder({ 'b.txt': 'b' });
+    git(d, 'init', '-q', '-b', 'main');
+    let once = true;
+    const blocked = async (file, args, opts) => {
+      if (once && args.includes('update-ref')) {
+        once = false;
+        mkdirSync(join(d, '.git', 'index')); // nothing can be renamed over a folder
+      }
+      return run(file, args, opts);
+    };
+    await assert.rejects(addProject(await inspectFolder(d), 'files', 'zm-baton', blocked, refused), /첫 커밋은 만들었지만 스테이징을 그 커밋에 맞추지 못했다.*git reset/s);
+    assert.equal(git(d, 'ls-tree', '-r', '--name-only', 'HEAD'), 'b.txt');
+    assert.deepEqual(leftovers(d), []); // no index.lock left to block Git
   });
   test('an index.lock someone holds: nothing is made and their lock is left', async () => {
     const d = folder({ 'b.txt': 'b' });

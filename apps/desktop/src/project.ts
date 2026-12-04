@@ -315,19 +315,20 @@ async function firstCommit(root: string, tree: string, git: Run): Promise<void> 
  * 「파일을 모두 넣어」 without a moment in which the person's staging can be lost or slip into the commit:
  * 1. The app takes Git's own lock on the index (`index.lock`, made only if it is not there). While the
  *    app holds it, every Git command that would change the index waits or fails, as with any Git command.
- * 2. It copies the index and runs `git add -A` and `git write-tree` on the copy.
+ * 2. It copies the index into a folder of its own in the temp folder (never a path in `.git` someone may
+ *    use) and runs `git add -A` and `git write-tree` on the copy.
  * 3. It checks the tree it would commit: no repository inside (mode 160000), nothing .gitignore names.
  *    If there is, it stops: no commit, the index as it was.
  * 4. `commit` makes the first commit of that tree.
  * 5. The copy becomes the index the way Git does it: written into `index.lock`, which is renamed over
- *    `index`. When anything before fails, the lock goes and the index is as it was.
+ *    `index`. When anything fails, the lock goes and the index is as it was; if that is after the commit,
+ *    the message says the commit is there and how to bring the staging in line (`git reset`).
  */
 async function filesTree(root: string, git: Run, commit: (tree: string) => Promise<void>): Promise<void> {
   const where = await git('git', ['-C', root, 'rev-parse', '--git-path', 'index']);
   if (where.code !== 0) throw new Error(`Git의 스테이징 파일을 찾지 못했다: ${said(where)}`);
   const index = resolve(root, printed(where.stdout));
   const lock = `${index}.lock`;
-  const copy = `${index}.zm-baton`;
   let fd: number;
   try {
     fd = openSync(lock, 'wx');
@@ -337,10 +338,12 @@ async function filesTree(root: string, git: Run, commit: (tree: string) => Promi
     }
     throw new Error(`Git의 스테이징 파일을 잠그지 못했다: ${(err as Error).message}`);
   }
-  let held = true;
+  let held = true; // the app's index.lock is still there
+  let open = true; // and its handle
+  const scratch = mkdtempSync(join(tmpdir(), 'zm-baton-index-'));
+  const copy = join(scratch, 'index');
   try {
     if (existsSync(index)) copyFileSync(index, copy);
-    else rmSync(copy, { force: true });
     const env = { GIT_INDEX_FILE: copy };
     const add = await git('git', ['-C', root, 'add', '-A'], { env });
     if (add.code !== 0) throw new Error(`파일을 커밋에 넣지 못했다: ${said(add)}`);
@@ -349,16 +352,21 @@ async function filesTree(root: string, git: Run, commit: (tree: string) => Promi
     const problems = await treeProblems(root, tree.stdout.trim(), git);
     if (problems.length) throw new Error(`파일을 모두 넣지 않았다. ${problems.join(' ')}. 빈 첫 커밋을 고르거나 직접 커밋한다`);
     await commit(tree.stdout.trim());
-    writeFileSync(fd, readFileSync(copy));
-    closeSync(fd);
-    held = false;
-    renameSync(lock, index);
-  } finally {
-    if (held) {
+    try {
+      writeFileSync(fd, readFileSync(copy));
       closeSync(fd);
-      rmSync(lock, { force: true });
+      open = false;
+      renameSync(lock, index);
+      held = false;
+    } catch (err) {
+      throw new Error(
+        `첫 커밋은 만들었지만 스테이징을 그 커밋에 맞추지 못했다: ${(err as Error).message}. 스테이징은 앞의 상태 그대로다. 이 폴더에서 「git reset」을 하면 커밋에 맞춰진다`,
+      );
     }
-    rmSync(copy, { force: true });
+  } finally {
+    if (open) closeSync(fd);
+    if (held) rmSync(lock, { force: true });
+    rmSync(scratch, { recursive: true, force: true });
   }
 }
 
