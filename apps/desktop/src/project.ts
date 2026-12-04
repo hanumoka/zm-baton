@@ -38,6 +38,16 @@ const LOCAL_GIT_ENV = [
 // Windows reads environment names in any letter case.
 const isLocalGitEnv = (name: string, platform = process.platform) => LOCAL_GIT_ENV.includes(platform === 'win32' ? name.toUpperCase() : name);
 
+/**
+ * The environment for what the app starts (Git, the zm-baton command, the ADE): the app's own, without
+ * LOCAL_GIT_ENV. What the app starts then works on the folders it is given, as Git does by default.
+ */
+export function gitFreeEnv(env: NodeJS.ProcessEnv = process.env, platform = process.platform): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(env)) if (!isLocalGitEnv(k, platform)) out[k] = v;
+  return out;
+}
+
 /** The variables of LOCAL_GIT_ENV the app was started with, by the names it got them under. */
 export function inheritedGitEnv(env: NodeJS.ProcessEnv = process.env, platform = process.platform): string[] {
   return Object.keys(env).filter((k) => env[k] !== undefined && isLocalGitEnv(k, platform)).sort();
@@ -45,12 +55,10 @@ export function inheritedGitEnv(env: NodeJS.ProcessEnv = process.env, platform =
 
 export const run: Run = (file, args, opts = {}) =>
   new Promise((done, fail) => {
-    const env: NodeJS.ProcessEnv = {};
-    for (const [k, v] of Object.entries(process.env)) if (!isLocalGitEnv(k)) env[k] = v;
     const child = execFile(
       file,
       args,
-      { cwd: opts.cwd, windowsHide: true, timeout: 120_000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8', env: { ...env, GIT_TERMINAL_PROMPT: '0', ...opts.env } },
+      { cwd: opts.cwd, windowsHide: true, timeout: 120_000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8', env: { ...gitFreeEnv(), GIT_TERMINAL_PROMPT: '0', ...opts.env } },
       (err, stdout, stderr) => {
         const e = err as (NodeJS.ErrnoException & { code?: string | number }) | null;
         if (e && typeof e.code === 'string') return fail(e); // ENOENT and the like: it never ran

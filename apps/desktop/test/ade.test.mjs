@@ -1,11 +1,11 @@
 // The app's ADE keeping without Electron (zm-docs DEC-0281 4·5항): a fake ADE behind a fake fetch, fake processes.
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
-import { AdeKeeper, adeAddr, probe } from '../dist/ade.js';
+import { AdeKeeper, adeAddr, probe, spawnAde } from '../dist/ade.js';
 
 const dirs = [];
 after(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -122,6 +122,25 @@ describe('AdeKeeper', () => {
     assert.equal(s.spawned.length, 0);
     keeper.stopNow();
     assert.deepEqual(s.closed, []);
+  });
+
+  test('the ADE it starts gets no Git variable that points at another repository', async () => {
+    const keep = { GIT_DIR: process.env.GIT_DIR, GIT_WORK_TREE: process.env.GIT_WORK_TREE };
+    process.env.GIT_DIR = 'elsewhere';
+    process.env.GIT_WORK_TREE = 'elsewhere-tree';
+    try {
+      const child = spawnAde(process.execPath, ['-e', 'process.stderr.write(JSON.stringify([process.env.GIT_DIR ?? null, process.env.GIT_WORK_TREE ?? null, !!process.env.PATH]))']);
+      let said = '';
+      child.stderr.on('data', (d) => (said += d));
+      child.stdin.end();
+      await once(child, 'close');
+      assert.deepEqual(JSON.parse(said), [null, null, true]);
+    } finally {
+      for (const [k, v] of Object.entries(keep)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 
   test('none running: it starts one for this server only, tied to its stdin, and gives its new token', async () => {

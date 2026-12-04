@@ -13,6 +13,7 @@ import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Fetch } from './connect.js';
+import { gitFreeEnv } from './project.js';
 
 export const DEFAULT_ADE_ADDR = '127.0.0.1:18082';
 
@@ -66,7 +67,14 @@ export async function probe(baseUrl: string, origin: string, token: string, f: F
 
 type Spawn = (file: string, args: string[]) => ChildProcess;
 
-const defaultSpawn: Spawn = (file, args) => nodeSpawn(file, args, { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] });
+/**
+ * Starts `zm-baton ade serve`. It gets the app's environment without Git's repository-location variables
+ * (gitFreeEnv): the ADE reads each registered repository from its folder, and a GIT_DIR or the like
+ * would make it read another repository's worktrees under that repository's name.
+ */
+export const spawnAde: Spawn = (file, args) => nodeSpawn(file, args, { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'], env: gitFreeEnv() });
+
+const defaultSpawn: Spawn = spawnAde;
 
 const isGone = (child: ChildProcess) => child.exitCode !== null || child.signalCode !== null;
 

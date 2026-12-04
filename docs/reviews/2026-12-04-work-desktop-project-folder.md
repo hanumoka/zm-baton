@@ -622,3 +622,32 @@ Windows에서 Git이 제외하는 파일을 앱이 첫 커밋에 넣는 경우�
 - **소유자 호출 조건 1·4 해당.** 조건 1의 파일은 `apps/desktop/src/main.ts`, `.github/workflows/ci.yml`이다. 조건 4는 `apps/desktop/src/project.ts`, `apps/agent/internal/session/git.go`, `apps/agent/cmd/zm-baton/handoff.go`, `docs/hardening-backlog.md`의 31·33·35번 분류 이견이다. 소유자의 2026-12-04 결정은 세 항목을 이 PR에서 고치는 것이며, 전달받은 내용에 따르면 조건 1 결정과 함께 병합 전 PR 댓글로 남길 예정이다. 로컬 원격 추적 브랜치는 검토 커밋과 일치했다. `gh pr view 63 -R hanumoka/zm-baton`은 프록시 연결 거부로 원격 PR 본문·최신 커밋·CI·결정 댓글을 확인하지 못했다. 소유자 호출 근거는 **확인 못 함**이다. 조건 2·3·5는 해당 근거가 없다.
 
 **최종 판정 — 병합 막음**
+
+## 19차 검토 — a645654
+
+18차 42번은 폴더 준비와 등록 경로에서 해소됐다. 다만 등록 직후 앱이 켠 ADE는 같은 환경에서 다른 저장소의 작업 트리를 선택한 프로젝트의 것으로 표시할 수 있다.
+
+- 검토자 · Codex CLI 0.173.0 / GPT-6 / 독립 검토자 / 세션 `01a23f9e-3c8d-7013-bcba-d04c9768d88e` (`CODEX_THREAD_ID`). 검토 커밋에는 Claude Opus 5.5 공동 작성 표시가 있다. 이 세션은 구현 후 검토만 맡았으며 작성 세션 번호는 확인하지 못했다.
+- 적용 기준 · `AGENTS.md`, zm-baton 검토 기준 v0.5. PR #63의 기준 커밋은 `3dcba26f89bbd3cff1cffeb7cf3a413872a50a35`, 검토 커밋은 `a6456540f51ab4cca45d5f82d8daaa73858c0e6d`다. `git diff 9745900..HEAD`를 이전 검토 기록과 대조하고, 폴더 검사부터 첫 커밋·등록·ADE 자동 시작·작업 트리 조회까지 추적했다. `afca6f4..HEAD`에 Go 변경은 없다.
+
+### 이전 지적의 처리
+
+| 번호 | 판정 · 확신 | 근거 |
+|---|---|---|
+| 42 | 폴더 준비·등록 경로 해소 · 높음 | 설치된 Git의 `rev-parse --local-env-vars` 출력 15개가 `project.ts`의 목록과 일치한다. `inspectFolder`가 파일 포함 선택을 제한하고, `prepare`도 Git 초기화 전에 다시 검사한다. Git과 `repo add --top`은 같은 `run`을 사용한다. 상속한 대체 인덱스는 제거하고 앱이 지정한 복사본은 전달한다. `filesTree`는 인덱스 경로가 고정한 Git 폴더를 벗어나면 작업 폴더와 잠금을 만들기 전에 중단한다. 새 회귀 시험은 기존 스테이징·빈 HEAD 트리·잔여 파일을 검사한다. |
+| 18차 macOS 안내 | 코드에서 해소 · 높음 | `whereOpen`이 `lsof`의 실행 예외를 잡아 `null`을 반환한다. 호출자는 열린 핸들을 닫고 찾지 못한 잠금과 작업 폴더를 오류에 적는다. macOS 실기는 미확인이다. |
+
+### 병합 막음 지적
+
+| 번호 | 위치 | 항목 | 심각도 · 확신 | 근거와 수정 확인 기준 |
+|---|---|---|---|---|
+| 43 | `apps/desktop/src/ade.ts:69,168`, `apps/desktop/src/main.ts:580–585`, `apps/agent/internal/ade/worktree.go:93,110–111,253–254` | 1·5·7 | 높음 · 높음 | 저장소 A를 등록한 뒤 앱이 직접 켜는 `ade serve`는 별도 `nodeSpawn`에서 부모 환경을 그대로 받는다. ADE의 `ListWorktrees`는 작업 디렉터리만 A로 지정하고 결과에 A의 키와 이름을 붙인다. Windows에서 서로 다른 저장소 A·B로 실제 `git worktree list --porcelain` 출력을 비교했다. A에서 시작해 `GIT_DIR`만 B의 Git 폴더로 지정하면 결과 전체가 B의 목록과 일치했다. 대조군에서는 두 목록이 달랐다. 따라서 등록 성공 뒤 화면에서 A를 골라도 B의 작업 트리가 보인다. 앱이 직접 시작하는 ADE에도 저장소 환경 변수 제거가 적용되고, 이 조건에서 A의 키로 A의 작업 트리만 조회되는지 확인해야 한다. |
+
+### 검증 범위와 소유자 호출
+
+- 검토자 실행 · Windows, Git 2.53.0.windows.2, Node.js v24.16.0, TypeScript 7.0.2. `git diff --check 9745900..HEAD`, `git diff --check origin/main..HEAD`, 데스크톱·웹의 `tsc -p … --noEmit` 통과. 기존 데스크톱 빌드에서 새 단위 시험 3건을 `node --test --test-isolation=none --test-name-pattern`으로 선별 실행했다. 환경 변수 이름 비교 1건은 통과했고 나머지 2건은 샌드박스의 자식 프로세스 생성 오류(`EPERM`)로 실패했다. 43번은 실제 Git 조회와 앱·Go 호출 경로 대조로 확인했다. Electron 화면과 ADE HTTP 응답은 독립 실행하지 않았다.
+- 작성자 보고 · 데스크톱 단위 시험은 Windows 95건 통과·1건 건너뜀, Linux `node:24`에서 96건씩 2회 통과했다. 타입 검사와 현재 앱·`afca6f4` CLI의 종단 간 20단계도 통과했다고 보고했다. 검토자는 전체 시험과 이전 커밋의 회귀 시험 실패를 재실행하지 않았다.
+- 고도화·부채 후보 · H-115~H-119 유지. 31·33·35번은 2026-12-04 소유자 결정에 따라 이 PR에서 수정한 항목이며 이번 변경에서 해당 수정의 후퇴는 발견하지 못했다. 43번은 같은 시작 환경에서 등록한 프로젝트와 조회 결과가 달라지는 기능 결함이다.
+- **소유자 호출 조건 1·4 해당.** 조건 1의 파일은 `apps/desktop/src/main.ts`, `.github/workflows/ci.yml`이다. 조건 4는 `apps/desktop/src/project.ts`, `apps/agent/internal/session/git.go`, `apps/agent/cmd/zm-baton/handoff.go`, `docs/hardening-backlog.md`의 31·33·35번 분류 이견이다. 전달받은 결정은 세 항목을 이번 PR에서 고치는 것이며 조건 1 결정과 함께 병합 전 PR 댓글로 남길 예정이다. 로컬 원격 추적 브랜치는 검토 커밋과 일치했다. `gh pr view 63 -R hanumoka/zm-baton`은 프록시 연결 거부로 원격 PR 본문·최신 커밋·CI·결정 댓글을 확인하지 못했다. 소유자 호출 근거는 **확인 못 함**이다. 조건 2·3·5에 해당하는 근거는 없다.
+
+**최종 판정 — 병합 막음**
