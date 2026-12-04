@@ -319,7 +319,8 @@ func (s *LocalServer) handleDiff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	repoKey := strings.TrimSpace(r.URL.Query().Get("repo_key"))
-	wtPath := strings.TrimSpace(r.URL.Query().Get("worktree_path"))
+	// The worktree path is one the worktree list gave, exactly: a folder name may end in a space.
+	wtPath := r.URL.Query().Get("worktree_path")
 	file := strings.TrimSpace(r.URL.Query().Get("file"))
 	repo, err := s.findRepo(repoKey)
 	if err != nil {

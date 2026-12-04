@@ -77,6 +77,12 @@ export function tempDirs(env: NodeJS.ProcessEnv = process.env): string[] {
  */
 export function refuseFolder(dir: string, opts: { home?: string; temps?: string[] } = {}): string | null {
   const p = real(dir);
+  // Tools on the way (Git output, form fields, query strings) often drop the space around a value; a
+  // folder name that starts or ends in one could turn into another folder's name.
+  const spaced = p.split(/[\\/]/).find((part) => part !== part.trim());
+  if (spaced !== undefined) {
+    return `폴더 이름 「${spaced}」의 앞이나 뒤에 공백 문자가 있다(보이지 않는 공백도 포함). zm-baton은 이런 경로의 폴더를 프로젝트로 받지 않는다. 이름을 바꾼 뒤 다시 고른다`;
+  }
   const top = parse(p).root;
   if (fold(top) === fold(p) || fold(top) === fold(`${p}${sep}`)) {
     return `드라이브 맨 위 폴더(${p})는 프로젝트 폴더로 쓰지 않는다. 그 안에 프로젝트 폴더를 만들어 고른다`;

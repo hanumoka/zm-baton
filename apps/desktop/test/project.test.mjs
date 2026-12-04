@@ -70,6 +70,18 @@ describe('findCli', () => {
 
 describe('refuseFolder', () => {
   const work = folder();
+  test('a folder name that starts or ends in a space is refused, on any level', () => {
+    // Windows itself drops a trailing ASCII space from a new folder's name, so that one only elsewhere.
+    for (const name of process.platform === 'win32' ? ['demo\u00a0', ' demo'] : ['demo\u00a0', 'demo ', ' demo']) {
+      const d = join(work, name);
+      mkdirSync(d, { recursive: true });
+      assert.match(refuseFolder(d, { home: join(base, 'nobody'), temps: [] }), /앞이나 뒤에 공백/, JSON.stringify(name));
+      const inner = join(d, 'game');
+      mkdirSync(inner, { recursive: true });
+      assert.match(refuseFolder(inner, { home: join(base, 'nobody'), temps: [] }), /앞이나 뒤에 공백/, JSON.stringify(name));
+    }
+    assert.equal(refuseFolder(join(work, 'my game'), { home: join(base, 'nobody'), temps: [] }), null);
+  });
   test('a home folder, a drive top and a temp folder are refused', () => {
     assert.match(refuseFolder(work, { home: work, temps: [] }), /사용자 폴더/);
     assert.match(refuseFolder(parse(work).root, { home: work, temps: [] }), /드라이브 맨 위/);
@@ -95,7 +107,7 @@ describe('inspectFolder', () => {
   test('a repository whose name ends in a space is that one, not the sibling without it', async () => {
     const parent = folder();
     const sibling = join(parent, 'demo');
-    const chosen = join(parent, 'demo ');
+    const chosen = join(parent, 'demo\u00a0');
     for (const d of [sibling, chosen]) {
       mkdirSync(d);
       git(d, 'init', '-q', '-b', 'main');
