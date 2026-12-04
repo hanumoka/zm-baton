@@ -12,7 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/hanumoka/zm-baton/apps/agent/internal/agent"
 	"github.com/hanumoka/zm-baton/apps/agent/internal/api"
@@ -54,15 +56,25 @@ func device() (string, session.Config, error) {
 	return dir, cfg, nil
 }
 
-// repoNameProblem says why the server would refuse name as a repository name: it keeps the trimmed
-// folder name of 1-100 characters (UTF-16, as the server counts) without a slash, a backslash or a
-// colon (server Delegations.addRepository). Checked before anything is made on this PC.
+// edgeSpace is a first or last character that Go, JavaScript (the desktop app) or Kotlin (the server) may
+// drop as space: control characters, Unicode spaces, line and paragraph separators, U+180E and U+FEFF.
+// They disagree on which of these they drop, so a name with none of them at either end reads the same.
+func edgeSpace(r rune) bool {
+	return unicode.In(r, unicode.Cc, unicode.Zs, unicode.Zl, unicode.Zp) || r == '\u180e' || r == '\ufeff'
+}
+
+// repoNameProblem says why name cannot be a repository name: the server keeps its trimmed folder name
+// of 1-100 characters (UTF-16, as the server counts) without a slash, a backslash or a colon (server
+// Delegations.addRepository), and a name with space or control characters at an end is refused too, so
+// the trimming cannot differ. The desktop app checks the same. Checked before anything is made here.
 func repoNameProblem(name string) error {
-	n := strings.TrimSpace(name)
-	if units := len(utf16.Encode([]rune(n))); units > 0 && units <= 100 && !strings.ContainsAny(n, `/\:`) {
+	first, _ := utf8.DecodeRuneInString(name)
+	last, _ := utf8.DecodeLastRuneInString(name)
+	if units := len(utf16.Encode([]rune(name))); units > 0 && units <= 100 && !strings.ContainsAny(name, `/\:`) &&
+		!edgeSpace(first) && !edgeSpace(last) {
 		return nil
 	}
-	return fmt.Errorf("the folder name %q cannot be a repository name on the server (1-100 characters without / \\ or :); rename the folder, then add it", name)
+	return fmt.Errorf("the folder name %q cannot be a repository name on the server (1-100 characters, no / \\ or :, no space or control character at either end); rename the folder, then add it", name)
 }
 
 func repoAdd(args []string, stdout io.Writer) error {

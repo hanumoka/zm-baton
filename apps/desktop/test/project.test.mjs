@@ -1,11 +1,11 @@
 // 「프로젝트 폴더 더하기…」 without Electron (zm-docs DEC-0281): real Git in temporary folders, a fake zm-baton command.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, parse, sep, win32 } from 'node:path';
 import { after, before, describe, test } from 'node:test';
-import { findCli, inspectFolder, notAllFiles, plan, prepare, refuseFolder, refuseRepoName, register, run, tempDirs, within } from '../dist/project.js';
+import { findCli, inspectFolder, notAllFiles, plan, prepare, refuseFolder, refuseRepoName, register, repoName, run, tempDirs, within } from '../dist/project.js';
 
 const base = mkdtempSync(join(tmpdir(), 'zmb-project-'));
 const saved = {};
@@ -111,10 +111,29 @@ describe('refuseFolder', () => {
 
 describe('refuseRepoName', () => {
   test('the server takes a folder name of 1-100 characters without a slash, a backslash or a colon', () => {
-    for (const ok of ['demo', '두근두근 게임', 'x'.repeat(100)]) assert.equal(refuseRepoName(ok), null, ok);
-    for (const bad of ['', '   ', 'x'.repeat(101), 'a:b', 'a/b', ['alpha', ' beta'].join(String.fromCharCode(92))]) {
+    const c = String.fromCharCode;
+    for (const ok of ['demo', '두근두근 게임', 'x'.repeat(100), 'a b', `a${c(0x85)}b`]) assert.equal(refuseRepoName(ok), null, ok);
+    // U+001C is space to Kotlin only, U+0085 to Go only, U+FEFF to JavaScript only: all refused at an end.
+    const ends = [c(0x1c), `a${c(0x1c)}`, c(0x85), `demo${c(0x85)}`, `${c(0xfeff)}demo`, `demo${c(0x3000)}`, `demo${c(0xa0)}`];
+    for (const bad of ['', '   ', 'x'.repeat(101), 'a:b', 'a/b', ['alpha', ' beta'].join(c(92)), ...ends]) {
       assert.match(refuseRepoName(bad), /저장소 이름으로 받지 않는다/, JSON.stringify(bad));
     }
+  });
+});
+
+describe('repoName', () => {
+  test('a folder reached through a junction or link is named as its real folder', async () => {
+    const parent = folder();
+    const target = join(parent, 'x'.repeat(101));
+    const link = join(parent, 'demo');
+    mkdirSync(target);
+    symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir');
+    const f = await inspectFolder(link);
+    assert.equal(f.root, null);
+    assert.equal(repoName(f), 'x'.repeat(101));
+    assert.match(refuseRepoName(repoName(f)), /저장소 이름으로 받지 않는다/);
+    git(target, 'init', '-q', '-b', 'main');
+    assert.equal(repoName(await inspectFolder(link)), 'x'.repeat(101));
   });
 });
 

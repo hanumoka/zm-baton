@@ -16,7 +16,7 @@ import { hostname } from 'node:os';
 import { basename, join } from 'node:path';
 import { AdeKeeper, adeAddr, DEFAULT_ADE_ADDR } from './ade.js';
 import { configDir, connectDevice, normalizeServer, osName, probeServer, readDeviceConfig, readSignIn, readSettings, saveSettings } from './connect.js';
-import { findCli, inspectFolder, plan, prepare, refuseFolder, refuseRepoName, register, type FirstCommit } from './project.js';
+import { findCli, inspectFolder, plan, prepare, refuseFolder, refuseRepoName, register, repoName, type FirstCommit } from './project.js';
 
 const DEFAULT_SERVER = 'http://127.0.0.1:18081';
 let serverUrl = new URL(process.env.ZM_BATON_SERVER_URL ?? `${DEFAULT_SERVER}/`);
@@ -528,7 +528,7 @@ async function addProjectFolder() {
       note('warning', '이 폴더는 프로젝트로 더할 수 없다', `고른 폴더가 들어 있는 저장소가 거절하는 폴더다. ${refusedRoot}`);
       return;
     }
-    const name = basename(folder.root ?? picked);
+    const name = repoName(folder);
     // The server keeps the repository under this name: a name it refuses must stop us before a commit.
     const refusedName = refuseRepoName(name);
     if (refusedName) {

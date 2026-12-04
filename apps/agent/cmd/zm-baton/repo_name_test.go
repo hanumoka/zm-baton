@@ -13,13 +13,15 @@ import (
 )
 
 func TestRepoNameProblemCountsAsTheServerDoes(t *testing.T) {
-	for _, ok := range []string{"demo", "두근두근 게임", strings.Repeat("가", 100)} {
+	for _, ok := range []string{"demo", "두근두근 게임", strings.Repeat("가", 100), "a b", "a\u0085b"} {
 		if err := repoNameProblem(ok); err != nil {
 			t.Fatalf("%q: %v", ok, err)
 		}
 	}
 	// 51 characters outside the basic plane are 102 UTF-16 units, over the server's 100.
-	for _, bad := range []string{"", " ", strings.Repeat("x", 101), strings.Repeat("😀", 51), "a:b", "a/b", `a\b`} {
+	// U+001C is space to Kotlin only, U+0085 to Go only, U+FEFF to JavaScript only: all refused at an end.
+	for _, bad := range []string{"", " ", strings.Repeat("x", 101), strings.Repeat("😀", 51), "a:b", "a/b", `a\b`,
+		"\x1c", "a\x1c", "\u0085", "demo\u0085", "\ufeffdemo", "demo\u3000", "demo\u00a0"} {
 		if err := repoNameProblem(bad); err == nil {
 			t.Fatalf("%q was accepted", bad)
 		}

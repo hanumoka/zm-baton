@@ -75,14 +75,21 @@ export function tempDirs(env: NodeJS.ProcessEnv = process.env): string[] {
  * everything under it in one repository; the zm-baton command refuses temp folders, so they are refused
  * here before anything is made in them. Both the folder picked and the repository it is in are checked.
  */
+/**
+ * A first or last character that JavaScript, Go (the zm-baton command) or Kotlin (the server) may drop as
+ * space: control characters, Unicode spaces, line and paragraph separators, U+180E and U+FEFF. The three
+ * disagree on which of these they drop, so a name with none of them at either end is read the same by all.
+ */
+const edgeSpace = /^[\p{Cc}\p{Zs}\p{Zl}\p{Zp}\u{180E}\u{FEFF}]|[\p{Cc}\p{Zs}\p{Zl}\p{Zp}\u{180E}\u{FEFF}]$/u;
+
 export function refuseFolder(dir: string, opts: { home?: string; temps?: string[] } = {}): string | null {
   const p = real(dir);
   // Tools on the way (Git output, form fields, query strings) often drop the space around a value; a
   // folder name that starts or ends in one could turn into another folder's name.
   // Folder names as this OS separates them: on Linux and macOS a backslash is part of a name.
-  const spaced = p.split(sep === '/' ? '/' : /[\\/]/).find((part) => part !== part.trim());
+  const spaced = p.split(sep === '/' ? '/' : /[\\/]/).find((part) => edgeSpace.test(part));
   if (spaced !== undefined) {
-    return `폴더 이름 「${spaced}」의 앞이나 뒤에 공백 문자가 있다(보이지 않는 공백도 포함). zm-baton은 이런 경로의 폴더를 프로젝트로 받지 않는다. 이름을 바꾼 뒤 다시 고른다`;
+    return `폴더 이름 「${spaced}」의 앞이나 뒤에 공백이나 제어 문자가 있다(보이지 않는 문자도 포함). zm-baton은 이런 경로의 폴더를 프로젝트로 받지 않는다. 이름을 바꾼 뒤 다시 고른다`;
   }
   const top = parse(p).root;
   if (fold(top) === fold(p) || fold(top) === fold(`${p}${sep}`)) {
@@ -99,14 +106,19 @@ export function refuseFolder(dir: string, opts: { home?: string; temps?: string[
 }
 
 /**
- * Why the server would refuse `name` as a repository name, or null. The name is the repository's folder
- * name; the server keeps 1-100 characters without a slash, a backslash or a colon (server
- * Delegations.addRepository, also checked by `zm-baton repo add`). Checked before anything is made.
+ * Why `name` cannot be a repository name, or null. The name is the repository's folder name; the server
+ * keeps its trimmed form of 1-100 characters without a slash, a backslash or a colon (server
+ * Delegations.addRepository). A name with space or control characters at an end is refused too, so the
+ * trimming cannot differ (see edgeSpace). `zm-baton repo add` checks the same. Checked before anything is made.
  */
 export function refuseRepoName(name: string): string | null {
-  const n = name.trim();
-  if (n && n.length <= 100 && !/[\\/:]/.test(n)) return null;
-  return `폴더 이름 「${name}」은 zm-baton 서버가 저장소 이름으로 받지 않는다. 1~100자이고 「/」·「\\」·「:」가 없어야 한다. 폴더 이름을 바꾼 뒤 다시 고른다`;
+  if (name && name.length <= 100 && !/[\\/:]/.test(name) && !edgeSpace.test(name)) return null;
+  return `폴더 이름 「${name}」은 zm-baton 서버가 저장소 이름으로 받지 않는다. 1~100자이고, 「/」·「\\」·「:」가 없고, 앞뒤에 공백이나 제어 문자가 없어야 한다. 폴더 이름을 바꾼 뒤 다시 고른다`;
+}
+
+/** The name the repository will be registered under: its real folder's name, as Git reports it (a junction or link resolved). */
+export function repoName(f: Folder): string {
+  return basename(f.root ?? real(f.dir));
 }
 
 /**
