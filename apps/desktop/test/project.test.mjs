@@ -92,6 +92,25 @@ describe('refuseFolder', () => {
 });
 
 describe('inspectFolder', () => {
+  test('a repository whose name ends in a space is that one, not the sibling without it', async () => {
+    const parent = folder();
+    const sibling = join(parent, 'demo');
+    const chosen = join(parent, 'demo ');
+    for (const d of [sibling, chosen]) {
+      mkdirSync(d);
+      git(d, 'init', '-q', '-b', 'main');
+    }
+    git(sibling, 'commit', '-q', '--allow-empty', '-m', 'one');
+    const f = await inspectFolder(chosen);
+    assert.equal(f.root, chosen);
+    assert.equal(f.hasCommit, false);
+    assert.equal(await prepare(f, 'empty'), chosen);
+    assert.equal(git(chosen, 'rev-list', '--count', 'HEAD'), '1');
+    assert.equal(git(sibling, 'rev-list', '--count', 'HEAD'), '1');
+    const seen = [];
+    await register('zm-baton', chosen, async (_file, args) => (seen.push(args), { code: 0, stdout: '', stderr: '' }));
+    assert.deepEqual(seen, [['repo', 'add', chosen]]);
+  });
   test('a folder that is no repository: its entries are counted', async () => {
     const d = folder({ 'a.txt': 'a', 'src/b.js': 'b' });
     assert.deepEqual(await inspectFolder(d), { dir: d, root: null, hasCommit: false, entries: 2, notAllFiles: [] });

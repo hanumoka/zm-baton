@@ -43,6 +43,7 @@ func LockConfigDir(dir, addr string) (release func(), err error) {
 	if err != nil {
 		return nil, fmt.Errorf("lock ade config dir: %w", err)
 	}
+	// The address only names the holder in a second start's error; that error says so when it is missing.
 	if err := f.Truncate(0); err == nil {
 		_, _ = f.WriteAt([]byte(addr+"\n"), 0)
 	}

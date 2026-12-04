@@ -194,9 +194,10 @@ export class AdeKeeper {
         // Another app or a terminal may have started one at the same moment and got the port first.
         const now = this.token();
         if (now && (await probe(base, origin, now, this.f)) === 'ok') return { baseUrl: base, token: now };
-        const other = /another ADE of this config folder \(.*\) is running at (\S+?);/.exec(said);
+        const other = /another ADE of this config folder \(.*\) is running at (.+?); stop it first/.exec(said);
         if (other) {
-          throw new Error(`이 PC의 같은 설정 폴더로 켠 다른 ADE가 ${other[1]}에서 돌고 있어 켜지 않았다. 그 ADE를 끄면 앱이 켠다`);
+          const at = /^\S+$/.test(other[1]) ? `${other[1]}에서` : '다른 포트에서';
+          throw new Error(`이 PC의 같은 설정 폴더로 켠 다른 ADE가 ${at} 돌고 있어 켜지 않았다. 그 ADE를 끄면 앱이 켠다`);
         }
         if (/flag provided but not defined: -until-stdin-closes/.test(said)) {
           throw new Error('설치된 zm-baton 명령이 이 앱보다 오래되어 ADE를 켜지 못했다. zm-baton 명령을 새로 설치한다(설치 안내의 「zm-baton 명령 설치」)');

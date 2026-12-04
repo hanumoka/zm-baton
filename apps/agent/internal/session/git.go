@@ -29,12 +29,12 @@ type Repo struct {
 // RepoAt reads the repository that contains dir. It returns an error when dir is not inside
 // a Git working tree; then the session registers without a repository and gets no conflict checks.
 func RepoAt(ctx context.Context, dir string) (*Repo, error) {
-	root, err := git(ctx, dir, "rev-parse", "--show-toplevel")
+	root, err := gitPrinted(ctx, dir, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return nil, err
 	}
 	r := &Repo{Root: filepath.Clean(filepath.FromSlash(root))}
-	r.Prefix, _ = git(ctx, dir, "rev-parse", "--show-prefix")
+	r.Prefix, _ = gitPrinted(ctx, dir, "rev-parse", "--show-prefix")
 	r.Prefix = strings.TrimSuffix(r.Prefix, "/")
 	if branch, err := git(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
 		r.Branch = branch
@@ -153,9 +153,22 @@ func CleanRemote(remote string) string {
 
 var errNoGit = errors.New("git is not available")
 
-// git runs one read-only git command. GIT_OPTIONAL_LOCKS=0 keeps it from taking the index lock
-// that another tool working in the same folder might need.
+// git runs one read-only git command and returns its output without the space around it.
 func git(ctx context.Context, dir string, args ...string) (string, error) {
+	out, err := gitRaw(ctx, dir, args...)
+	return strings.TrimSpace(out), err
+}
+
+// gitPrinted is git for a path Git prints on one line: only the line break goes. A folder name may
+// end in a space (a no-break space, too); trimming it would name a sibling folder.
+func gitPrinted(ctx context.Context, dir string, args ...string) (string, error) {
+	out, err := gitRaw(ctx, dir, args...)
+	return strings.TrimSuffix(out, "\n"), err
+}
+
+// gitRaw runs one read-only git command. GIT_OPTIONAL_LOCKS=0 keeps it from taking the index lock
+// that another tool working in the same folder might need.
+func gitRaw(ctx context.Context, dir string, args ...string) (string, error) {
 	path, err := exec.LookPath("git")
 	if err != nil {
 		return "", errNoGit
@@ -168,5 +181,5 @@ func git(ctx context.Context, dir string, args ...string) (string, error) {
 	if err := cmd.Run(); err != nil {
 		return "", errors.New("git " + args[0] + ": " + strings.TrimSpace(errOut.String()))
 	}
-	return strings.TrimSpace(out.String()), nil
+	return out.String(), nil
 }

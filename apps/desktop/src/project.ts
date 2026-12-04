@@ -98,6 +98,8 @@ export function refuseFolder(dir: string, opts: { home?: string; temps?: string[
 export type Folder = { dir: string; root: string | null; hasCommit: boolean; entries: number; notAllFiles: string[] };
 
 const lines = (s: string) => s.split(/\r?\n/).filter((l) => l.trim() !== '');
+/** One path or name Git printed on its own line: only the line break goes. A name may end in a space. */
+const printed = (s: string) => (s.endsWith('\n') ? s.slice(0, -1) : s);
 const names = (s: string) => s.split('\0').filter((l) => l !== '');
 
 /** Git's own words for a failure, short enough for a note. */
@@ -160,7 +162,7 @@ export async function inspectFolder(dir: string, git: Run = run): Promise<Folder
     const entries = readdirSync(dir).length;
     return { dir, root: null, hasCommit: false, entries, notAllFiles: entries ? await notAllFiles(dir, null, git) : [] };
   }
-  const root = resolve(top.stdout.trim());
+  const root = resolve(printed(top.stdout));
   const head = await git('git', ['-C', root, 'rev-parse', '--verify', '--quiet', 'HEAD']);
   if (head.code === 0) return { dir, root, hasCommit: true, entries: 0, notAllFiles: [] };
   const status = await git('git', ['-C', root, 'status', '--porcelain', '--untracked-files=normal']);
@@ -230,7 +232,7 @@ export async function prepare(f: Folder, first: FirstCommit, git: Run = run): Pr
   const commit = await git('git', ['-C', root, 'commit-tree', tree.stdout.trim(), '-m', message(root)]);
   if (commit.code !== 0) throw commitProblem(commit);
   const ref = await git('git', ['-C', root, 'symbolic-ref', '-q', 'HEAD']);
-  const name = ref.code === 0 && ref.stdout.trim() ? ref.stdout.trim() : 'refs/heads/main';
+  const name = ref.code === 0 && printed(ref.stdout) ? printed(ref.stdout) : 'refs/heads/main';
   // The old value "" makes this fail if the branch got a commit meanwhile instead of replacing it.
   const set = await git('git', ['-C', root, 'update-ref', name, commit.stdout.trim(), '']);
   if (set.code !== 0) throw new Error(`첫 커밋을 브랜치에 걸지 못했다: ${said(set)}`);
