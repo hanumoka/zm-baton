@@ -203,3 +203,32 @@ func TestRepoAddKeepsTheWorktreeFolderOnceTheServerTookIt(t *testing.T) {
 		t.Fatalf("the worktree folder went after the server took the repository: %v", err)
 	}
 }
+
+// With --top (the desktop app passes it) repo add takes DIR only while it is its repository's top folder,
+// as it finds it when it looks: a folder that is inside another repository by then is refused untouched.
+func TestRepoAddTopTakesOnlyTheTopFolder(t *testing.T) {
+	srv, url := newRepoServer(t)
+	loggedIn(t, url)
+	root := cliRepo(t)
+	sub := filepath.Join(root, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if code := run([]string{"repo", "add", "--top", sub}, nil, &out, &out); code == 0 || !strings.Contains(out.String(), "is not the top folder of its repository") {
+		t.Fatalf("exited %d: %s", code, out.String())
+	}
+	if _, err := os.Stat(root + "-zm-baton-runs"); !os.IsNotExist(err) {
+		t.Fatalf("a worktree folder was made: %v", err)
+	}
+	if len(srv.bodies) != 0 {
+		t.Fatalf("reached the server: %v", srv.bodies)
+	}
+	out.Reset()
+	if code := run([]string{"repo", "add", "--top", root}, nil, &out, &out); code != 0 {
+		t.Fatalf("exited %d: %s", code, out.String())
+	}
+	if len(srv.bodies) != 1 {
+		t.Fatalf("server got %v", srv.bodies)
+	}
+}

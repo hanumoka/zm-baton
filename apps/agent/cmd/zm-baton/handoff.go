@@ -31,7 +31,7 @@ var tempDirs = agent.TempDirs
 // the folder name and the remote without credentials.
 func repoCmd(args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("use: zm-baton repo add [DIR] [--worktrees DIR] | repo list | repo remove DIR|KEY")
+		return errors.New("use: zm-baton repo add [DIR] [--worktrees DIR] [--top] | repo list | repo remove DIR|KEY")
 	}
 	switch args[0] {
 	case "add":
@@ -55,6 +55,13 @@ func device() (string, session.Config, error) {
 		return dir, cfg, errors.New("this device is not registered yet; run zm-baton login first")
 	}
 	return dir, cfg, nil
+}
+
+// sameFolder says whether a and b name one folder, however written (case, slashes, a junction or link).
+func sameFolder(a, b string) bool {
+	x, errA := os.Stat(a)
+	y, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(x, y)
 }
 
 // edgeSpace is a first or last character that Go, JavaScript (the desktop app) or Kotlin (the server) may
@@ -81,11 +88,12 @@ func repoNameProblem(name string) error {
 func repoAdd(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("repo add", flag.ContinueOnError)
 	worktrees := fs.String("worktrees", "", "folder that holds each run's worktree (default: <repository folder>-zm-baton-runs beside it)")
+	top := fs.Bool("top", false, "add DIR only if it is its repository's top folder (the desktop app passes this)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() > 1 {
-		return errors.New("use: zm-baton repo add [DIR] [--worktrees DIR]")
+		return errors.New("use: zm-baton repo add [DIR] [--worktrees DIR] [--top]")
 	}
 	folder := "."
 	if fs.NArg() == 1 {
@@ -100,6 +108,9 @@ func repoAdd(args []string, stdout io.Writer) error {
 	info, err := session.RepoAt(ctx, folder)
 	if err != nil {
 		return fmt.Errorf("%s is not inside a Git checkout: %w", folder, err)
+	}
+	if *top && !sameFolder(folder, info.Root) {
+		return fmt.Errorf("%s is not the top folder of its repository (%s); pick the folder again", folder, info.Root)
 	}
 	if info.Key == "" {
 		return errors.New("the repository has no commit yet; commit once, then add it")
