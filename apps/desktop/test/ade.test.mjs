@@ -25,16 +25,18 @@ function adeAnswer(up, headers) {
  * One PC: what listens at the ADE address (`up`: its allowed origin and token, or `{ kind: 'other' }`),
  * the token file, and every process the keeper started. A started process comes up on the next wait
  * unless told to die. `ends`: how a started ADE reacts to its stdin closing ('closes' or 'hangs').
+ * While `s.gate` is a promise, every look at the port waits for it.
  */
-function pc({ up = null, fileToken = null, dies = null, ends = 'closes', killWorks = true } = {}) {
+function pc({ up = null, fileToken = null, dies = null, ends = 'closes' } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'zmb-ade-'));
   dirs.push(dir);
-  const s = { up, spawned: [], closed: [], killed: [], seen: [], dies };
+  const s = { up, spawned: [], closed: [], seen: [], dies, gate: null };
   const writeToken = (t) => writeFileSync(join(dir, 'ade-token'), `${t}\n`);
   if (fileToken) writeToken(fileToken);
   const fetch = async (url, init) => {
     assert.equal(url, 'http://127.0.0.1:18082/api/ade/health');
     s.seen.push(init.headers);
+    if (s.gate) await s.gate;
     if (!s.up) throw new TypeError('fetch failed');
     if (s.up.kind === 'other') return new Response('<html>', { status: 200 });
     return adeAnswer(s.up, init.headers);
@@ -73,11 +75,7 @@ function pc({ up = null, fileToken = null, dies = null, ends = 'closes', killWor
     s.closed.push(child.pid);
     if (ends === 'closes') exit(child);
   };
-  const kill = (child) => {
-    s.killed.push(child.pid);
-    if (killWorks) exit(child);
-  };
-  const keeper = new AdeKeeper({ dir, addr: '127.0.0.1:18082', cli: () => 'C:\\zm\\zm-baton.exe', fetch, spawn, wait, close, kill, startMs: 2000 });
+  const keeper = new AdeKeeper({ dir, addr: '127.0.0.1:18082', cli: () => 'C:\\zm\\zm-baton.exe', fetch, spawn, wait, close, startMs: 2000 });
   return { s, keeper, dir, writeToken };
 }
 
@@ -124,7 +122,6 @@ describe('AdeKeeper', () => {
     assert.equal(s.spawned.length, 0);
     keeper.stopNow();
     assert.deepEqual(s.closed, []);
-    assert.deepEqual(s.killed, []);
   });
 
   test('none running: it starts one for this server only, tied to its stdin, and gives its new token', async () => {
@@ -147,8 +144,36 @@ describe('AdeKeeper', () => {
     await keeper.ensure(A);
     assert.deepEqual(await keeper.ensure(B), { baseUrl: 'http://127.0.0.1:18082', token: 't2' });
     assert.deepEqual(s.closed, [1000]);
-    assert.deepEqual(s.killed, []);
     assert.equal(s.spawned[1].args[5], B);
+  });
+
+  test('a server change while a start for the last server is under way: that ADE is replaced, even if the new page never asks', async () => {
+    let release;
+    const { s, keeper } = pc();
+    s.gate = new Promise((r) => (release = r));
+    const forA = keeper.ensure(A); // still looking at the port
+    const moved = keeper.retarget(B); // the server changes meanwhile
+    s.gate = null;
+    release();
+    await forA; // main.ts drops this answer: its window is gone
+    await moved;
+    assert.deepEqual(s.spawned.map((x) => x.args[5]), [A, B]);
+    assert.deepEqual(s.closed, [1000]);
+    assert.equal(s.up.origin, B);
+    assert.equal(keeper.started, true);
+  });
+
+  test('a server change changes nothing with no ADE of its own, or with one already for that server', async () => {
+    const ext = pc({ up: { origin: A, token: 'ext' }, fileToken: 'ext' });
+    await ext.keeper.ensure(A);
+    await ext.keeper.retarget(B);
+    assert.equal(ext.s.spawned.length, 0);
+    assert.deepEqual(ext.s.closed, []);
+    const own = pc();
+    await own.keeper.ensure(B);
+    await own.keeper.retarget(B);
+    assert.equal(own.s.spawned.length, 1);
+    assert.deepEqual(own.s.closed, []);
   });
 
   test('an ADE someone else started for another server is left running and said', async () => {
@@ -175,6 +200,11 @@ describe('AdeKeeper', () => {
     const { keeper } = pc({ dies: 'listen tcp 127.0.0.1:18082: bind: address already in use' });
     await assert.rejects(keeper.ensure(A), /ADE를 켜지 못했다: listen tcp 127\.0\.0\.1:18082: bind: address already in use/);
     assert.equal(keeper.started, false);
+  });
+
+  test('another ADE of the same config folder on another port is said, and its token file kept', async () => {
+    const { keeper } = pc({ dies: 'zm-baton: another ADE of this config folder (C:\\home) is running at 127.0.0.1:18083; stop it first, or its token file would be replaced' });
+    await assert.rejects(keeper.ensure(A), /같은 설정 폴더로 켠 다른 ADE가 127\.0\.0\.1:18083에서 돌고 있어/);
   });
 
   test('a zm-baton command older than the app is said as such', async () => {
@@ -206,24 +236,15 @@ describe('AdeKeeper', () => {
     await keeper.ensure(A);
     keeper.stopNow();
     assert.deepEqual(s.closed, [1000]);
-    assert.deepEqual(s.killed, []);
     assert.equal(keeper.started, false);
   });
 
-  test('an ADE that does not end when its stdin closes is killed through its own handle', async () => {
+  test('an ADE that does not end when its stdin closes is said, never killed, and still counted as started', async () => {
     const { s, keeper } = pc({ ends: 'hangs' });
     await keeper.ensure(A);
-    await keeper.stop();
+    await assert.rejects(keeper.stop(), /입력을 닫아도 끝나지 않는다/);
     assert.deepEqual(s.closed, [1000]);
-    assert.deepEqual(s.killed, [1000]);
-    assert.equal(keeper.started, false);
-  });
-
-  test('one that does not end even then is said and still counted as started', async () => {
-    const { s, keeper } = pc({ ends: 'hangs', killWorks: false });
-    await keeper.ensure(A);
-    await assert.rejects(keeper.stop(), /끝나지 않는다/);
-    assert.deepEqual(s.killed, [1000]);
     assert.equal(keeper.started, true);
+    assert.equal(s.spawned[0].child.exitCode, null);
   });
 });

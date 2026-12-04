@@ -345,16 +345,16 @@ async function load(win: BrowserWindow, origin: string, start: string) {
 /**
  * 「서버 바꾸기…」: true when another server's window replaced this one. An ADE this app started for the
  * last server is started again for the new one at once (DEC-0281 4항), not when the new page first asks:
- * it must stop allowing the last server, and its terminals end with it.
+ * it must stop allowing the last server, and its terminals end with it. A start still under way for the
+ * last server finishes first and is then replaced.
  */
 async function changeServer(): Promise<boolean> {
   const chosen = await askServer(null, mainWin);
   if (!chosen) return false;
   openServerWindow(chosen.server);
   chosen.close();
-  if (keeper?.started) {
-    keeper.ensure(chosen.server).catch((err) => note('warning', '개발 워크스페이스의 ADE를 새 서버에 맞게 다시 켜지 못했다', problem(err)));
-  }
+  // Also when the last server's page is still having one started: retarget waits for that, then replaces it.
+  keeper?.retarget(chosen.server).catch((err) => note('warning', '개발 워크스페이스의 ADE를 새 서버에 맞게 다시 켜지 못했다', problem(err)));
   return true;
 }
 

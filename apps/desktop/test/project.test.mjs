@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, parse, sep, win32 } from 'node:path';
 import { after, before, describe, test } from 'node:test';
-import { findCli, inspectFolder, notAllFiles, plan, prepare, refuseFolder, register, tempDirs, within } from '../dist/project.js';
+import { findCli, inspectFolder, notAllFiles, plan, prepare, refuseFolder, register, run, tempDirs, within } from '../dist/project.js';
 
 const base = mkdtempSync(join(tmpdir(), 'zmb-project-'));
 const saved = {};
@@ -44,6 +44,13 @@ const folder = (files = {}) => {
   return d;
 };
 const git = (d, ...args) => execFileSync('git', ['-C', d, ...args], { encoding: 'utf8' }).trim();
+
+describe('run', () => {
+  test('a program that ends without reading its input is no failure of run (EPIPE): its exit code says', async () => {
+    const r = await run(process.execPath, ['-e', 'process.exit(3)'], { input: 'x'.repeat(8 * 1024 * 1024) });
+    assert.equal(r.code, 3);
+  });
+});
 
 describe('findCli', () => {
   const has = (...paths) => (p) => paths.includes(p);
@@ -127,6 +134,22 @@ describe('inspectFolder', () => {
     const f = await inspectFolder(d);
     assert.equal(f.notAllFiles.length, 1);
     assert.match(f.notAllFiles[0], /secret\.txt/);
+  });
+  test('a Git repository staged already is said too, and the empty first commit keeps it staged', async () => {
+    const d = folder({ 'a.txt': 'a' });
+    git(d, 'init', '-q', '-b', 'main');
+    mkdirSync(join(d, 'inner'));
+    git(join(d, 'inner'), 'init', '-q', '-b', 'main');
+    git(join(d, 'inner'), 'commit', '-q', '--allow-empty', '-m', 'inner');
+    execFileSync('git', ['-C', d, 'add', 'inner'], { stdio: 'ignore' });
+    assert.equal(git(d, 'status', '--porcelain'), 'A  inner\n?? a.txt');
+    const f = await inspectFolder(d);
+    assert.equal(f.notAllFiles.length, 1);
+    assert.match(f.notAllFiles[0], /inner\//);
+    await assert.rejects(prepare(f, 'files'), /파일을 모두 넣지 않았다/);
+    await prepare(f, 'empty');
+    assert.equal(git(d, 'ls-tree', '-r', 'HEAD'), '');
+    assert.equal(git(d, 'status', '--porcelain'), 'A  inner\n?? a.txt');
   });
   test('a plain folder has nothing to say', async () => {
     const d = folder({ 'a.txt': 'a', 'src/b.js': 'b' });

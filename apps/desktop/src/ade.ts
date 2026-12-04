@@ -5,10 +5,10 @@
 // in the config folder. Otherwise it starts one for that server and stops it when the app quits; one it
 // did not start it never stops. The token goes only to the window's own page (main.ts), never to a log.
 //
-// The app never ends a process by its number. It starts `ade serve --until-stdin-closes` and holds the
-// ADE's stdin: closing it makes the ADE close its terminals and end, and the pipe closes by itself if
-// the app is killed. Only an ADE that does not end then is killed, through the process handle Node holds
-// for the child it started (child.kill), which can reach no other process.
+// The app never ends a process itself. It starts `ade serve --until-stdin-closes` and holds the ADE's
+// stdin: closing it makes the ADE close its terminals and end, and the pipe closes by itself if the
+// app is killed. An ADE that does not end then is said, not killed: ending a process is allowed only
+// after checking a marker on its command line (repository rule 6.3), and the app has none to check.
 import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -72,12 +72,13 @@ const isGone = (child: ChildProcess) => child.exitCode !== null || child.signalC
 
 export class AdeKeeper {
   private child: ChildProcess | null = null;
+  /** The server the running child was started for. */
+  private childOrigin: string | null = null;
   private queue: Promise<unknown> = Promise.resolve();
   private readonly f: Fetch;
   private readonly spawn: Spawn;
   private readonly wait: (ms: number) => Promise<void>;
   private readonly close: (child: ChildProcess) => void;
-  private readonly kill: (child: ChildProcess) => void;
 
   constructor(
     private readonly o: {
@@ -90,8 +91,6 @@ export class AdeKeeper {
       wait?: (ms: number) => Promise<void>;
       /** Asks the ADE to end: closes its stdin. */
       close?: (child: ChildProcess) => void;
-      /** Last resort for an ADE that does not end: child.kill(), through Node's own handle. */
-      kill?: (child: ChildProcess) => void;
       /** How long to wait for a started ADE to answer. */
       startMs?: number;
     },
@@ -100,7 +99,6 @@ export class AdeKeeper {
     this.spawn = o.spawn ?? defaultSpawn;
     this.wait = o.wait ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.close = o.close ?? ((child) => child.stdin?.end());
-    this.kill = o.kill ?? ((child) => child.kill());
   }
 
   get baseUrl() {
@@ -126,6 +124,21 @@ export class AdeKeeper {
    */
   ensure(origin: string): Promise<AdeLink> {
     const next = this.queue.then(() => this.ensureNow(origin));
+    this.queue = next.catch(() => undefined);
+    return next;
+  }
+
+  /**
+   * The app's server changed to `origin`. Queued after every request already waiting, so an ADE one of
+   * them starts for the last server is still replaced: if the ADE this app runs then is for another
+   * server, it is stopped and started again for `origin`, whether or not the new page ever asks.
+   */
+  retarget(origin: string): Promise<void> {
+    const next = this.queue.then(async () => {
+      if (!this.child || this.childOrigin === origin) return;
+      await this.stop();
+      await this.start(origin);
+    });
     this.queue = next.catch(() => undefined);
     return next;
   }
@@ -161,7 +174,10 @@ export class AdeKeeper {
     child.stdin?.on('error', () => undefined);
     const gone = () => {
       ended = true;
-      if (this.child === child) this.child = null;
+      if (this.child === child) {
+        this.child = null;
+        this.childOrigin = null;
+      }
     };
     child.once('exit', gone);
     child.once('error', (err) => {
@@ -169,6 +185,7 @@ export class AdeKeeper {
       gone();
     });
     this.child = child;
+    this.childOrigin = origin;
     const until = this.o.startMs ?? 15_000;
     for (let waited = 0; waited < until; waited += 200) {
       await this.wait(200);
@@ -176,6 +193,10 @@ export class AdeKeeper {
         // Another app or a terminal may have started one at the same moment and got the port first.
         const now = this.token();
         if (now && (await probe(base, origin, now, this.f)) === 'ok') return { baseUrl: base, token: now };
+        const other = /another ADE of this config folder \(.*\) is running at (\S+?);/.exec(said);
+        if (other) {
+          throw new Error(`이 PC의 같은 설정 폴더로 켠 다른 ADE가 ${other[1]}에서 돌고 있어 켜지 않았다. 그 ADE를 끄면 앱이 켠다`);
+        }
         if (/flag provided but not defined: -until-stdin-closes/.test(said)) {
           throw new Error('설치된 zm-baton 명령이 이 앱보다 오래되어 ADE를 켜지 못했다. zm-baton 명령을 새로 설치한다(설치 안내의 「zm-baton 명령 설치」)');
         }
@@ -190,7 +211,7 @@ export class AdeKeeper {
 
   /**
    * Stops the ADE this app started, if any: closes its stdin and waits for it to close its terminals and
-   * end; if it does not, kills it through Node's handle. One it did not start is left alone.
+   * end. One that does not end is said and still counted as started. One it did not start is left alone.
    */
   async stop() {
     const child = this.child;
@@ -205,18 +226,18 @@ export class AdeKeeper {
     });
     this.close(child);
     await Promise.race([exited, this.wait(5000)]);
-    if (!ended) {
-      this.kill(child);
-      await Promise.race([exited, this.wait(3000)]);
+    if (!ended) throw new Error(`앱이 켠 ADE(프로세스 ${child.pid ?? '?'})가 입력을 닫아도 끝나지 않는다. 작업 관리자에서 그 zm-baton을 끝낸다`);
+    if (this.child === child) {
+      this.child = null;
+      this.childOrigin = null;
     }
-    if (!ended) throw new Error(`앱이 켠 ADE(프로세스 ${child.pid ?? '?'})가 끝나지 않는다. 작업 관리자에서 그 zm-baton을 끝낸다`);
-    if (this.child === child) this.child = null;
   }
 
   /** For the app's last moment: asks the ADE this app started to end, without waiting. */
   stopNow() {
     const child = this.child;
     this.child = null;
+    this.childOrigin = null;
     if (child && !isGone(child)) this.close(child);
   }
 }

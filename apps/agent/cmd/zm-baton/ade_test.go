@@ -84,3 +84,73 @@ func TestAdeServeUntilStdinClosesStops(t *testing.T) {
 		t.Fatal("ade serve kept running after its stdin closed")
 	}
 }
+
+// freeAddr is a 127.0.0.1 port nothing listens on right now.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().String()
+}
+
+// serveUntilClosed starts `ade serve --until-stdin-closes` and waits until it answers with the token
+// in dir; closing the returned writer stops it.
+func serveUntilClosed(t *testing.T, dir, addr, origin string) (io.Closer, <-chan error, string) {
+	t.Helper()
+	r, w := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- adeCmd([]string{"serve", "--addr", addr, "--allowed-origins", origin, "--until-stdin-closes"}, r, io.Discard, io.Discard)
+	}()
+	up := time.Now().Add(10 * time.Second)
+	for {
+		if tok, _ := os.ReadFile(filepath.Join(dir, ade.TokenFileName)); len(tok) > 0 {
+			req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/api/ade/health", nil)
+			req.Header.Set("Origin", origin)
+			req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(tok)))
+			if res, err := http.DefaultClient.Do(req); err == nil {
+				res.Body.Close()
+				if res.StatusCode == http.StatusOK {
+					return w, done, strings.TrimSpace(string(tok))
+				}
+			}
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("ade serve ended before it answered: %v", err)
+		default:
+		}
+		if time.Now().After(up) {
+			t.Fatal("ade serve did not answer")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// One ADE per config folder: a second on another port is refused and the first keeps its token file.
+func TestAdeServeRefusesASecondADEOfTheSameFolder(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("ZM_BATON_HOME", dir)
+	const origin = "http://127.0.0.1:18091"
+	first, done, token := serveUntilClosed(t, dir, freeAddr(t), origin)
+	err := adeCmd([]string{"serve", "--addr", freeAddr(t), "--allowed-origins", origin}, strings.NewReader(""), io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "another ADE of this config folder") {
+		t.Fatalf("second ADE of the same folder: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, ade.TokenFileName)); strings.TrimSpace(string(got)) != token {
+		t.Fatal("the first ADE's token file was replaced")
+	}
+	first.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	// Once the first has stopped, another port may be used.
+	second, done2, _ := serveUntilClosed(t, dir, freeAddr(t), origin)
+	second.Close()
+	if err := <-done2; err != nil {
+		t.Fatal(err)
+	}
+}

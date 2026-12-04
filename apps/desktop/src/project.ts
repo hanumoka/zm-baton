@@ -24,7 +24,9 @@ export const run: Run = (file, args, opts = {}) =>
         done({ code: e ? (typeof e.code === 'number' ? e.code : 1) : 0, stdout: String(stdout), stderr: String(stderr) });
       },
     );
-    // Nothing waits on a person typing: stdin gets the input, if any, and ends.
+    // Nothing waits on a person typing: stdin gets the input, if any, and ends. A program that ends
+    // before reading it closes the pipe (EPIPE): that is no failure of its own, its exit code says.
+    child.stdin?.on('error', () => undefined);
     child.stdin?.end(opts.input ?? '');
   });
 
@@ -105,26 +107,35 @@ function said(r: Ran): string {
 const some = (list: string[]) => (list.length > 5 ? `${list.slice(0, 5).join(', ')} 외 ${list.length - 5}개` : list.join(', '));
 
 /**
- * What would make 「파일을 모두 넣어」 commit something it does not say: a Git repository inside the folder
- * (Git would keep only its commit number, not its files) and files staged earlier that .gitignore now
- * names (`git add -A` keeps them). A folder that is no repository yet is read through a Git folder of
- * its own in the temp folder, so nothing is made in it.
+ * What would make 「파일을 모두 넣어」 commit something it does not say: a Git repository inside the folder,
+ * found or already staged (Git would keep only its commit number, not its files), and files staged
+ * earlier that .gitignore now names (`git add -A` keeps them). A folder that is no repository yet is read
+ * through a Git folder of its own in the temp folder, so nothing is made in it.
  */
 export async function notAllFiles(dir: string, root: string | null, git: Run = run): Promise<string[]> {
   let scratch: string | null = null;
-  let at: string[];
-  if (root) {
-    at = ['-C', root];
-  } else {
-    scratch = mkdtempSync(join(tmpdir(), 'zm-baton-look-'));
-    const init = await git('git', ['init', '-q', '--bare', scratch]);
-    if (init.code !== 0) throw new Error(`Git이 이 폴더를 읽지 못했다: ${said(init)}`);
-    at = [`--git-dir=${scratch}`, `--work-tree=${dir}`];
-  }
   try {
+    let at: string[];
+    if (root) {
+      at = ['-C', root];
+    } else {
+      scratch = mkdtempSync(join(tmpdir(), 'zm-baton-look-'));
+      const init = await git('git', ['init', '-q', '--bare', scratch]);
+      if (init.code !== 0) throw new Error(`Git이 이 폴더를 읽지 못했다: ${said(init)}`);
+      at = [`--git-dir=${scratch}`, `--work-tree=${dir}`];
+    }
     const others = await git('git', [...at, 'ls-files', '--others', '--exclude-standard', '-z']);
     if (others.code !== 0) throw new Error(`Git이 이 폴더의 파일을 읽지 못했다: ${said(others)}`);
     const nested = names(others.stdout).filter((n) => n.endsWith('/'));
+    if (root) {
+      // A repository staged already sits in the index as a gitlink (mode 160000), not among the others.
+      const stage = await git('git', [...at, 'ls-files', '--stage', '-z']);
+      if (stage.code !== 0) throw new Error(`Git이 스테이징한 파일을 읽지 못했다: ${said(stage)}`);
+      for (const e of names(stage.stdout)) {
+        const m = /^160000 [0-9a-f]+ \d+\t(.+)$/.exec(e);
+        if (m) nested.push(`${m[1]}/`);
+      }
+    }
     const problems: string[] = [];
     if (nested.length) problems.push(`안에 Git 저장소가 있다(${some(nested)}). 그 파일은 커밋에 들어가지 않고 그 저장소의 커밋 번호만 들어간다`);
     if (root) {
