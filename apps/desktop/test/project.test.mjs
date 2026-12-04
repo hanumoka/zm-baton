@@ -407,6 +407,38 @@ describe('addProject', () => {
     });
     assert.equal(git(e, 'log', '--format=%s'), 'mine');
   });
+  test('a repository the person makes while the app asks stops everything, with nothing changed', async () => {
+    // they make it and commit: the app does not take it for its own
+    const d = folder({ 'a.txt': 'a' });
+    const f = await inspectFolder(d);
+    git(d, 'init', '-q', '-b', 'mine');
+    git(d, 'commit', '-q', '--allow-empty', '-m', 'mine');
+    await assert.rejects(addProject(f, 'empty', 'zm-baton', run, refused), /Git 저장소가 바뀌었다.*다시 고른다/s);
+    assert.equal(git(d, 'log', '--format=%s'), 'mine');
+    // they make it, stage a file and then ignore it: 「파일을 모두 넣어」 commits nothing of it
+    const e = folder({ 'local.txt': 'l', 'b.txt': 'b' });
+    const g = await inspectFolder(e);
+    git(e, 'init', '-q', '-b', 'main');
+    git(e, 'add', 'local.txt');
+    writeFileSync(join(e, '.gitignore'), 'local.txt');
+    await assert.rejects(addProject(g, 'files', 'zm-baton', run, refused), /Git 저장소가 바뀌었다/);
+    assert.throws(() => git(e, 'rev-parse', '--verify', '-q', 'HEAD'));
+    assert.equal(git(e, 'diff', '--cached', '--name-only'), 'local.txt');
+  });
+  test('a repository that appears in the last moment is not taken for the app\'s', async () => {
+    const d = folder({ 'a.txt': 'a' });
+    let once = true;
+    const late = async (file, args, opts) => {
+      if (once && args.includes('var')) {
+        once = false; // after the folder was read again, before the app makes its repository
+        git(d, 'init', '-q', '-b', 'mine');
+      }
+      return run(file, args, opts);
+    };
+    await assert.rejects(addProject(await inspectFolder(d), 'empty', 'zm-baton', late, refused), /Git 저장소가 바뀌었다/);
+    assert.equal(git(d, 'symbolic-ref', 'HEAD'), 'refs/heads/mine');
+    assert.throws(() => git(d, 'rev-parse', '--verify', '-q', 'HEAD'));
+  });
   test('a repository that had a commit gets the plain error', async () => {
     const d = folder();
     git(d, 'init', '-q', '-b', 'main');

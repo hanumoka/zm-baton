@@ -3,7 +3,7 @@
 // zm-baton command (`zm-baton repo add`), the same way a person does in a terminal. The app never
 // writes the repository list or calls the server for this itself.
 import { execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmdirSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from 'node:path';
 
@@ -249,9 +249,21 @@ export async function prepare(f: Folder, first: FirstCommit, git: Run = run): Pr
 /** What one prepare made: the repository (`git init`) and the first commit, each only if this call made it. */
 type Made = { repo: boolean; commit: boolean };
 
+/** The folder's repository is not the one the person was asked about any more. */
+function changedMeanwhile(): Error {
+  return new Error(
+    '고른 뒤 이 폴더의 Git 저장소가 바뀌었다. 그사이 저장소가 생겼거나, 이 폴더가 다른 저장소 안에 들게 되었다. 앱은 아무것도 바꾸지 않았다. 폴더를 다시 고른다',
+  );
+}
+
 async function prepareMade(f: Folder, first: FirstCommit, git: Run): Promise<{ root: string; made: Made }> {
   const made: Made = { repo: false, commit: false };
   if (f.hasCommit && f.root) return { root: f.root, made };
+  // The person may change the folder while the app asks. Read it again before changing anything: when its
+  // repository is not the one asked about (one appeared, or the folder is now inside another), stop.
+  const now = await inspectFolder(f.dir, git);
+  if (now.root !== f.root) throw changedMeanwhile();
+  if (now.root && now.hasCommit) return { root: now.root, made }; // someone committed meanwhile: that commit will do
   const at = f.root ?? f.dir;
   for (const v of ['GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT']) {
     const who = await git('git', ['-C', at, 'var', v]);
@@ -263,8 +275,24 @@ async function prepareMade(f: Folder, first: FirstCommit, git: Run): Promise<{ r
   }
   let root = f.root;
   if (!root) {
+    // The app makes `.git` itself, as one step that fails if anything is at that path: a repository that
+    // appeared since the folder was read again is never taken for one the app made. `git init` fills it.
+    const dotGit = join(f.dir, '.git');
+    try {
+      mkdirSync(dotGit);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') throw changedMeanwhile();
+      throw new Error(`Git 저장소로 만들지 못했다: ${(err as Error).message}`);
+    }
     const init = await git('git', ['-C', f.dir, 'init', '-b', 'main']);
-    if (init.code !== 0) throw new Error(`Git 저장소로 만들지 못했다: ${said(init)}`);
+    if (init.code !== 0) {
+      try {
+        rmdirSync(dotGit); // only while it is still the empty folder made above
+      } catch {
+        // something is in it: leave it
+      }
+      throw new Error(`Git 저장소로 만들지 못했다: ${said(init)}`);
+    }
     root = resolve(f.dir);
     made.repo = true;
   }
