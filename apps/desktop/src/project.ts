@@ -186,6 +186,12 @@ export async function notAllFiles(dir: string, root: string | null, git: Run = r
     const problems: string[] = [];
     if (nested.length) problems.push(`안에 Git 저장소가 있다(${some(nested)}). 그 파일은 커밋에 들어가지 않고 그 저장소의 커밋 번호만 들어간다`);
     if (root) {
+      const gitDir = await git('git', [...at, 'rev-parse', '--absolute-git-dir']);
+      if (gitDir.code !== 0) throw new Error(`Git이 이 저장소의 Git 폴더를 읽지 못했다: ${said(gitDir)}`);
+      const inside = gitDirInside(root, printed(gitDir.stdout));
+      if (inside) problems.push(`Git 관리 폴더(${inside})가 이 폴더 안에 다른 이름으로 있다. Git은 그 안의 파일도 커밋할 파일로 본다`);
+    }
+    if (root) {
       const ignored = await git('git', [...at, 'ls-files', '--cached', '--ignored', '--exclude-standard', '-z']);
       if (ignored.code !== 0) throw new Error(`Git이 스테이징한 파일을 읽지 못했다: ${said(ignored)}`);
       const staged = names(ignored.stdout);
@@ -195,6 +201,20 @@ export async function notAllFiles(dir: string, root: string | null, git: Run = r
   } finally {
     if (scratch) rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+/**
+ * The Git folder's path inside the project ("/" separated) when it is kept there under another name than
+ * `.git` (`git init --separate-git-dir <folder in the project>`); null when it is `.git` or outside.
+ * Git skips only folders named `.git`, so `git add -A` would put Git's own files into the commit.
+ */
+function gitDirInside(root: string, gitDir: string): string | null {
+  const rel = relative(resolve(root), resolve(gitDir));
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
+  const first = rel.split(sep)[0];
+  const folds = process.platform === 'win32' || process.platform === 'darwin';
+  if (first === '.git' || (folds && first.toLowerCase() === '.git')) return null;
+  return rel.split(sep).join('/');
 }
 
 export async function inspectFolder(dir: string, git: Run = run): Promise<Folder> {
@@ -360,9 +380,9 @@ async function firstCommit(pin: Pin, tree: string, git: Run): Promise<void> {
  *    the message says the commit is there and how to bring the staging in line (`git reset`).
  * 7. At the end the app removes its lock (while it still holds one) and its folder, each only where the
  *    file it made is (the same file id; links are not followed). If the Git folder was moved meanwhile,
- *    both went with it: on Linux the app learns where through its open lock (/proc/self/fd) and removes
- *    them there; elsewhere the message names what is left. (Windows does not let a folder move while a
- *    file in it is open.) After success only the folder can be left, if the Git folder moved right
+ *    both went with it: the app learns where through its open lock (Linux: /proc/self/fd, macOS: lsof)
+ *    and removes them there; if it cannot tell, the message names what is left. (Windows does not let a
+ *    folder move while a file in it is open.) After success only the folder can be left, if the Git folder moved right
  *    after the index was replaced; Git does not read it.
  */
 async function filesTree(pin: Pin, git: Run): Promise<void> {
@@ -424,7 +444,7 @@ async function filesTree(pin: Pin, git: Run): Promise<void> {
   if (held) {
     let at: string | null = !ownLock || isOwn(lock, ownLock) ? lock : null;
     if (!at && ownLock && fd !== null) {
-      const now = whereOpen(fd);
+      const now = await whereOpen(fd);
       if (now && isOwn(now, ownLock)) {
         at = now;
         if (dirname(index) === pin.gitDir) movedGitDir = dirname(now);
@@ -453,14 +473,25 @@ function isOwn(path: string, own: BigIntStats): boolean {
   return !!st && st.ino === own.ino && st.dev === own.dev;
 }
 
-/** Where an open file is now, on Linux (through /proc/self/fd); null elsewhere or when it cannot tell. */
-function whereOpen(fd: number): string | null {
-  if (process.platform !== 'linux') return null;
-  try {
-    return readlinkSync(`/proc/self/fd/${fd}`);
-  } catch {
-    return null;
+/**
+ * Where an open file of this process is now: Linux through /proc/self/fd, macOS through lsof (part of
+ * macOS). null elsewhere or when it cannot tell. The caller checks the file id there before using it.
+ */
+async function whereOpen(fd: number, exec: Run = run): Promise<string | null> {
+  if (process.platform === 'linux') {
+    try {
+      return readlinkSync(`/proc/self/fd/${fd}`);
+    } catch {
+      return null;
+    }
   }
+  if (process.platform === 'darwin') {
+    // -F n prints one field per line; the path is the line that starts with "n".
+    const r = await exec('/usr/sbin/lsof', ['-a', '-p', String(process.pid), '-d', String(fd), '-F', 'n']);
+    const line = r.code === 0 ? r.stdout.split('\n').find((l) => l.startsWith('n')) : undefined;
+    return line ? line.slice(1) : null;
+  }
+  return null;
 }
 
 /**

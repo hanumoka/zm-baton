@@ -562,3 +562,34 @@ Windows에서 Git이 제외하는 파일을 앱이 첫 커밋에 넣는 경우�
 - **소유자 호출 조건 1·4 해당.** 조건 1은 `apps/desktop/src/main.ts`와 `.github/workflows/ci.yml`이다. 조건 4에 대해 소유자는 2026-12-04에 31·33·35번을 이번 PR에서 고치기로 결정했다. 사용자 전달에 따르면 조건 1 결정과 함께 병합 전 PR 댓글로 남길 예정이다. 로컬 원격 추적 브랜치는 검토 커밋과 일치했다. `gh pr view 63 -R hanumoka/zm-baton`은 프록시 연결 거부로 원격 최신 커밋·PR 본문·CI·결정 댓글을 읽지 못했다. 소유자 호출 근거는 **확인 못 함**이다. 조건 2·3·5는 해당 근거가 없다.
 
 **최종 판정 — 병합 막음**
+
+## 17차 검토 — b4c22a3
+
+38·39번의 Windows 재현은 해소됐다. 40번은 macOS에서 복원한 저장소의 스테이징을 여전히 막는다. 별도로, Git 관리 폴더를 프로젝트 안에 분리해 둔 저장소에서는 동시 작업 없이도 앱의 임시 인덱스와 잠금 파일이 첫 커밋에 들어갔다.
+
+- 검토자 · Codex CLI 0.173.0 / GPT-6 / 독립 검토자 / 세션 `01a23f92-907c-7eb2-bc57-82ca05b5fe9f` (`CODEX_THREAD_ID`). 대상 커밋에는 Claude Opus 5.5 공동 작성 표시가 있다. 이 세션은 커밋 작성 뒤 독립 검토만 맡았다. 작성 세션 번호는 확인하지 못했다.
+- 적용 기준 · `AGENTS.md`, zm-baton 검토 기준 v0.5. PR #63의 기준 커밋은 `3dcba26f89bbd3cff1cffeb7cf3a413872a50a35`, 검토 커밋은 `b4c22a358c3492d2c94c6750accd8a32b154412a`다. 1~16차 기록과 `afca6f4..HEAD`의 변경을 대조했다. 영향 범위는 메뉴의 폴더 검사에서 첫 커밋, CLI의 `repo add --top`과 저장소 키·로컬 목록 갱신까지다.
+
+### 이전 지적의 처리
+
+| 번호 | 17차 판단 · 확신 | 근거 |
+|---|---|---|
+| 31·35 | 이전 재현 해소 · 높음 | 기존 저장소를 다시 찾은 뒤 HEAD, 두 신원 조회, 스테이징·제외 파일 조회에 같은 Git 폴더를 지정한다. 새 저장소에서는 초기화 뒤부터 지정한다. CLI 쪽은 16차 이후 변경이 없고, `RepoAt`이 고정한 Git 폴더에서 키를 얻지 못하면 `repoAdd`가 목록 갱신 전에 거절한다. |
+| 33·38 | 보고된 대소문자 사례 해소 · 높음 | Windows에서 `a.txt`를 먼저 스테이징하고 앱의 add 직전에 `.GITIGNORE`에 `a.txt`를 적어 그대로 뒀다. 앱이 해당 파일을 지목해 거절했고 HEAD의 트리는 없었다. 기존 스테이징에는 `a.txt`만 남았고 등록 대역 호출은 0회였다. |
+| 39 | 해소 · 높음 | 커밋 없는 폴더를 읽은 뒤 사용자가 `a.txt`와 이를 제외하는 `.gitignore`를 직접 커밋했다. 같은 선택에서 앱은 등록 대역을 한 번 호출했다. 소스와 추가 시험에서 기존 HEAD 분기가 신원·제외 검사보다 앞서고, 시험이 등록 인자, 커밋 수 1, 사용자 커밋 제목을 확인하는 것을 대조했다. |
+
+### 병합 막음 지적
+
+| 번호 | 위치 | 항목 | 심각도 · 확신 | 근거와 수정 확인 기준 |
+|---|---|---|---|---|
+| 40 | `apps/desktop/src/project.ts:425–446,457–460`, `apps/desktop/test/project.test.mjs:457–464` | 1·7 | 높음 · 높음(코드 경로) | Linux에서는 열린 잠금의 현재 경로와 파일 ID로 이동한 파일을 찾아 정리한다. macOS에서는 `whereOpen`이 항상 `null`이다. `write-tree` 직전에 자식의 `.git` 이동이 성공하면 이전 경로에는 잠금이 없고 이동한 경로는 찾지 못해, 핸들만 닫고 잠금과 작업 폴더 이름을 오류에 넣는다. 시험도 `.git`을 복원한 뒤 macOS에서만 오류 문구를 확인하고 `continue`하여 다음 `git add`를 건너뛴다. 수동 삭제 안내는 추가됐지만 16차의 복구 기준은 충족하지 않는다. 이동이 성공한 macOS에서도 복원 직후 수동 삭제 없이 스테이징할 수 있어야 한다. |
+| 41 | `apps/desktop/src/project.ts:369–375,395–405` | 1·5·7 | 높음 · 높음(Windows 재현) | 프로젝트 루트에서 `git init --separate-git-dir metadata`로 관리 폴더를 작업 트리 안에 두고 `a.txt`를 스테이징했다. `inspectFolder`의 문제 목록은 비었고 「파일을 모두 넣어」는 등록까지 진행했다. 실제 HEAD에는 사용자 파일 외에 `metadata/config`, `metadata/objects/…`, `metadata/index.lock`, `metadata/zm-baton-…/index`와 그 잠금이 들어갔다. 직후 `git status --porcelain --untracked-files=no`는 인덱스 수정 1건과 잠금·임시 파일 삭제 3건을 표시했다. Git 폴더 안에 만든 파일이 항상 add 대상에서 빠진다는 전제가 이 배치에서 깨진다. 같은 배치에서 관리 파일·임시 파일을 커밋하지 않고 깨끗하게 끝내거나, 커밋과 등록 전에 거절해 기존 스테이징을 보존하는지 검증해야 한다. |
+
+### 검증 범위와 소유자 호출
+
+- 검토자 실행 · Windows, Git 2.53.0.windows.2, Node.js v24.16.0, TypeScript 7.0.2. `git diff --check afca6f4..HEAD`, `git diff --check origin/main..HEAD`와 데스크톱·웹 각각의 `tsc -p … --noEmit`이 통과했다. `node --test --test-isolation=none --test-reporter=spec apps/desktop/test/project.test.mjs`는 샌드박스의 자식 프로세스 실행 오류(`spawnSync git EPERM`)로 통과하지 못했다. 38·39·41번은 현재 TypeScript의 `inspectFolder`·`addProject`를 Node에서 직접 호출하고 Python으로 실제 Git을 중계했다. 등록은 성공 대역을 썼다.
+- 작성자 보고 · 데스크톱 단위 시험은 Windows 91건 통과·1건 건너뜀, Linux `node:24`에서 92건씩 2회 통과. 타입 검사와 현재 앱·`afca6f4` CLI의 종단 간 20단계도 통과했다. 검토자는 Linux·macOS 이동, Go 시험, Electron 종단 간 시험과 이전 커밋에서의 실패를 독립 실행하지 않았다. 이번 변경과 연결되지 않은 ADE·웹 화면은 다시 실행하지 않았다.
+- 고도화 후보 · H-115~H-119 유지. H-120~H-122에 대한 소유자 결정은 31·33·35번 행에 반영했다. 40번은 복원 후 Git 쓰기, 41번은 첫 커밋의 실제 내용과 직후 작업 상태에 영향을 준다.
+- **소유자 호출 조건 1·4 해당.** 조건 1은 `apps/desktop/src/main.ts`와 `.github/workflows/ci.yml`이다. 조건 4는 `apps/desktop/src/project.ts`, `apps/agent/internal/session/git.go`, `apps/agent/cmd/zm-baton/handoff.go`, `docs/hardening-backlog.md`의 31·33·35번 분류 이견이다. 소유자는 2026-12-04에 셋을 이 PR에서 고치기로 결정했고, 조건 1 결정과 함께 병합 전 PR 댓글로 남길 예정이다. 로컬 원격 추적 브랜치는 검토 커밋과 일치했다. `gh pr view 63 -R hanumoka/zm-baton`은 프록시 연결 거부로 원격 PR 본문·최신 커밋·CI·결정 댓글을 읽지 못했다. 소유자 호출 근거는 **확인 못 함**이다. 조건 2·3·5는 해당 근거가 없다.
+
+**최종 판정 — 병합 막음**

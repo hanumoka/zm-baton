@@ -456,10 +456,6 @@ describe('addProject', () => {
       assert.deepEqual(readdirSync(join(parent, '.git')).filter((n) => n.startsWith('index')), [], `${where}: the index above changed`);
       if (!moved) continue;
       renameSync(away, join(picked, '.git')); // the person puts it back
-      if (process.platform === 'darwin' && at === 'write-tree') {
-        assert.match(err.message, /제자리에 없어 지우지 못한 것이 있다/, where);
-        continue;
-      }
       git(picked, 'add', 'local.txt'); // fails while a lock of the app's is left
       assert.deepEqual(readdirSync(join(picked, '.git')).filter((n) => n.startsWith('zm-baton-') || n === 'index.lock'), [], where);
     }
@@ -591,6 +587,24 @@ describe('「파일을 모두 넣어」 under Git\'s index lock', () => {
     assert.throws(() => git(d, 'rev-parse', '--verify', '-q', 'HEAD'));
     assert.equal(git(d, 'diff', '--cached', '--name-only'), 'local.txt');
     assert.deepEqual(leftovers(d), []);
+  });
+  test('a Git folder kept inside the project under another name: files are not put in, nothing is made', async () => {
+    const d = folder({ 'a.txt': 'a', 'b.txt': 'b' });
+    git(d, 'init', '-q', '--separate-git-dir', 'metadata', '-b', 'main');
+    git(d, 'add', 'a.txt');
+    const f = await inspectFolder(d);
+    assert.match(f.notAllFiles.join(' '), /Git 관리 폴더\(metadata\)가 이 폴더 안에 다른 이름으로 있다/);
+    await assert.rejects(addProject(f, 'files', 'zm-baton', run, refused), /Git 관리 폴더\(metadata\)/);
+    assert.throws(() => git(d, 'rev-parse', '--verify', '-q', 'HEAD'));
+    assert.equal(git(d, 'diff', '--cached', '--name-only'), 'a.txt');
+    assert.deepEqual(readdirSync(join(d, 'metadata')).filter((n) => n.startsWith('zm-baton-') || n === 'index.lock'), []);
+    // the empty first commit is what the app offers, and it holds nothing
+    await assert.rejects(addProject(await inspectFolder(d), 'empty', 'zm-baton', run, refused), /그대로 있다/);
+    assert.equal(git(d, 'ls-tree', '-r', '--name-only', 'HEAD'), '');
+    // the usual place, .git at the top, is no problem
+    const e = folder({ 'b.txt': 'b' });
+    git(e, 'init', '-q', '-b', 'main');
+    assert.deepEqual(await notAllFiles(e, (await inspectFolder(e)).root), []);
   });
   test('a rules file spelled in other letters is judged as Git reads it', async () => {
     const d = folder({ 'a.txt': 'a', 'b.txt': 'b' });
