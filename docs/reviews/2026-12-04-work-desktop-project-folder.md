@@ -297,3 +297,36 @@
 - **소유자 호출 조건 1 해당.** `apps/desktop/src/main.ts`와 `.github/workflows/ci.yml`이 해당한다. 조건 2·3은 해당하지 않고 조건 4·5의 이견이나 면제 요청은 접수되지 않았다. 소유자 호출 근거는 **확인 못 함**이다. 로컬 원격 추적 브랜치는 검토 커밋과 일치했다. `gh pr view 63`은 프록시 연결 거부로 원격 최신 커밋, PR 본문의 여덟 항목, CI 및 소유자 결정 댓글을 확인하지 못했다.
 
 **최종 판정 — 병합 막음**
+
+## 9차 검토 — 98e2360
+
+8차 지적 17가·17나는 해소됐다. 새 프로젝트 등록에서 서버 이름 검사를 통과한 뒤 기본 작업 트리 폴더를 만들 수 없어 첫 커밋만 남는 경우를 18번으로 기록한다.
+
+- 검토자 · Codex CLI 0.173.0 / GPT-6 / 독립 검토자 / 세션 `01a23f18-7358-7b63-b30d-bbc0b3b04fdf` (`CODEX_THREAD_ID`). 대상 커밋에는 Claude Opus 5.5 공동 작성 표시가 있다. 이번 세션은 구현 뒤 검토만 맡았고 작성 세션 번호는 제공받지 못했다.
+- 적용 기준 · `AGENTS.md`, 검토 기준 v0.5. PR #63의 공통 조상은 `3dcba26f89bbd3cff1cffeb7cf3a413872a50a35`, 검토 커밋은 `98e2360f912e33ddda2e63763c85b45de4c670dd`다. `da914cc..HEAD`와 전체 PR에서 이어지는 폴더 선택·Git 준비·CLI 등록·서버 저장 경로, H-117·H-119의 근거를 대조했다.
+
+### 이전 지적의 처리
+
+| 번호 | 결과 · 확신 | 확인한 근거 |
+|---|---|---|
+| 17가 | 해소 · 높음 | 새 저장소는 선택한 폴더의 실경로에서, 기존 저장소는 Git이 돌려준 루트에서 이름을 얻는다. 메뉴는 이 이름이 거절되면 확인 대화상자와 `prepare` 전에 반환한다. 새 회귀 시험은 별칭 `demo`가 가리키는 101자 이름을 초기화 전후 모두 확인하고, 초기화 전 그 이름이 거절되는지 검사한다. 메뉴의 조기 반환은 코드로 확인했다. |
+| 17나 | 해소 · 높음 | JavaScript가 제거하는 문자는 Zs, 일부 Cc, 두 줄 구분자와 U+FEFF다. Go의 Unicode White_Space에는 U+0085가 포함된다. Kotlin/JVM은 Zs·Zl·Zp와 U+0009–000D·U+001C–001F를 제거한다. 앱과 CLI가 양끝에서 거절하는 집합은 셋을 모두 포함하며 U+180E도 명시적으로 거절한다. 따라서 허용한 이름은 서버의 `trim()` 뒤에도 그대로이고, UTF-16 길이 1~100과 금지 문자 세 가지의 판정이 일치한다. `refuseFolder`도 실경로의 각 구성요소에 같은 경계 검사를 쓴다. |
+
+Node에서 U+0000부터 U+10FFFF까지 실제 앱 함수에 각 문자를 이름의 앞과 뒤에 붙여 검사했다. JavaScript `trim()`의 25개, Go 정의에 해당하는 Unicode White_Space 25개, Kotlin 정의의 28개 중 어느 쪽 끝에서도 누락은 0개였다. Go와 Kotlin의 수치는 Node에서 해당 정의를 적용한 결과다. [ECMAScript TrimString](https://tc39.es/ecma262/multipage/text-processing.html#sec-trimstring) · [Go TrimSpace](https://go.dev/src/strings/strings.go) · [Go IsSpace](https://go.dev/src/unicode/graphic.go) · [Kotlin isWhitespace](https://kotlinlang.org/api/core/kotlin-stdlib/kotlin.text/is-whitespace.html)
+
+1–16번의 해소 판정은 유지한다. 고도화 후보 H-117은 토큰 없이 받은 403에서 종료하고 Origin·JSON까지 맞는 401에서만 토큰을 보내는 분기와 일치한다. H-119는 목록 파서가 바깥따옴표를 벗길 때 끝 공백이 남는 경우와 선택 파일의 `TrimSpace`에서 공백이 사라지는 경우를 정확히 구분한다. H-115~H-119 외에 새로 이관할 후보는 찾지 못했다.
+
+### 병합 막음 지적
+
+| 번호 | 위치 | 항목 | 심각도 · 확신 | 근거와 수정 확인 기준 |
+|---|---|---|---|---|
+| 18 | `apps/desktop/src/main.ts:579`, `apps/desktop/src/project.ts`의 `register`, `apps/agent/cmd/zm-baton/handoff.go:116,124` | 1·7 | 중간 · 높음 · 병합 막음 | ext4에서 `가` 81개의 폴더 이름은 UTF-8로 243바이트이고 앱·CLI·서버의 길이 검사에서는 81이다. 앱은 첫 커밋을 만든 뒤 작업 트리 경로 지정 없이 CLI를 부른다. CLI가 기존 규칙대로 `-zm-baton-runs`를 붙이면 형제 폴더 이름은 257바이트여서 ext4의 구성요소 한도 255바이트를 넘는다. 정상 폴더를 메뉴로 등록할 때마다 서버 요청 전에 실패하며 첫 커밋은 남는다. Linux에서 이 이름의 빈 폴더로 메뉴의 기본 등록 경로를 시험해, 생성 가능한 작업 트리 경로로 등록되거나 첫 커밋과 Git 초기화 전에 이유를 안내하는지 확인해야 한다. [Linux 커널 ext4 디렉터리 형식](https://docs.kernel.org/filesystems/ext4/directory.html) |
+
+### 검증 범위와 소유자 호출
+
+- 검토자 실행 · Windows, Git 2.53.0.windows.2, Node.js v24.16.0, 데스크톱 TypeScript 7.0.2. `git diff --check da914cc..HEAD`, `git diff --check origin/main..HEAD`, 데스크톱·웹 `tsc -p … --noEmit` 통과. 기존 데스크톱 빌드로 `node --test --test-isolation=none`을 실행해 73건 중 51건 통과, 21건 실패, 1건 건너뜀을 확인했다. 자식 프로세스 생성에서 `EPERM`이 발생해 실제 Git을 쓰는 정션 시험의 통과를 독립 확인하지 못했다.
+- 18번은 소스의 `refuseRepoName`이 해당 이름을 허용하고 바이트 수가 각각 243·257임을 Node로 실측했다. 첫 커밋 뒤 실패한다는 판단은 메뉴의 호출 순서, CLI의 `os.MkdirAll`과 ext4 명세를 대조한 결과다. WSL과 Docker 엔진 접근이 거부돼 ext4 실파일 생성은 재실행하지 못했다.
+- 작성자 보고 · Linux와 Windows 대상 Go vet, Linux `go test ./cmd/zm-baton ./internal/...`, Windows CLI의 repo·ADE 시험 통과. 데스크톱은 Windows 72건 통과·1건 건너뜀, Linux 73건씩 2회 통과했고 실제 앱과 이번 CLI의 종단 간 절차도 모두 통과했다고 보고했다. 종전 판정으로 되돌렸을 때의 회귀 시험 실패, Go 시험 및 실제 앱 종단 간 결과는 독립 재실행하지 않았다.
+- **소유자 호출 조건 1 해당.** PR 전체의 `apps/desktop/src/main.ts`와 `.github/workflows/ci.yml`이 해당한다. 조건 2·3은 해당하지 않고 조건 4·5의 이견이나 면제 요청은 접수되지 않았다. 소유자 호출 근거는 **확인 못 함**이다. 로컬 원격 추적 브랜치는 검토 커밋과 일치했다. `gh pr view 63`은 프록시 연결 거부로 원격 최신 커밋, PR 본문 여덟 항목, CI와 소유자 결정 댓글을 확인하지 못했다.
+
+**최종 판정 — 병합 막음**

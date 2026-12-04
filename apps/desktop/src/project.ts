@@ -3,7 +3,7 @@
 // zm-baton command (`zm-baton repo add`), the same way a person does in a terminal. The app never
 // writes the repository list or calls the server for this itself.
 import { execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from 'node:path';
 
@@ -223,16 +223,31 @@ function commitProblem(r: Ran): Error {
 
 const message = (root: string) => `chore: start ${basename(root)} with zm-baton`;
 
+/** What prepare() made, to take back when the repository is not registered after all. */
+export type Prepared = {
+  root: string;
+  /** What this call made, for the message: empty when the folder already had a commit. */
+  made: string[];
+  /** Takes back what this call made. Returns what it could not take back (empty when all went back). */
+  undo: () => Promise<string[]>;
+};
+
 /**
- * Makes `f` a repository with a commit, as plan() said. Returns the repository's top folder.
+ * Makes `f` a repository with a commit, as plan() said.
  *
  * Nothing is changed before the checks: who commits (Git's name and mail) and, for `files`, that the
  * folder has nothing notAllFiles() names. The commit is made with plumbing and set on the branch only if
  * the branch still has none, so a commit made meanwhile is kept and never followed by a second "first"
  * one. `empty` leaves the index alone: files someone staged stay staged and out of the commit.
+ *
+ * What it makes can be taken back (`undo`), and is, when a later step of this call fails:
+ * 1. the branch it set is deleted only while it still holds this call's commit;
+ * 2. a `.git` it made with `git init` is removed (only then: one that was there is never touched);
+ * 3. otherwise the index `files` filled is put back as it was.
  */
-export async function prepare(f: Folder, first: FirstCommit, git: Run = run): Promise<string> {
-  if (f.hasCommit && f.root) return f.root;
+export async function prepare(f: Folder, first: FirstCommit, git: Run = run): Promise<Prepared> {
+  const nothing = async () => [] as string[];
+  if (f.hasCommit && f.root) return { root: f.root, made: [], undo: nothing };
   const at = f.root ?? f.dir;
   for (const v of ['GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT']) {
     const who = await git('git', ['-C', at, 'var', v]);
@@ -242,31 +257,105 @@ export async function prepare(f: Folder, first: FirstCommit, git: Run = run): Pr
     const problems = await notAllFiles(f.dir, f.root, git);
     if (problems.length) throw new Error(`파일을 모두 넣지 않았다. ${problems.join(' ')}. 빈 첫 커밋을 고르거나 직접 커밋한다`);
   }
+  if (!f.root && existsSync(join(f.dir, '.git'))) {
+    // Git does not read it as a repository; `git init` would build on it and taking back could not tell.
+    throw new Error(`이 폴더에 Git이 저장소로 읽지 못하는 .git이 있다(${join(f.dir, '.git')}). 그것을 확인한 뒤 다시 고른다`);
+  }
   let root = f.root;
-  if (!root) {
-    const init = await git('git', ['-C', f.dir, 'init', '-b', 'main']);
-    if (init.code !== 0) throw new Error(`Git 저장소로 만들지 못했다: ${said(init)}`);
-    root = resolve(f.dir);
+  let inited = false;
+  let index: { path: string; saved: Buffer | null } | null = null;
+  let set: { name: string; commit: string } | null = null;
+  const made: string[] = [];
+  const undo = async (): Promise<string[]> => {
+    if (!root) return [];
+    const gitDir = join(root, '.git');
+    if (set) {
+      const del = await git('git', ['-C', root, 'update-ref', '-d', set.name, set.commit]);
+      if (del.code !== 0) {
+        return [`첫 커밋(${set.name}): 그사이 브랜치가 바뀌어 그대로 두었다`, ...(inited ? [`Git 저장소(${gitDir})`] : [])];
+      }
+    }
+    if (inited) {
+      try {
+        rmSync(gitDir, { recursive: true, force: true });
+        return [];
+      } catch (err) {
+        return [`Git 저장소(${gitDir}): ${(err as Error).message}`];
+      }
+    }
+    if (index) {
+      try {
+        if (index.saved) writeFileSync(index.path, index.saved);
+        else rmSync(index.path, { force: true });
+      } catch (err) {
+        return [`스테이징(${index.path}): ${(err as Error).message}`];
+      }
+    }
+    return [];
+  };
+  try {
+    if (!root) {
+      root = resolve(f.dir);
+      inited = true; // set before: a `git init` that fails half way is taken back too
+      const init = await git('git', ['-C', f.dir, 'init', '-b', 'main']);
+      if (init.code !== 0) throw new Error(`Git 저장소로 만들지 못했다: ${said(init)}`);
+      made.push('Git 저장소(git init)');
+    }
+    const head = await git('git', ['-C', root, 'rev-parse', '--verify', '--quiet', 'HEAD']);
+    if (head.code === 0) return { root, made: [], undo: nothing }; // someone committed meanwhile: that commit will do
+    let tree: Ran;
+    if (first === 'files') {
+      const where = await git('git', ['-C', root, 'rev-parse', '--git-path', 'index']);
+      if (where.code !== 0) throw new Error(`Git의 스테이징 파일을 찾지 못했다: ${said(where)}`);
+      const path = resolve(root, printed(where.stdout));
+      index = { path, saved: existsSync(path) ? readFileSync(path) : null };
+      const add = await git('git', ['-C', root, 'add', '-A']);
+      if (add.code !== 0) throw new Error(`파일을 커밋에 넣지 못했다: ${said(add)}`);
+      made.push('스테이징(git add -A)');
+      tree = await git('git', ['-C', root, 'write-tree']);
+    } else {
+      tree = await git('git', ['-C', root, 'mktree'], { input: '' });
+    }
+    if (tree.code !== 0) throw commitProblem(tree);
+    const commit = await git('git', ['-C', root, 'commit-tree', tree.stdout.trim(), '-m', message(root)]);
+    if (commit.code !== 0) throw commitProblem(commit);
+    const ref = await git('git', ['-C', root, 'symbolic-ref', '-q', 'HEAD']);
+    const name = ref.code === 0 && printed(ref.stdout) ? printed(ref.stdout) : 'refs/heads/main';
+    // The old value "" makes this fail if the branch got a commit meanwhile instead of replacing it.
+    const set1 = await git('git', ['-C', root, 'update-ref', name, commit.stdout.trim(), '']);
+    if (set1.code !== 0) throw new Error(`첫 커밋을 브랜치에 걸지 못했다: ${said(set1)}`);
+    set = { name, commit: commit.stdout.trim() };
+    made.push('첫 커밋');
+    return { root, made, undo };
+  } catch (err) {
+    throw new Error(`${(err as Error).message}${takenBack(made, await undo())}`);
   }
-  const head = await git('git', ['-C', root, 'rev-parse', '--verify', '--quiet', 'HEAD']);
-  if (head.code === 0) return root; // someone committed meanwhile: that commit will do
-  let tree: Ran;
-  if (first === 'files') {
-    const add = await git('git', ['-C', root, 'add', '-A']);
-    if (add.code !== 0) throw new Error(`파일을 커밋에 넣지 못했다: ${said(add)}`);
-    tree = await git('git', ['-C', root, 'write-tree']);
-  } else {
-    tree = await git('git', ['-C', root, 'mktree'], { input: '' });
+}
+
+/** The sentence after a failure: what went back, or what did not. */
+function takenBack(made: string[], left: string[]): string {
+  if (left.length) return `\n\n앱이 이번에 만든 것 중 되돌리지 못한 것: ${left.join(', ')}`;
+  if (made.length) return `\n\n앱이 이번에 만든 것(${made.join(', ')})은 되돌렸다. 폴더는 고르기 전과 같다.`;
+  return '';
+}
+
+/**
+ * prepare() then register(). When registering fails (the command, the server, the disk), what prepare
+ * made is taken back, so a refusal anywhere later leaves the folder as it was picked.
+ */
+export async function addProject(
+  f: Folder,
+  first: FirstCommit,
+  cli: string,
+  git: Run = run,
+  exec: Run = run,
+): Promise<{ root: string; said: string }> {
+  const p = await prepare(f, first, git);
+  try {
+    return { root: p.root, said: await register(cli, p.root, exec) };
+  } catch (err) {
+    throw new Error(`${(err as Error).message}${takenBack(p.made, await p.undo())}`);
   }
-  if (tree.code !== 0) throw commitProblem(tree);
-  const commit = await git('git', ['-C', root, 'commit-tree', tree.stdout.trim(), '-m', message(root)]);
-  if (commit.code !== 0) throw commitProblem(commit);
-  const ref = await git('git', ['-C', root, 'symbolic-ref', '-q', 'HEAD']);
-  const name = ref.code === 0 && printed(ref.stdout) ? printed(ref.stdout) : 'refs/heads/main';
-  // The old value "" makes this fail if the branch got a commit meanwhile instead of replacing it.
-  const set = await git('git', ['-C', root, 'update-ref', name, commit.stdout.trim(), '']);
-  if (set.code !== 0) throw new Error(`첫 커밋을 브랜치에 걸지 못했다: ${said(set)}`);
-  return root;
 }
 
 /** `zm-baton repo add <root>`; what it printed, or its own error. */

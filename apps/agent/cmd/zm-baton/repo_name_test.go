@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -58,6 +61,41 @@ func TestRepoAddRefusesANameTheServerRefuses(t *testing.T) {
 	}
 	if len(srv.bodies) != 0 {
 		t.Fatalf("refused repositories reached the server: %v", srv.bodies)
+	}
+	if repos, _ := session.LoadRepos(home); len(repos) != 0 {
+		t.Fatalf("saved: %v", repos)
+	}
+}
+
+// When the server refuses the repository, the worktree folder this call made beside it goes again;
+// one that was there before stays.
+func TestRepoAddTakesBackTheWorktreeFolderWhenTheServerRefuses(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/devices/{id}/repositories", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, `{"error":"name must be a folder name of 1-100 characters, not a path"}`)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	home := loggedIn(t, srv.URL)
+	root := cliRepo(t)
+	trees := root + "-zm-baton-runs"
+	var out bytes.Buffer
+	if code := run([]string{"repo", "add", root}, nil, &out, &out); code == 0 {
+		t.Fatalf("repo add exited 0: %s", out.String())
+	}
+	if _, err := os.Stat(trees); !os.IsNotExist(err) {
+		t.Fatalf("the worktree folder was left: %v", err)
+	}
+	if err := os.Mkdir(trees, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if code := run([]string{"repo", "add", root}, nil, &out, &out); code == 0 {
+		t.Fatalf("repo add exited 0: %s", out.String())
+	}
+	if _, err := os.Stat(trees); err != nil {
+		t.Fatalf("a worktree folder that was there before went: %v", err)
 	}
 	if repos, _ := session.LoadRepos(home); len(repos) != 0 {
 		t.Fatalf("saved: %v", repos)

@@ -78,6 +78,7 @@ func repoNameProblem(name string) error {
 }
 
 func repoAdd(args []string, stdout io.Writer) error {
+	added := false // the server took the repository: a worktree folder made for it stays
 	fs := flag.NewFlagSet("repo add", flag.ContinueOnError)
 	worktrees := fs.String("worktrees", "", "folder that holds each run's worktree (default: <repository folder>-zm-baton-runs beside it)")
 	if err := fs.Parse(args); err != nil {
@@ -121,6 +122,16 @@ func repoAdd(args []string, stdout io.Writer) error {
 	if inside(trees, root) {
 		return fmt.Errorf("the worktree folder %s is inside the repository; pick a folder outside it", trees)
 	}
+	// A worktree folder this call makes goes again if the repository is not added after all. os.Remove
+	// takes only an empty folder, so nothing put in it meanwhile is lost.
+	if _, err := os.Stat(trees); errors.Is(err, os.ErrNotExist) {
+		made := trees
+		defer func() {
+			if !added {
+				_ = os.Remove(made)
+			}
+		}()
+	}
 	if err := os.MkdirAll(trees, 0o755); err != nil {
 		return err
 	}
@@ -138,6 +149,7 @@ func repoAdd(args []string, stdout io.Writer) error {
 	if _, err := client.AddRepository(ctx, cfg.DeviceID, repo); err != nil {
 		return err
 	}
+	added = true
 	var replaced string
 	err = session.UpdateRepos(ctx, home, func(list []session.LocalRepo) ([]session.LocalRepo, error) {
 		out := []session.LocalRepo{}

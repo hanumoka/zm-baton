@@ -16,7 +16,7 @@ import { hostname } from 'node:os';
 import { basename, join } from 'node:path';
 import { AdeKeeper, adeAddr, DEFAULT_ADE_ADDR } from './ade.js';
 import { configDir, connectDevice, normalizeServer, osName, probeServer, readDeviceConfig, readSignIn, readSettings, saveSettings } from './connect.js';
-import { findCli, inspectFolder, plan, prepare, refuseFolder, refuseRepoName, register, repoName, type FirstCommit } from './project.js';
+import { addProject, findCli, inspectFolder, plan, refuseFolder, refuseRepoName, repoName, type FirstCommit } from './project.js';
 
 const DEFAULT_SERVER = 'http://127.0.0.1:18081';
 let serverUrl = new URL(process.env.ZM_BATON_SERVER_URL ?? `${DEFAULT_SERVER}/`);
@@ -576,8 +576,8 @@ async function addProjectFolder() {
       });
       if (response !== 0 || win.isDestroyed()) return;
     }
-    const root = await prepare(folder, first);
-    const said = await register(cli, root);
+    // A refusal by `repo add` or the server takes back what the app made (project.ts addProject).
+    const { root, said } = await addProject(folder, first, cli);
     const origin = windowOrigins.get(win);
     let adeLine = '';
     if (origin && mainWin === win) {
