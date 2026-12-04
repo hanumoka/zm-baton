@@ -3,9 +3,9 @@
 // zm-baton command (`zm-baton repo add`), the same way a person does in a terminal. The app never
 // writes the repository list or calls the server for this itself.
 import { execFile } from 'node:child_process';
-import { existsSync, readdirSync, realpathSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
+import { basename, isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from 'node:path';
 
 /** What a command printed and how it ended. A command that could not start at all is thrown (ENOENT). */
 export type Ran = { code: number; stdout: string; stderr: string };
@@ -28,15 +28,16 @@ export const run: Run = (file, args, opts = {}) =>
     child.stdin?.end(opts.input ?? '');
   });
 
-/** The zm-baton command: ZM_BATON_CLI, else the first on PATH, else where the install guide puts it. */
+/** The zm-baton command: ZM_BATON_CLI, else the first on PATH, else where the install guide puts it. Paths follow `platform`. */
 export function findCli(env: NodeJS.ProcessEnv = process.env, exists: (p: string) => boolean = existsSync, platform = process.platform): string | null {
+  const P = platform === 'win32' ? win32 : posix;
   const exe = platform === 'win32' ? 'zm-baton.exe' : 'zm-baton';
   if (env.ZM_BATON_CLI) return exists(env.ZM_BATON_CLI) ? env.ZM_BATON_CLI : null;
-  for (const d of (env.PATH ?? env.Path ?? '').split(platform === 'win32' ? ';' : ':')) {
-    if (d.trim() && exists(join(d.trim(), exe))) return join(d.trim(), exe);
+  for (const d of (env.PATH ?? env.Path ?? '').split(P.delimiter)) {
+    if (d.trim() && exists(P.join(d.trim(), exe))) return P.join(d.trim(), exe);
   }
   if (platform === 'win32' && env.LOCALAPPDATA) {
-    const p = join(env.LOCALAPPDATA, 'zm-baton', 'bin', exe);
+    const p = P.join(env.LOCALAPPDATA, 'zm-baton', 'bin', exe);
     if (exists(p)) return p;
   }
   return null;
@@ -50,37 +51,50 @@ const real = (p: string) => {
   }
 };
 
-function within(p: string, root: string): boolean {
-  const rel = relative(root.toLowerCase(), p.toLowerCase());
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+const fold = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+
+/** `p` is `root` or inside it, judged by whole path parts: `..project` under root is inside, `../x` is not. */
+export function within(p: string, root: string): boolean {
+  const rel = relative(fold(root), fold(p));
+  if (rel === '') return true;
+  if (isAbsolute(rel)) return false;
+  return rel.split(sep)[0] !== '..';
+}
+
+/** The temp folders the zm-baton command refuses (its TempDirs): the OS one, TMP, TEMP and TMPDIR. */
+export function tempDirs(env: NodeJS.ProcessEnv = process.env): string[] {
+  return [tmpdir(), env.TMP, env.TEMP, env.TMPDIR].filter((t): t is string => !!t);
 }
 
 /**
  * Why a folder must not become a project, or null. A home folder or a drive's top folder would put
  * everything under it in one repository; the zm-baton command refuses temp folders, so they are refused
- * here before anything is made in them.
+ * here before anything is made in them. Both the folder picked and the repository it is in are checked.
  */
 export function refuseFolder(dir: string, opts: { home?: string; temps?: string[] } = {}): string | null {
   const p = real(dir);
-  const top = parse(p).root.toLowerCase();
-  if (top === p.toLowerCase() || top === `${p.toLowerCase()}${sep}`) {
+  const top = parse(p).root;
+  if (fold(top) === fold(p) || fold(top) === fold(`${p}${sep}`)) {
     return `드라이브 맨 위 폴더(${p})는 프로젝트 폴더로 쓰지 않는다. 그 안에 프로젝트 폴더를 만들어 고른다`;
   }
   const home = real(opts.home ?? homedir());
-  if (p.toLowerCase() === home.toLowerCase()) {
+  if (fold(p) === fold(home)) {
     return `사용자 폴더(${p})는 프로젝트 폴더로 쓰지 않는다. 그 안에 프로젝트 폴더를 만들어 고른다`;
   }
-  const temps = opts.temps ?? [tmpdir(), process.env.TMP, process.env.TEMP].filter((t): t is string => !!t);
-  for (const t of temps) {
+  for (const t of opts.temps ?? tempDirs()) {
     if (within(p, real(t))) return `임시 폴더(${real(t)}) 안은 zm-baton이 저장소로 받지 않는다. 다른 곳의 폴더를 고른다`;
   }
   return null;
 }
 
-/** A folder as found: the repository it is in (null if none), whether that has a commit, and how many entries are waiting. */
-export type Folder = { dir: string; root: string | null; hasCommit: boolean; entries: number };
+/**
+ * A folder as found: the repository it is in (null if none), whether that has a commit, how many entries
+ * are waiting, and why 「파일을 모두 넣어」 would not do what it says here (empty when it would).
+ */
+export type Folder = { dir: string; root: string | null; hasCommit: boolean; entries: number; notAllFiles: string[] };
 
 const lines = (s: string) => s.split(/\r?\n/).filter((l) => l.trim() !== '');
+const names = (s: string) => s.split('\0').filter((l) => l !== '');
 
 /** Git's own words for a failure, short enough for a note. */
 function said(r: Ran): string {
@@ -88,18 +102,57 @@ function said(r: Ran): string {
   return t.length > 600 ? `${t.slice(0, 600)}…` : t;
 }
 
+const some = (list: string[]) => (list.length > 5 ? `${list.slice(0, 5).join(', ')} 외 ${list.length - 5}개` : list.join(', '));
+
+/**
+ * What would make 「파일을 모두 넣어」 commit something it does not say: a Git repository inside the folder
+ * (Git would keep only its commit number, not its files) and files staged earlier that .gitignore now
+ * names (`git add -A` keeps them). A folder that is no repository yet is read through a Git folder of
+ * its own in the temp folder, so nothing is made in it.
+ */
+export async function notAllFiles(dir: string, root: string | null, git: Run = run): Promise<string[]> {
+  let scratch: string | null = null;
+  let at: string[];
+  if (root) {
+    at = ['-C', root];
+  } else {
+    scratch = mkdtempSync(join(tmpdir(), 'zm-baton-look-'));
+    const init = await git('git', ['init', '-q', '--bare', scratch]);
+    if (init.code !== 0) throw new Error(`Git이 이 폴더를 읽지 못했다: ${said(init)}`);
+    at = [`--git-dir=${scratch}`, `--work-tree=${dir}`];
+  }
+  try {
+    const others = await git('git', [...at, 'ls-files', '--others', '--exclude-standard', '-z']);
+    if (others.code !== 0) throw new Error(`Git이 이 폴더의 파일을 읽지 못했다: ${said(others)}`);
+    const nested = names(others.stdout).filter((n) => n.endsWith('/'));
+    const problems: string[] = [];
+    if (nested.length) problems.push(`안에 Git 저장소가 있다(${some(nested)}). 그 파일은 커밋에 들어가지 않고 그 저장소의 커밋 번호만 들어간다`);
+    if (root) {
+      const ignored = await git('git', [...at, 'ls-files', '--cached', '--ignored', '--exclude-standard', '-z']);
+      if (ignored.code !== 0) throw new Error(`Git이 스테이징한 파일을 읽지 못했다: ${said(ignored)}`);
+      const staged = names(ignored.stdout);
+      if (staged.length) problems.push(`이미 스테이징한 파일 중 .gitignore에 적힌 것이 있다(${some(staged)}). 그것도 커밋에 들어간다`);
+    }
+    return problems;
+  } finally {
+    if (scratch) rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
 export async function inspectFolder(dir: string, git: Run = run): Promise<Folder> {
   const top = await git('git', ['-C', dir, 'rev-parse', '--show-toplevel']);
   if (top.code !== 0) {
     if (!/not a git repository/i.test(top.stderr)) throw new Error(`Git이 이 폴더를 읽지 못했다: ${said(top)}`);
-    return { dir, root: null, hasCommit: false, entries: readdirSync(dir).length };
+    const entries = readdirSync(dir).length;
+    return { dir, root: null, hasCommit: false, entries, notAllFiles: entries ? await notAllFiles(dir, null, git) : [] };
   }
   const root = resolve(top.stdout.trim());
   const head = await git('git', ['-C', root, 'rev-parse', '--verify', '--quiet', 'HEAD']);
-  if (head.code === 0) return { dir, root, hasCommit: true, entries: 0 };
+  if (head.code === 0) return { dir, root, hasCommit: true, entries: 0, notAllFiles: [] };
   const status = await git('git', ['-C', root, 'status', '--porcelain', '--untracked-files=normal']);
   if (status.code !== 0) throw new Error(`Git이 이 저장소의 상태를 읽지 못했다: ${said(status)}`);
-  return { dir, root, hasCommit: false, entries: lines(status.stdout).length };
+  const entries = lines(status.stdout).length;
+  return { dir, root, hasCommit: false, entries, notAllFiles: entries ? await notAllFiles(dir, root, git) : [] };
 }
 
 /** How the first commit is made when one is needed. `files` takes everything .gitignore lets in; `empty` takes nothing. */
@@ -125,11 +178,40 @@ function commitProblem(r: Ran): Error {
 const message = (root: string) => `chore: start ${basename(root)} with zm-baton`;
 
 /**
- * An empty first commit that leaves the index alone: files someone staged stay staged and out of the
- * commit. Made with the plumbing commands so it never takes the index.
+ * Makes `f` a repository with a commit, as plan() said. Returns the repository's top folder.
+ *
+ * Nothing is changed before the checks: who commits (Git's name and mail) and, for `files`, that the
+ * folder has nothing notAllFiles() names. The commit is made with plumbing and set on the branch only if
+ * the branch still has none, so a commit made meanwhile is kept and never followed by a second "first"
+ * one. `empty` leaves the index alone: files someone staged stay staged and out of the commit.
  */
-async function emptyCommit(root: string, git: Run) {
-  const tree = await git('git', ['-C', root, 'mktree'], { input: '' });
+export async function prepare(f: Folder, first: FirstCommit, git: Run = run): Promise<string> {
+  if (f.hasCommit && f.root) return f.root;
+  const at = f.root ?? f.dir;
+  for (const v of ['GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT']) {
+    const who = await git('git', ['-C', at, 'var', v]);
+    if (who.code !== 0) throw commitProblem(who);
+  }
+  if (first === 'files') {
+    const problems = await notAllFiles(f.dir, f.root, git);
+    if (problems.length) throw new Error(`파일을 모두 넣지 않았다. ${problems.join(' ')}. 빈 첫 커밋을 고르거나 직접 커밋한다`);
+  }
+  let root = f.root;
+  if (!root) {
+    const init = await git('git', ['-C', f.dir, 'init', '-b', 'main']);
+    if (init.code !== 0) throw new Error(`Git 저장소로 만들지 못했다: ${said(init)}`);
+    root = resolve(f.dir);
+  }
+  const head = await git('git', ['-C', root, 'rev-parse', '--verify', '--quiet', 'HEAD']);
+  if (head.code === 0) return root; // someone committed meanwhile: that commit will do
+  let tree: Ran;
+  if (first === 'files') {
+    const add = await git('git', ['-C', root, 'add', '-A']);
+    if (add.code !== 0) throw new Error(`파일을 커밋에 넣지 못했다: ${said(add)}`);
+    tree = await git('git', ['-C', root, 'write-tree']);
+  } else {
+    tree = await git('git', ['-C', root, 'mktree'], { input: '' });
+  }
   if (tree.code !== 0) throw commitProblem(tree);
   const commit = await git('git', ['-C', root, 'commit-tree', tree.stdout.trim(), '-m', message(root)]);
   if (commit.code !== 0) throw commitProblem(commit);
@@ -138,32 +220,6 @@ async function emptyCommit(root: string, git: Run) {
   // The old value "" makes this fail if the branch got a commit meanwhile instead of replacing it.
   const set = await git('git', ['-C', root, 'update-ref', name, commit.stdout.trim(), '']);
   if (set.code !== 0) throw new Error(`첫 커밋을 브랜치에 걸지 못했다: ${said(set)}`);
-}
-
-/** Makes `f` a repository with a commit, as plan() said. Returns the repository's top folder. */
-export async function prepare(f: Folder, first: FirstCommit, git: Run = run): Promise<string> {
-  let root = f.root;
-  if (!root) {
-    const init = await git('git', ['-C', f.dir, 'init', '-b', 'main']);
-    if (init.code !== 0) throw new Error(`Git 저장소로 만들지 못했다: ${said(init)}`);
-    root = resolve(f.dir);
-  }
-  if (f.hasCommit) return root;
-  const head = await git('git', ['-C', root, 'rev-parse', '--verify', '--quiet', 'HEAD']);
-  if (head.code === 0) return root; // someone committed meanwhile: that commit will do
-  if (first === 'files') {
-    const add = await git('git', ['-C', root, 'add', '-A']);
-    if (add.code !== 0) throw new Error(`파일을 커밋에 넣지 못했다: ${said(add)}`);
-    const staged = await git('git', ['-C', root, 'diff', '--cached', '--quiet']);
-    if (staged.code === 1) {
-      const c = await git('git', ['-C', root, 'commit', '-q', '-m', message(root)]);
-      if (c.code !== 0) throw commitProblem(c);
-      return root;
-    }
-    if (staged.code !== 0) throw new Error(`커밋할 파일을 확인하지 못했다: ${said(staged)}`);
-    // Everything was ignored: an empty first commit then.
-  }
-  await emptyCommit(root, git);
   return root;
 }
 

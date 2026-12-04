@@ -96,34 +96,49 @@ func (s *LocalServer) Handler() http.Handler {
 	return http.HandlerFunc(s.serveWithSecurity)
 }
 
-// ListenAndServe binds strictly to 127.0.0.1 and serves until ctx is cancelled.
-func (s *LocalServer) ListenAndServe(ctx context.Context) error {
-	addr := strings.TrimSpace(s.cfg.Addr)
+// Listen binds addr, which must be 127.0.0.1 (DEC-0249); empty means 127.0.0.1:18082.
+func Listen(addr string) (net.Listener, error) {
+	addr = strings.TrimSpace(addr)
 	if addr == "" {
 		addr = "127.0.0.1:18082"
 	}
 	if err := ValidateLoopbackAddr(addr); err != nil {
-		return err
+		return nil, err
 	}
-	ln, err := net.Listen("tcp", addr)
+	return net.Listen("tcp", addr)
+}
+
+// ListenAndServe binds strictly to 127.0.0.1 and serves until ctx is cancelled.
+func (s *LocalServer) ListenAndServe(ctx context.Context) error {
+	ln, err := Listen(s.cfg.Addr)
 	if err != nil {
 		return err
 	}
+	return s.Serve(ctx, ln)
+}
+
+// Serve serves on ln until ctx is cancelled. It returns only after every terminal is closed, so a
+// process that ends when Serve returns leaves no terminal running.
+func (s *LocalServer) Serve(ctx context.Context, ln net.Listener) error {
 	srv := &http.Server{
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	closed := make(chan struct{})
 	go func() {
+		defer close(closed)
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 		s.terminals.CloseAll()
 	}()
-	err = srv.Serve(ln)
+	err := srv.Serve(ln)
 	if errors.Is(err, http.ErrServerClosed) {
+		<-closed
 		return nil
 	}
+	s.terminals.CloseAll()
 	return err
 }
 

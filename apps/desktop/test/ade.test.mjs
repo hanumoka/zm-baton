@@ -13,23 +13,31 @@ after(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
 const A = 'http://127.0.0.1:18081';
 const B = 'http://127.0.0.1:18091';
 
+/** What the real ADE answers (local_server.go serveWithSecurity): Origin first, then the token. */
+function adeAnswer(up, headers) {
+  const refuse = (status, error, more = {}) => new Response(JSON.stringify({ error }), { status, headers: { 'Content-Type': 'application/json', ...more } });
+  if (headers.Origin !== up.origin) return refuse(403, '허용되지 않은 Origin 요청을 차단했다(DEC-0249 CSWSH 방어)');
+  if (headers.Authorization !== `Bearer ${up.token}`) return refuse(401, '로컬 ADE 세션 토큰이 없거나 일치하지 않는다(DEC-0249)', { 'Access-Control-Allow-Origin': headers.Origin });
+  return new Response(JSON.stringify({ ok: true, mode: 'local_ade' }), { status: 200, headers: { 'Access-Control-Allow-Origin': headers.Origin } });
+}
+
 /**
- * One PC: what listens at the ADE address (`up`: its allowed origin and token, or null), the token file,
- * and every process the keeper started. A started process comes up on the next wait unless told to die.
+ * One PC: what listens at the ADE address (`up`: its allowed origin and token, or `{ kind: 'other' }`),
+ * the token file, and every process the keeper started. A started process comes up on the next wait
+ * unless told to die. `ends`: how a started ADE reacts to its stdin closing ('closes' or 'hangs').
  */
-function pc({ up = null, fileToken = null, dies = null } = {}) {
+function pc({ up = null, fileToken = null, dies = null, ends = 'closes', killWorks = true } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'zmb-ade-'));
   dirs.push(dir);
-  const s = { up, spawned: [], ended: [], dies };
+  const s = { up, spawned: [], closed: [], killed: [], seen: [], dies };
   const writeToken = (t) => writeFileSync(join(dir, 'ade-token'), `${t}\n`);
   if (fileToken) writeToken(fileToken);
   const fetch = async (url, init) => {
     assert.equal(url, 'http://127.0.0.1:18082/api/ade/health');
+    s.seen.push(init.headers);
     if (!s.up) throw new TypeError('fetch failed');
     if (s.up.kind === 'other') return new Response('<html>', { status: 200 });
-    if (init.headers.Origin !== s.up.origin) return new Response('{}', { status: 403 });
-    if (init.headers.Authorization !== `Bearer ${s.up.token}`) return new Response('{}', { status: 401 });
-    return new Response(JSON.stringify({ ok: true, mode: 'local_ade' }), { status: 200 });
+    return adeAnswer(s.up, init.headers);
   };
   let pending = null;
   const spawn = (file, args) => {
@@ -42,12 +50,18 @@ function pc({ up = null, fileToken = null, dies = null } = {}) {
     pending = { child, origin: args[args.indexOf('--allowed-origins') + 1], token: `t${s.spawned.length}` };
     return child;
   };
+  const exit = (child) => {
+    if (s.up?.child === child) s.up = null;
+    child.exitCode = 0;
+    child.emit('exit', 0);
+  };
   const wait = async () => {
     if (!pending) return;
     const p = pending;
     pending = null;
+    if (typeof s.dies === 'function') s.dies(p);
     if (s.dies) {
-      p.child.stderr.emit('data', s.dies);
+      p.child.stderr.emit('data', typeof s.dies === 'string' ? s.dies : 'listen tcp 127.0.0.1:18082: bind: address already in use');
       p.child.exitCode = 1;
       p.child.emit('exit', 1);
       return;
@@ -55,14 +69,16 @@ function pc({ up = null, fileToken = null, dies = null } = {}) {
     writeToken(p.token);
     s.up = { origin: p.origin, token: p.token, child: p.child };
   };
-  const end = (child) => {
-    s.ended.push(child.pid);
-    if (s.up?.child === child) s.up = null;
-    child.exitCode = 0;
-    child.emit('exit', 0);
+  const close = (child) => {
+    s.closed.push(child.pid);
+    if (ends === 'closes') exit(child);
   };
-  const keeper = new AdeKeeper({ dir, addr: '127.0.0.1:18082', cli: () => 'C:\\zm\\zm-baton.exe', fetch, spawn, wait, end, startMs: 2000 });
-  return { s, keeper, dir };
+  const kill = (child) => {
+    s.killed.push(child.pid);
+    if (killWorks) exit(child);
+  };
+  const keeper = new AdeKeeper({ dir, addr: '127.0.0.1:18082', cli: () => 'C:\\zm\\zm-baton.exe', fetch, spawn, wait, close, kill, startMs: 2000 });
+  return { s, keeper, dir, writeToken };
 }
 
 describe('adeAddr', () => {
@@ -75,15 +91,29 @@ describe('adeAddr', () => {
 });
 
 describe('probe', () => {
-  test('tells apart a working ADE, a wrong token, a refused server, nothing and something else', async () => {
-    const at = (status, body = '{}') => async () => new Response(body, { status });
-    const base = 'http://127.0.0.1:18082';
-    assert.equal(await probe(base, A, 't', at(200, '{"mode":"local_ade"}')), 'ok');
-    assert.equal(await probe(base, A, 't', at(401)), 'token');
-    assert.equal(await probe(base, A, 't', at(403)), 'origin');
+  const base = 'http://127.0.0.1:18082';
+  const ade = (up) => async (_url, init) => adeAnswer(up, init.headers);
+  test('tells apart a working ADE, a wrong token, a refused server and nothing', async () => {
+    assert.equal(await probe(base, A, 't', ade({ origin: A, token: 't' })), 'ok');
+    assert.equal(await probe(base, A, 'x', ade({ origin: A, token: 't' })), 'token');
+    assert.equal(await probe(base, A, '', ade({ origin: A, token: 't' })), 'token');
+    assert.equal(await probe(base, B, 't', ade({ origin: A, token: 't' })), 'origin');
     assert.equal(await probe(base, A, 't', async () => Promise.reject(new TypeError('fetch failed'))), 'down');
-    assert.equal(await probe(base, A, 't', at(200, '<html>')), 'other');
-    assert.equal(await probe(base, A, 't', at(500)), 'other');
+  });
+  test('a program that is not the ADE never gets the token', async () => {
+    for (const answer of [
+      () => new Response('<html>', { status: 200 }),
+      () => new Response('{}', { status: 401 }),
+      () => new Response('{"error":"no"}', { status: 401, headers: { 'Access-Control-Allow-Origin': A } }),
+      () => new Response('{}', { status: 403 }),
+      () => new Response('{}', { status: 500 }),
+    ]) {
+      const seen = [];
+      const f = async (_url, init) => (seen.push(init.headers), answer());
+      assert.equal(await probe(base, A, 'secret', f), 'other');
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0].Authorization, undefined);
+    }
   });
 });
 
@@ -93,13 +123,14 @@ describe('AdeKeeper', () => {
     assert.deepEqual(await keeper.ensure(A), { baseUrl: 'http://127.0.0.1:18082', token: 'ext' });
     assert.equal(s.spawned.length, 0);
     keeper.stopNow();
-    assert.deepEqual(s.ended, []);
+    assert.deepEqual(s.closed, []);
+    assert.deepEqual(s.killed, []);
   });
 
-  test('none running: it starts one for this server only and gives its new token', async () => {
+  test('none running: it starts one for this server only, tied to its stdin, and gives its new token', async () => {
     const { s, keeper } = pc({ fileToken: 'old' });
     assert.deepEqual(await keeper.ensure(A), { baseUrl: 'http://127.0.0.1:18082', token: 't1' });
-    assert.deepEqual(s.spawned[0].args, ['ade', 'serve', '--addr', '127.0.0.1:18082', '--allowed-origins', A]);
+    assert.deepEqual(s.spawned[0].args, ['ade', 'serve', '--addr', '127.0.0.1:18082', '--allowed-origins', A, '--until-stdin-closes']);
     assert.equal(s.spawned[0].file, 'C:\\zm\\zm-baton.exe');
     assert.equal(keeper.started, true);
   });
@@ -111,19 +142,20 @@ describe('AdeKeeper', () => {
     assert.deepEqual(x, y);
   });
 
-  test('its own ADE, after a server change, is started again for the new server', async () => {
+  test('its own ADE, after a server change, is ended by closing its stdin and started again for the new server', async () => {
     const { s, keeper } = pc();
     await keeper.ensure(A);
     assert.deepEqual(await keeper.ensure(B), { baseUrl: 'http://127.0.0.1:18082', token: 't2' });
-    assert.deepEqual(s.ended, [1000]);
-    assert.equal(s.spawned[1].args.at(-1), B);
+    assert.deepEqual(s.closed, [1000]);
+    assert.deepEqual(s.killed, []);
+    assert.equal(s.spawned[1].args[5], B);
   });
 
   test('an ADE someone else started for another server is left running and said', async () => {
     const { s, keeper } = pc({ up: { origin: A, token: 'ext' }, fileToken: 'ext' });
     await assert.rejects(keeper.ensure(B), /이 서버\(http:\/\/127\.0\.0\.1:18091\)를 허락하지 않는다/);
     assert.equal(s.spawned.length, 0);
-    assert.deepEqual(s.ended, []);
+    assert.deepEqual(s.closed, []);
   });
 
   test('an ADE someone else started with another token is left running and said', async () => {
@@ -132,10 +164,11 @@ describe('AdeKeeper', () => {
     assert.equal(s.spawned.length, 0);
   });
 
-  test('something else on the port is said, and nothing started', async () => {
-    const { s, keeper } = pc({ up: { kind: 'other' } });
+  test('something else on the port is said, nothing started, and the token not sent', async () => {
+    const { s, keeper } = pc({ up: { kind: 'other' }, fileToken: 'secret' });
     await assert.rejects(keeper.ensure(A), /ADE가 아닌 프로그램/);
     assert.equal(s.spawned.length, 0);
+    assert.ok(s.seen.every((h) => h.Authorization === undefined));
   });
 
   test('a start that ends at once says what it printed', async () => {
@@ -144,20 +177,53 @@ describe('AdeKeeper', () => {
     assert.equal(keeper.started, false);
   });
 
+  test('a zm-baton command older than the app is said as such', async () => {
+    const { keeper } = pc({ dies: 'flag provided but not defined: -until-stdin-closes\nUsage of ade serve:' });
+    await assert.rejects(keeper.ensure(A), /zm-baton 명령이 이 앱보다 오래되어/);
+  });
+
+  test('another starter that got the port first: its ADE is used', async () => {
+    const { s, keeper, writeToken } = pc({
+      dies: (p) => {
+        // At the same moment someone else's `ade serve` took the port and wrote its token.
+        writeToken('theirs');
+        s.up = { origin: p.origin, token: 'theirs' };
+      },
+    });
+    assert.deepEqual(await keeper.ensure(A), { baseUrl: 'http://127.0.0.1:18082', token: 'theirs' });
+    assert.equal(keeper.started, false);
+  });
+
   test('no zm-baton command: said, nothing started', async () => {
-    const { keeper } = pc();
     const bareDir = mkdtempSync(join(tmpdir(), 'zmb-ade-'));
     dirs.push(bareDir);
     const bare = new AdeKeeper({ dir: bareDir, addr: '127.0.0.1:18082', cli: () => null, fetch: async () => Promise.reject(new TypeError('down')) });
     await assert.rejects(bare.ensure(A), /zm-baton 명령을 찾지 못해/);
-    keeper.stopNow();
   });
 
-  test('stopNow ends only the one it started', async () => {
+  test('stopNow only closes the stdin of the one it started', async () => {
     const { s, keeper } = pc();
     await keeper.ensure(A);
     keeper.stopNow();
-    assert.deepEqual(s.ended, [1000]);
+    assert.deepEqual(s.closed, [1000]);
+    assert.deepEqual(s.killed, []);
     assert.equal(keeper.started, false);
+  });
+
+  test('an ADE that does not end when its stdin closes is killed through its own handle', async () => {
+    const { s, keeper } = pc({ ends: 'hangs' });
+    await keeper.ensure(A);
+    await keeper.stop();
+    assert.deepEqual(s.closed, [1000]);
+    assert.deepEqual(s.killed, [1000]);
+    assert.equal(keeper.started, false);
+  });
+
+  test('one that does not end even then is said and still counted as started', async () => {
+    const { s, keeper } = pc({ ends: 'hangs', killWorks: false });
+    await keeper.ensure(A);
+    await assert.rejects(keeper.stop(), /끝나지 않는다/);
+    assert.deepEqual(s.killed, [1000]);
+    assert.equal(keeper.started, true);
   });
 });

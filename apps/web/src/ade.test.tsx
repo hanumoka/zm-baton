@@ -195,9 +195,18 @@ describe('embedded ADE inside the desktop app (DEC-0281)', () => {
       expect(html).toContain('앱에서 다시 연결');
       expect(html).toContain('프로젝트 폴더 더하기…');
       expect(html).not.toContain('zm-baton ade serve --addr');
-      expect(html).toMatch(/<form class="ade-connect-form" hidden=""/);
+      // Not hidden by an attribute the page's CSS could undo: not there at all.
+      expect(html).not.toContain('ade-connect-form');
+      expect(html).not.toContain('ade-session-token');
     } finally {
       delete g.zmBatonDesktop;
     }
+  });
+
+  it('keeps the address and token form in a browser', () => {
+    const html = renderToStaticMarkup(<Ade allowed={true} />);
+    expect(html).toContain('<form class="ade-connect-form">');
+    expect(html).toContain('id="ade-session-token"');
+    expect(html).toContain('zm-baton ade serve --addr');
   });
 });

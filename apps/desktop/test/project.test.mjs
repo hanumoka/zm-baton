@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, parse } from 'node:path';
+import { join, parse, sep, win32 } from 'node:path';
 import { after, before, describe, test } from 'node:test';
-import { findCli, inspectFolder, plan, prepare, refuseFolder, register } from '../dist/project.js';
+import { findCli, inspectFolder, notAllFiles, plan, prepare, refuseFolder, register, tempDirs, within } from '../dist/project.js';
 
 const base = mkdtempSync(join(tmpdir(), 'zmb-project-'));
 const saved = {};
@@ -52,9 +52,12 @@ describe('findCli', () => {
     assert.equal(findCli({ ZM_BATON_CLI: 'C:\\x\\zm-baton.exe' }, has(), 'win32'), null);
   });
   test('the first on PATH, then the install folder', () => {
-    assert.equal(findCli({ PATH: 'C:\\a;C:\\b' }, has('C:\\b\\zm-baton.exe'), 'win32'), join('C:\\b', 'zm-baton.exe'));
-    assert.equal(findCli({ PATH: 'C:\\a', LOCALAPPDATA: 'C:\\L' }, has(join('C:\\L', 'zm-baton', 'bin', 'zm-baton.exe')), 'win32'), join('C:\\L', 'zm-baton', 'bin', 'zm-baton.exe'));
+    // Windows paths on any PC the tests run on (CI runs Ubuntu).
+    assert.equal(findCli({ PATH: 'C:\\a;C:\\b' }, has('C:\\b\\zm-baton.exe'), 'win32'), 'C:\\b\\zm-baton.exe');
+    assert.equal(findCli({ PATH: 'C:\\a', LOCALAPPDATA: 'C:\\L' }, has('C:\\L\\zm-baton\\bin\\zm-baton.exe'), 'win32'), 'C:\\L\\zm-baton\\bin\\zm-baton.exe');
     assert.equal(findCli({ PATH: 'C:\\a', LOCALAPPDATA: 'C:\\L' }, has(), 'win32'), null);
+    assert.equal(findCli({ PATH: '/usr/bin:/opt/zm/bin' }, has('/opt/zm/bin/zm-baton'), 'linux'), '/opt/zm/bin/zm-baton');
+    assert.equal(win32.join('C:\\b', 'zm-baton.exe'), 'C:\\b\\zm-baton.exe');
   });
 });
 
@@ -68,12 +71,23 @@ describe('refuseFolder', () => {
   test('a folder of its own is fine', () => {
     assert.equal(refuseFolder(work, { home: join(base, 'nobody'), temps: [join(base, 'elsewhere')] }), null);
   });
+  test('inside is judged by whole path parts', () => {
+    assert.equal(within(join(base, 'p', '..project'), join(base, 'p')), true);
+    assert.equal(within(join(base, '..p'), base), true);
+    assert.equal(within(join(base, 'p'), join(base, 'p')), true);
+    assert.equal(within(base, join(base, 'p')), false);
+    assert.equal(within(join(base, 'p2'), join(base, 'p')), false);
+  });
+  test('the temp folders are the ones the zm-baton command refuses, TMPDIR too', () => {
+    const t = tempDirs({ TMP: 'x1', TEMP: 'x2', TMPDIR: 'x3' });
+    for (const x of ['x1', 'x2', 'x3']) assert.ok(t.includes(x), x);
+  });
 });
 
 describe('inspectFolder', () => {
   test('a folder that is no repository: its entries are counted', async () => {
     const d = folder({ 'a.txt': 'a', 'src/b.js': 'b' });
-    assert.deepEqual(await inspectFolder(d), { dir: d, root: null, hasCommit: false, entries: 2 });
+    assert.deepEqual(await inspectFolder(d), { dir: d, root: null, hasCommit: false, entries: 2, notAllFiles: [] });
   });
   test('a repository with no commit counts what waits, staged or not', async () => {
     const d = folder({ 'a.txt': 'a', 'b.txt': 'b' });
@@ -90,6 +104,34 @@ describe('inspectFolder', () => {
     const f = await inspectFolder(join(d, 'sub'));
     assert.equal(f.root?.toLowerCase(), d.toLowerCase());
     assert.equal(f.hasCommit, true);
+  });
+  test('a folder with a Git repository inside is said before 「파일을 모두 넣어」 is offered', async () => {
+    const d = folder({ 'index.html': 'x', '.gitignore': 'ignored/\n' });
+    mkdirSync(join(d, 'lib', 'inner'), { recursive: true });
+    git(join(d, 'lib', 'inner'), 'init', '-q', '-b', 'main');
+    mkdirSync(join(d, 'ignored', 'repo'), { recursive: true });
+    git(join(d, 'ignored', 'repo'), 'init', '-q', '-b', 'main');
+    const f = await inspectFolder(d);
+    assert.equal(f.root, null);
+    assert.equal(f.notAllFiles.length, 1);
+    assert.match(f.notAllFiles[0], /lib\/inner\//);
+    assert.doesNotMatch(f.notAllFiles[0], /ignored/);
+    // Looked at without making anything in the folder.
+    assert.throws(() => git(d, 'rev-parse', '--git-dir'));
+  });
+  test('a staged file .gitignore now names is said too', async () => {
+    const d = folder({ 'a.txt': 'a', 'secret.txt': 's' });
+    git(d, 'init', '-q', '-b', 'main');
+    git(d, 'add', 'secret.txt');
+    writeFileSync(join(d, '.gitignore'), 'secret.txt\n');
+    const f = await inspectFolder(d);
+    assert.equal(f.notAllFiles.length, 1);
+    assert.match(f.notAllFiles[0], /secret\.txt/);
+  });
+  test('a plain folder has nothing to say', async () => {
+    const d = folder({ 'a.txt': 'a', 'src/b.js': 'b' });
+    assert.deepEqual((await inspectFolder(d)).notAllFiles, []);
+    assert.deepEqual(await notAllFiles(d, null), []);
   });
   test('a Git failure other than "no repository" is said, not taken for an empty folder', async () => {
     const fake = async () => ({ code: 128, stdout: '', stderr: 'fatal: detected dubious ownership in repository' });
@@ -147,6 +189,24 @@ describe('prepare', () => {
     await prepare(f, 'empty');
     assert.equal(git(d, 'log', '--format=%s'), 'meanwhile');
   });
+  test('「파일을 모두 넣어」 refuses, changing nothing, when the folder got a repository inside meanwhile', async () => {
+    const d = folder({ 'index.html': 'x' });
+    const f = await inspectFolder(d);
+    mkdirSync(join(d, 'inner'));
+    git(join(d, 'inner'), 'init', '-q', '-b', 'main');
+    await assert.rejects(prepare(f, 'files'), /파일을 모두 넣지 않았다.*inner/);
+    assert.throws(() => git(d, 'rev-parse', '--verify', '-q', 'HEAD'));
+    assert.equal(git(join(d, 'inner'), 'rev-parse', '--show-toplevel').toLowerCase().endsWith('inner'), true);
+  });
+  test('「파일을 모두 넣어」 keeps a commit made meanwhile instead of making a second first commit', async () => {
+    const d = folder({ 'a.txt': 'a' });
+    git(d, 'init', '-q', '-b', 'main');
+    const f = await inspectFolder(d);
+    git(d, 'commit', '-q', '--allow-empty', '-m', 'meanwhile');
+    await prepare(f, 'files');
+    assert.equal(git(d, 'log', '--format=%s'), 'meanwhile');
+    assert.equal(git(d, 'status', '--porcelain'), '?? a.txt');
+  });
   test('no name for commits: says what to set, with no commit made', async () => {
     const d = folder();
     git(d, 'init', '-q', '-b', 'main');
@@ -163,11 +223,26 @@ describe('prepare', () => {
     }
     assert.throws(() => git(d, 'rev-parse', '--verify', '-q', 'HEAD'));
   });
+  test('no name for commits, a folder that is no repository: nothing is made in it', async () => {
+    const d = folder({ 'a.txt': 'a' });
+    const keep = {};
+    for (const k of ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'GIT_CONFIG_GLOBAL']) keep[k] = process.env[k];
+    const strict = join(base, `strict${++n}`);
+    writeFileSync(strict, '[user]\n\tuseConfigOnly = true\n');
+    process.env.GIT_CONFIG_GLOBAL = strict;
+    for (const k of ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL']) delete process.env[k];
+    try {
+      await assert.rejects(prepare(await inspectFolder(d), 'files'), /이름과 메일이 없어/);
+    } finally {
+      Object.assign(process.env, keep);
+    }
+    assert.throws(() => git(d, 'rev-parse', '--git-dir'));
+  });
 });
 
 describe('plan', () => {
   test('says each step in order', () => {
-    assert.deepEqual(plan({ dir: 'C:\\p', root: null, hasCommit: false, entries: 0 }, 'empty'), [
+    assert.deepEqual(plan({ dir: 'C:\\p', root: null, hasCommit: false, entries: 0, notAllFiles: [] }, 'empty'), [
       'Git 저장소로 만든다(git init, 브랜치 main)',
       '빈 첫 커밋을 남긴다(파일은 커밋하지 않는다)',
       '이 PC의 저장소로 등록한다(zm-baton repo add)',

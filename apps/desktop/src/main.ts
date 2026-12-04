@@ -342,12 +342,19 @@ async function load(win: BrowserWindow, origin: string, start: string) {
   }
 }
 
-/** 「서버 바꾸기…」: true when another server's window replaced this one. */
+/**
+ * 「서버 바꾸기…」: true when another server's window replaced this one. An ADE this app started for the
+ * last server is started again for the new one at once (DEC-0281 4항), not when the new page first asks:
+ * it must stop allowing the last server, and its terminals end with it.
+ */
 async function changeServer(): Promise<boolean> {
   const chosen = await askServer(null, mainWin);
   if (!chosen) return false;
   openServerWindow(chosen.server);
   chosen.close();
+  if (keeper?.started) {
+    keeper.ensure(chosen.server).catch((err) => note('warning', '개발 워크스페이스의 ADE를 새 서버에 맞게 다시 켜지 못했다', problem(err)));
+  }
   return true;
 }
 
@@ -458,17 +465,25 @@ function ade(): AdeKeeper {
  * address and token, or what went wrong.
  */
 function handleServerRequests() {
+  /** The asking frame is still the main frame of the app's window, on that window's server. */
+  const asking = (e: Electron.IpcMainInvokeEvent, win: BrowserWindow, origin: string) => {
+    try {
+      const frame = e.senderFrame;
+      return mainWin === win && !win.isDestroyed() && e.sender === win.webContents && !!frame && frame === win.webContents.mainFrame && frame.origin === origin;
+    } catch {
+      return false; // a frame that went away
+    }
+  };
   ipcMain.handle('zm-baton:ade', async (e) => {
     const win = mainWin;
-    if (!win || win.isDestroyed() || e.sender !== win.webContents) return null;
-    const origin = windowOrigins.get(win);
-    const frame = e.senderFrame;
-    if (!origin || !frame || frame !== e.sender.mainFrame || frame.origin !== origin) return null;
+    const origin = win ? windowOrigins.get(win) : undefined;
+    if (!win || !origin || !asking(e, win, origin)) return null;
     try {
       const link = await ade().ensure(origin);
-      return mainWin === win && !win.isDestroyed() ? link : null;
+      // Asked again after the wait: the page may have gone to another server or the window been replaced.
+      return asking(e, win, origin) ? link : null;
     } catch (err) {
-      return { problem: problem(err) };
+      return asking(e, win, origin) ? { problem: problem(err) } : null;
     }
   });
 }
@@ -507,10 +522,29 @@ async function addProjectFolder() {
       return;
     }
     const folder = await inspectFolder(picked);
+    // The repository the folder is in is what gets committed and registered: the same rules hold for it.
+    const refusedRoot = folder.root ? refuseFolder(folder.root) : null;
+    if (refusedRoot) {
+      note('warning', '이 폴더는 프로젝트로 더할 수 없다', `고른 폴더가 들어 있는 저장소가 거절하는 폴더다. ${refusedRoot}`);
+      return;
+    }
     const name = basename(folder.root ?? picked);
     const steps = (f: FirstCommit) => plan(folder, f).map((s, i) => `  ${i + 1}. ${s}`).join('\n');
     let first: FirstCommit = 'empty';
-    if (!folder.hasCommit && folder.entries > 0) {
+    if (!folder.hasCommit && folder.entries > 0 && folder.notAllFiles.length > 0) {
+      // 「파일을 모두 넣어」 would commit something it does not say: only the empty first commit is offered.
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'question',
+        title: 'zm-baton',
+        message: `${name} 폴더를 프로젝트로 더한다. 첫 커밋은 빈 커밋만 남길 수 있다`,
+        detail: `이 폴더에는 아직 커밋이 없고 항목이 ${folder.entries}개 있다. 다음 때문에 파일을 모두 넣는 첫 커밋은 하지 않는다.\n${folder.notAllFiles.map((p) => `  - ${p}`).join('\n')}\n\n앱이 다음을 한다.\n${steps('empty')}\n  파일은 그대로 남는다. 넣을 파일은 직접 커밋한다.`,
+        buttons: ['빈 첫 커밋으로 더하기', '그만두기'],
+        defaultId: 0,
+        cancelId: 1,
+        noLink: true,
+      });
+      if (response !== 0 || win.isDestroyed()) return;
+    } else if (!folder.hasCommit && folder.entries > 0) {
       const { response } = await dialog.showMessageBox(win, {
         type: 'question',
         title: 'zm-baton',
@@ -625,7 +659,19 @@ async function runCheck(file: string) {
   else app.quit();
 }
 
+// One app at a time for the same user data: a second start shows the first app's window instead. Two
+// apps would each keep an ADE on the same port (DEC-0281 4항).
+const firstApp = checkFile ? true : app.requestSingleInstanceLock();
+if (!firstApp) app.quit();
+app.on('second-instance', () => {
+  if (mainWin && !mainWin.isDestroyed()) {
+    if (mainWin.isMinimized()) mainWin.restore();
+    mainWin.focus();
+  }
+});
+
 app.whenReady().then(() => {
+  if (!firstApp) return;
   if (checkFile) return runCheck(checkFile);
   handleSetupRequests();
   handleServerRequests();

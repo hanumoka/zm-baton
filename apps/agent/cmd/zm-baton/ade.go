@@ -14,14 +14,18 @@ import (
 	"github.com/hanumoka/zm-baton/apps/agent/internal/session"
 )
 
-func adeCmd(args []string, stdout, stderr io.Writer) error {
+// adeCmd runs `zm-baton ade serve`. With --until-stdin-closes it stops, closing every terminal, when
+// stdin ends: the desktop app holds that pipe, so the ADE it started ends with the app even when the
+// app is killed, and the app never has to end a process by its number (zm-docs DEC-0281 4항).
+func adeCmd(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 || args[0] != "serve" {
-		return errors.New("usage: zm-baton ade serve [--addr 127.0.0.1:18082] [--allowed-origins URL,...]")
+		return errors.New("usage: zm-baton ade serve [--addr 127.0.0.1:18082] [--allowed-origins URL,...] [--until-stdin-closes]")
 	}
 	fs := flag.NewFlagSet("ade serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	addr := fs.String("addr", "127.0.0.1:18082", "loopback-only address for the local ADE server")
 	originsRaw := fs.String("allowed-origins", "", "comma-separated allowed Origin URLs")
+	untilStdin := fs.Bool("until-stdin-closes", false, "stop, closing every terminal, when standard input closes")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -32,8 +36,15 @@ func adeCmd(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// The port first, the token file second: an `ade serve` that cannot have the port must fail before
+	// it replaces the token of the one that has it.
+	ln, err := ade.Listen(*addr)
+	if err != nil {
+		return err
+	}
 	token, tokenPath, err := ade.EnsureSessionToken(dir)
 	if err != nil {
+		_ = ln.Close()
 		return err
 	}
 	var allowedOrigins []string
@@ -57,10 +68,17 @@ func adeCmd(args []string, stdout, stderr io.Writer) error {
 		Terminals:      terms,
 	})
 	if err != nil {
+		_ = ln.Close()
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	if *untilStdin {
+		go func() {
+			_, _ = io.Copy(io.Discard, stdin)
+			stop()
+		}()
+	}
 	fmt.Fprintf(stdout, "zm-baton local ADE listening on http://%s (token file: %s)\n", *addr, tokenPath)
-	return srv.ListenAndServe(ctx)
+	return srv.Serve(ctx, ln)
 }

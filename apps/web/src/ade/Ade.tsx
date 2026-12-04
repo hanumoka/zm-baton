@@ -361,7 +361,9 @@ export function Ade({ allowed, rolesLoading = false, onError, onRead }: Props) {
               <pre className="ade-cmd-hint">zm-baton ade serve --addr 127.0.0.1:18082</pre>
             </>
           )}
-          <form className="ade-connect-form" onSubmit={handleConnect} hidden={!!desktop}>
+          {/* Inside the app the app connects: no form, so nothing to type or tab into (DEC-0281). */}
+          {!desktop && (
+          <form className="ade-connect-form" onSubmit={handleConnect}>
             <div className="ade-field">
               <label htmlFor="ade-base-url">로컬 에이전트 주소 (127.0.0.1 전용)</label>
               <input
@@ -388,6 +390,7 @@ export function Ade({ allowed, rolesLoading = false, onError, onRead }: Props) {
               {busy ? '연결 확인 중...' : '연결'}
             </button>
           </form>
+          )}
         </section>
       ) : (
         <div className="ade-grid">
