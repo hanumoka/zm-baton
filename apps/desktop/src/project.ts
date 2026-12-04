@@ -3,9 +3,10 @@
 // zm-baton command (`zm-baton repo add`), the same way a person does in a terminal. The app never
 // writes the repository list or calls the server for this itself.
 import { execFile } from 'node:child_process';
-import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import type { BigIntStats } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from 'node:path';
 
 /** What a command printed and how it ended. A command that could not start at all is thrown (ENOENT). */
 export type Ran = { code: number; stdout: string; stderr: string };
@@ -157,12 +158,12 @@ const some = (list: string[]) => (list.length > 5 ? `${list.slice(0, 5).join(', 
  * earlier that .gitignore now names (`git add -A` keeps them). A folder that is no repository yet is read
  * through a Git folder of its own in the temp folder, so nothing is made in it.
  */
-export async function notAllFiles(dir: string, root: string | null, git: Run = run): Promise<string[]> {
+export async function notAllFiles(dir: string, root: string | null, git: Run = run, pinnedAt?: string[]): Promise<string[]> {
   let scratch: string | null = null;
   try {
     let at: string[];
     if (root) {
-      at = ['-C', root];
+      at = pinnedAt ?? ['-C', root];
     } else {
       scratch = mkdtempSync(join(tmpdir(), 'zm-baton-look-'));
       const init = await git('git', ['init', '-q', '--bare', scratch]);
@@ -273,12 +274,13 @@ const pinned = (p: Pin, at = p.root) => ['-C', at, `--git-dir=${p.gitDir}`, `--w
  * The person may change the folder while the app asks, or while it works. So:
  * 1. Before changing anything the folder is read again, its top folder and Git folder in one Git call;
  *    when its repository is not the one asked about (one appeared, or the folder is now inside
- *    another), nothing is changed.
- * 2. Who commits (Git's name and mail) is checked, and for `files`, what notAllFiles() names.
- * 3. A new repository: the app makes `.git` itself with one mkdir that fails if anything is there, and
- *    `git init` fills it.
- * 4. From here every Git call names that Git folder (pinned()). A commit that appeared meanwhile is
- *    used as the first commit.
+ *    another), nothing is changed. From here every Git call names that Git folder (pinned()).
+ * 2. A commit made meanwhile (the person committed while the app asked) is the first commit: nothing
+ *    else is checked or changed, and it is registered.
+ * 3. Who commits (Git's name and mail) is checked, and for `files`, what notAllFiles() names.
+ * 4. A new repository: the app makes `.git` itself with one mkdir that fails if anything is there, and
+ *    `git init` fills it. From here every Git call names that `.git`. A commit that appeared meanwhile
+ *    is used as the first commit.
  * 5. `files`: see filesTree(). `empty`: an empty tree; the index is not touched.
  * 6. The commit is set on the branch only if the branch still has none.
  */
@@ -286,13 +288,17 @@ export async function prepare(f: Folder, first: FirstCommit, git: Run = run): Pr
   if (f.hasCommit && f.root) return f.root;
   const now = await locate(f.dir, git);
   if ((now?.root ?? null) !== f.root) throw changedMeanwhile();
-  const at = f.root ?? f.dir;
+  if (now) {
+    const made = await git('git', [...pinned(now), 'rev-parse', '--verify', '--quiet', 'HEAD']);
+    if (made.code === 0) return now.root;
+  }
+  const at = now ? pinned(now) : ['-C', f.dir];
   for (const v of ['GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT']) {
-    const who = await git('git', ['-C', at, 'var', v]);
+    const who = await git('git', [...at, 'var', v]);
     if (who.code !== 0) throw commitProblem(who);
   }
   if (first === 'files') {
-    const problems = await notAllFiles(f.dir, f.root, git);
+    const problems = await notAllFiles(f.dir, f.root, git, now ? pinned(now) : undefined);
     if (problems.length) throw new Error(`파일을 모두 넣지 않았다. ${problems.join(' ')}. 빈 첫 커밋을 고르거나 직접 커밋한다`);
   }
   let pin = now;
@@ -352,6 +358,12 @@ async function firstCommit(pin: Pin, tree: string, git: Run): Promise<void> {
  * 6. The copy becomes the index the way Git does it: written into `index.lock`, which is renamed over
  *    `index`. When anything fails, the lock goes and the index is as it was; if that is after the commit,
  *    the message says the commit is there and how to bring the staging in line (`git reset`).
+ * 7. At the end the app removes its lock (while it still holds one) and its folder, each only where the
+ *    file it made is (the same file id; links are not followed). If the Git folder was moved meanwhile,
+ *    both went with it: on Linux the app learns where through its open lock (/proc/self/fd) and removes
+ *    them there; elsewhere the message names what is left. (Windows does not let a folder move while a
+ *    file in it is open.) After success only the folder can be left, if the Git folder moved right
+ *    after the index was replaced; Git does not read it.
  */
 async function filesTree(pin: Pin, git: Run): Promise<void> {
   const where = await git('git', [...pinned(pin), 'rev-parse', '--git-path', 'index']);
@@ -364,8 +376,12 @@ async function filesTree(pin: Pin, git: Run): Promise<void> {
   } catch (err) {
     throw new Error(`Git 폴더 안에 작업 폴더를 만들지 못했다: ${(err as Error).message}`);
   }
+  const ownScratch = lstatSync(scratch, { bigint: true });
+  let fd: number | null = null; // the app's index.lock, open
+  let held = false; // the app's index.lock is there to remove
+  let ownLock: BigIntStats | null = null;
+  let failure: unknown = null;
   try {
-    let fd: number;
     try {
       fd = openSync(lock, 'wx');
     } catch (err) {
@@ -374,9 +390,9 @@ async function filesTree(pin: Pin, git: Run): Promise<void> {
       }
       throw new Error(`Git의 스테이징 파일을 잠그지 못했다: ${(err as Error).message}`);
     }
-    let held = true; // the app's index.lock is still there
-    let open = true; // and its handle
-    try {
+    held = true;
+    ownLock = fstatSync(fd, { bigint: true });
+    {
       const copy = join(scratch, 'index');
       if (existsSync(index)) copyFileSync(index, copy);
       const env = { GIT_INDEX_FILE: copy };
@@ -390,7 +406,7 @@ async function filesTree(pin: Pin, git: Run): Promise<void> {
       try {
         writeFileSync(fd, readFileSync(copy));
         closeSync(fd);
-        open = false;
+        fd = null;
         renameSync(lock, index);
         held = false;
       } catch (err) {
@@ -398,12 +414,52 @@ async function filesTree(pin: Pin, git: Run): Promise<void> {
           `첫 커밋은 만들었지만 스테이징을 그 커밋에 맞추지 못했다: ${(err as Error).message}. 스테이징은 앞의 상태 그대로다. 이 폴더에서 「git reset」을 하면 커밋에 맞춰진다`,
         );
       }
-    } finally {
-      if (open) closeSync(fd);
-      if (held) rmSync(lock, { force: true });
     }
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
+  } catch (err) {
+    failure = err;
+  }
+  // 7. Remove what the app made, only where it is now.
+  const left: string[] = [];
+  let movedGitDir: string | null = null;
+  if (held) {
+    let at: string | null = !ownLock || isOwn(lock, ownLock) ? lock : null;
+    if (!at && ownLock && fd !== null) {
+      const now = whereOpen(fd);
+      if (now && isOwn(now, ownLock)) {
+        at = now;
+        if (dirname(index) === pin.gitDir) movedGitDir = dirname(now);
+      }
+    }
+    if (fd !== null) closeSync(fd);
+    if (at) rmSync(at, { force: true });
+    else left.push(`잠금 파일(${basename(lock)})`);
+  } else if (fd !== null) {
+    closeSync(fd);
+  }
+  const moved = movedGitDir ? join(movedGitDir, basename(scratch)) : null;
+  const dir = isOwn(scratch, ownScratch) ? scratch : moved && isOwn(moved, ownScratch) ? moved : null;
+  if (dir) rmSync(dir, { recursive: true, force: true });
+  else left.push(`작업 폴더(${basename(scratch)})`);
+  if (failure === null) return;
+  if (!left.length) throw failure;
+  throw new Error(
+    `${(failure as Error).message}\n\n앱이 Git 폴더 안에 만든 것 중 제자리에 없어 지우지 못한 것이 있다: ${left.join(', ')}. 그사이 Git 폴더(.git)를 옮겼다면 옮긴 곳에 남아 있다. .git을 되돌린 뒤 그것을 지운다. 잠금 파일이 남아 있으면 Git이 스테이징을 바꾸지 못한다`,
+  );
+}
+
+/** Is the file at `path` the one the app made (the same file id)? A link at `path` is not followed. */
+function isOwn(path: string, own: BigIntStats): boolean {
+  const st = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  return !!st && st.ino === own.ino && st.dev === own.dev;
+}
+
+/** Where an open file is now, on Linux (through /proc/self/fd); null elsewhere or when it cannot tell. */
+function whereOpen(fd: number): string | null {
+  if (process.platform !== 'linux') return null;
+  try {
+    return readlinkSync(`/proc/self/fd/${fd}`);
+  } catch {
+    return null;
   }
 }
 
@@ -429,7 +485,9 @@ async function treeProblems(pin: Pin, scratch: string, tree: string, git: Run): 
       continue;
     }
     files.push(path);
-    if ((path === '.gitignore' || path.endsWith('/.gitignore')) && !e.startsWith('120000 ')) rules.push(path);
+    // Any letter case: where the folder ignores case (Windows, macOS), Git reads `.GITIGNORE` as the rules
+    // file. Written into the app's folder on the same disk, it is read there just as Git reads it here.
+    if (path.slice(path.lastIndexOf('/') + 1).toLowerCase() === '.gitignore' && !e.startsWith('120000 ')) rules.push(path);
   }
   const problems: string[] = [];
   if (nested.length) problems.push(`안에 Git 저장소가 있다(${some(nested.map((n) => `${n}/`))}). 그 파일은 커밋에 들어가지 않고 그 저장소의 커밋 번호만 들어간다`);

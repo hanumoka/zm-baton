@@ -1,7 +1,7 @@
 // 「프로젝트 폴더 더하기…」 without Electron (zm-docs DEC-0281): real Git in temporary folders, a fake zm-baton command.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, parse, sep, win32 } from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -428,25 +428,58 @@ describe('addProject', () => {
     assert.equal(git(d, 'symbolic-ref', 'HEAD'), 'refs/heads/mine');
     assert.throws(() => git(d, 'rev-parse', '--verify', '-q', 'HEAD'));
   });
-  test('a .git moved away while the app works never sends a Git call to the repository above', async () => {
+  test('a .git moved away while the app works: the repository above is never reached, and nothing of the app\'s is left in it', async () => {
     for (const [first, at] of [['files', '--git-path'], ['empty', '--verify'], ['files', 'write-tree']]) {
+      const where = `${first} at ${at}`;
       const parent = folder({ 'outside.txt': 'o', 'picked/local.txt': 'l' });
       git(parent, 'init', '-q', '-b', 'main');
       const picked = join(parent, 'picked');
       git(picked, 'init', '-q', '-b', 'main');
       const f = await inspectFolder(picked);
-      let once = true;
+      const away = join(folder(), 'kept-away');
+      let moved = null;
       const move = async (file, args, opts) => {
-        if (once && args.includes(at)) {
-          once = false;
-          renameSync(join(picked, '.git'), join(folder(), 'kept-away'));
+        if (moved === null && args.includes(at)) {
+          try {
+            renameSync(join(picked, '.git'), away);
+            moved = true;
+          } catch {
+            moved = false; // Windows: a folder cannot move while a file in it is open (the app's lock)
+          }
         }
         return run(file, args, opts);
       };
-      await assert.rejects(addProject(f, first, 'zm-baton', move, refused));
-      assert.throws(() => git(parent, 'rev-parse', '--verify', '-q', 'HEAD'), `${first} at ${at}: the repository above got a commit`);
-      assert.deepEqual(readdirSync(join(parent, '.git')).filter((n) => n.startsWith('index')), [], `${first} at ${at}: the index above changed`);
+      const err = await addProject(f, first, 'zm-baton', move, refused).catch((e) => e);
+      assert.ok(err instanceof Error, where);
+      assert.notEqual(moved, null, `${where}: the move was never tried`);
+      assert.throws(() => git(parent, 'rev-parse', '--verify', '-q', 'HEAD'), `${where}: the repository above got a commit`);
+      assert.deepEqual(readdirSync(join(parent, '.git')).filter((n) => n.startsWith('index')), [], `${where}: the index above changed`);
+      if (!moved) continue;
+      renameSync(away, join(picked, '.git')); // the person puts it back
+      if (process.platform === 'darwin' && at === 'write-tree') {
+        assert.match(err.message, /제자리에 없어 지우지 못한 것이 있다/, where);
+        continue;
+      }
+      git(picked, 'add', 'local.txt'); // fails while a lock of the app's is left
+      assert.deepEqual(readdirSync(join(picked, '.git')).filter((n) => n.startsWith('zm-baton-') || n === 'index.lock'), [], where);
     }
+  });
+  test('a first commit the person makes while the app asks is registered as it is', async () => {
+    const d = folder({ 'a.txt': 'a', 'b.txt': 'b' });
+    git(d, 'init', '-q', '-b', 'main');
+    const f = await inspectFolder(d);
+    git(d, 'add', 'a.txt');
+    writeFileSync(join(d, '.gitignore'), 'a.txt');
+    git(d, 'add', '.gitignore');
+    git(d, 'commit', '-q', '-m', 'mine');
+    const seen = [];
+    const r = await addProject(f, 'files', 'zm-baton', run, async (file, args) => {
+      seen.push(args);
+      return ok(file, args);
+    });
+    assert.deepEqual(seen, [['repo', 'add', '--top', r.root]]);
+    assert.equal(git(d, 'rev-list', '--count', 'HEAD'), '1');
+    assert.equal(git(d, 'log', '--format=%s'), 'mine');
   });
   test('a repository that had a commit gets the plain error', async () => {
     const d = folder();
@@ -557,6 +590,24 @@ describe('「파일을 모두 넣어」 under Git\'s index lock', () => {
     await assert.rejects(addProject(await inspectFolder(d), 'files', 'zm-baton', flip, refused), /\.gitignore에 적힌 것이 있다\(local\.txt\)/);
     assert.throws(() => git(d, 'rev-parse', '--verify', '-q', 'HEAD'));
     assert.equal(git(d, 'diff', '--cached', '--name-only'), 'local.txt');
+    assert.deepEqual(leftovers(d), []);
+  });
+  test('a rules file spelled in other letters is judged as Git reads it', async () => {
+    const d = folder({ 'a.txt': 'a', 'b.txt': 'b' });
+    git(d, 'init', '-q', '-b', 'main');
+    git(d, 'add', 'a.txt');
+    const act = () => writeFileSync(join(d, '.GITIGNORE'), 'a.txt');
+    const err = await addProject(await inspectFolder(d), 'files', 'zm-baton', during(act), refused).catch((e) => e);
+    assert.ok(err instanceof Error);
+    if (existsSync(join(d, '.gitignore'))) {
+      // the folder ignores letter case, so Git reads .GITIGNORE as the rules file
+      assert.match(err.message, /\.gitignore에 적힌 것이 있다\(a\.txt\)/);
+      assert.throws(() => git(d, 'rev-parse', '--verify', '-q', 'HEAD'));
+      assert.equal(git(d, 'diff', '--cached', '--name-only'), 'a.txt');
+    } else {
+      assert.match(err.message, /그대로 있다/);
+      assert.equal(git(d, 'ls-tree', '-r', '--name-only', 'HEAD'), ['.GITIGNORE', 'a.txt', 'b.txt'].join(String.fromCharCode(10)));
+    }
     assert.deepEqual(leftovers(d), []);
   });
   test('the temp folder is not used: missing, or inside the project, the commit holds only the project', async () => {
