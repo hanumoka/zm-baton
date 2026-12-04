@@ -651,3 +651,26 @@ Windows에서 Git이 제외하는 파일을 앱이 첫 커밋에 넣는 경우�
 - **소유자 호출 조건 1·4 해당.** 조건 1의 파일은 `apps/desktop/src/main.ts`, `.github/workflows/ci.yml`이다. 조건 4는 `apps/desktop/src/project.ts`, `apps/agent/internal/session/git.go`, `apps/agent/cmd/zm-baton/handoff.go`, `docs/hardening-backlog.md`의 31·33·35번 분류 이견이다. 전달받은 결정은 세 항목을 이번 PR에서 고치는 것이며 조건 1 결정과 함께 병합 전 PR 댓글로 남길 예정이다. 로컬 원격 추적 브랜치는 검토 커밋과 일치했다. `gh pr view 63 -R hanumoka/zm-baton`은 프록시 연결 거부로 원격 PR 본문·최신 커밋·CI·결정 댓글을 확인하지 못했다. 소유자 호출 근거는 **확인 못 함**이다. 조건 2·3·5에 해당하는 근거는 없다.
 
 **최종 판정 — 병합 막음**
+
+## 20차 검토 — 48e4cd2
+
+19차 43번은 앱이 시작하는 ADE에서 해소됐다. 등록 직후 시작과 서버 변경 뒤 재시작 모두 같은 환경으로 ADE를 띄운다. 이번 변경의 영향 범위에서 남은 병합 막음 지적은 없다.
+
+- 검토자 · Codex CLI 0.173.0 / GPT-6 / 독립 검토자 / 세션 `01a23fa3-0342-7143-b364-aced9303b315` (`CODEX_THREAD_ID`). 검토 커밋의 공동 작성 표시는 Claude Opus 5.5이며 이번 Codex 세션은 구현 후 검토만 맡았다. 작성 세션 번호는 확인하지 못했다.
+- 적용 기준 · `AGENTS.md`, zm-baton 검토 기준 v0.5. PR #63의 기준 커밋은 `3dcba26f89bbd3cff1cffeb7cf3a413872a50a35`, 검토 커밋은 `48e4cd2eb4d389472fc38ba1443adacedec11d8a`다. 1~19차 기록과 `git diff a645654..HEAD`를 대조하고 폴더 준비·CLI 등록부터 ADE 시작·재시작, 작업 트리 조회, 터미널 환경 상속까지 추적했다. `afca6f4..HEAD`의 에이전트 코드에는 변경이 없다.
+
+### 이전 지적의 처리
+
+| 번호 | 20차 판단 · 확신 | 근거 |
+|---|---|---|
+| 43 | 해소 · 높음 | `main.ts`가 만드는 `AdeKeeper`에는 별도 실행 함수를 주지 않는다. 등록 뒤의 `ensure`와 서버 변경 뒤의 `retarget`은 모두 `start`에서 기본값 `spawnAde`로 이어진다. 두 저장소 A·B를 두고 A에서 B의 `GIT_DIR`·`GIT_WORK_TREE`를 상속한 실제 Git을 호출하자 B의 작업 트리 목록이 나왔다. `spawnAde`가 자식 생성에 넘기는 옵션을 대역으로 받아 확인한 결과, 설치된 Git의 `rev-parse --local-env-vars` 15개가 모두 빠지고 PATH를 포함한 나머지 환경의 값은 보존됐다. 같은 제거 목록을 적용해 A에서 실제 Git을 호출하자 결과가 A의 원래 목록과 일치했다. Go의 `ListWorktrees`는 등록된 루트에서 이 환경을 상속해 Git을 실행하고 등록 키를 붙인다. |
+| 42 및 31·33·35 | 기존 수정 유지 · 높음(코드 경로) | 폴더 준비와 `repo add --top`의 `run`도 같은 필터를 쓴다. 앱이 준비한 임시 인덱스는 필터 적용 뒤 명시적으로 전달한다. Git 폴더 고정, 커밋할 트리의 제외 규칙 검사, CLI의 고정한 Git 폴더에서 저장소 키를 얻는 경로에는 이번 변경이 없다. |
+
+### 검증 범위와 소유자 호출
+
+- 검토자 실행 · Windows, Git 2.53.0.windows.2, Node.js v24.16.0, TypeScript 7.0.2. `git diff --check a645654..HEAD`, `git diff --check origin/main..HEAD`, 데스크톱·웹 각각의 `tsc -p … --noEmit` 통과. 기존 데스크톱 빌드에서 `node --test --test-isolation=none --test-reporter=spec apps/desktop/test/ade.test.mjs`는 19건 통과·1건 실패였다. 새 회귀 시험은 자식 생성 시 샌드박스의 `spawn EPERM`으로 중단됐다. 위 A·B 대조는 자식 생성 옵션과 실제 Git 출력을 각각 검사했다. ADE HTTP 응답과 실제 터미널은 독립 실행하지 않았다.
+- 작성자 보고 · 데스크톱 단위 시험은 Windows에서 96건 통과·1건 건너뜀, Linux `node:24`에서 97건씩 2회 통과했다. 타입 검사와 현재 앱·`afca6f4` CLI의 종단 간 20단계도 통과했다. 검토자는 전체 단위 시험, 종단 간 시험, 이전 커밋의 회귀 시험 실패를 재실행하지 않았다.
+- 고도화 후보 · H-115~H-119 유지. H-120~H-122는 소유자가 이번 PR에서 고치기로 한 항목이다. H-123은 터미널에서 직접 시작한 ADE와 세션 훅의 Git 환경 상속으로 열려 있다. 앱이 이미 실행 중인 ADE를 재사용하면 그 ADE의 시작 환경이 그대로 적용된다.
+- **소유자 호출 조건 1·4 해당.** 조건 1은 `apps/desktop/src/main.ts`와 `.github/workflows/ci.yml`이다. 조건 4는 `apps/desktop/src/project.ts`, `apps/agent/internal/session/git.go`, `apps/agent/cmd/zm-baton/handoff.go`, `docs/hardening-backlog.md`의 31·33·35번 분류 이견이다. 소유자는 2026-12-04에 세 항목을 이번 PR에서 고치기로 결정했다. 조건 1·4의 결정은 병합 전에 PR 댓글로 남길 예정이다. 로컬 원격 추적 브랜치는 검토 커밋과 일치했다. `gh pr view 63 -R hanumoka/zm-baton`은 프록시 연결 거부로 원격 PR과 CI를 읽지 못했다. 소유자 호출 근거는 **확인 못 함**이다. 조건 2·3·5에 해당하는 근거는 없다.
+
+**최종 판정 — 병합 가능**
