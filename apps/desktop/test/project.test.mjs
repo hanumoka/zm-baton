@@ -122,10 +122,10 @@ describe('refuseRepoName', () => {
 });
 
 describe('refuseRepoName and the worktree folder beside', () => {
-  test('on Linux and macOS the worktree folder beside must fit in 255 bytes', () => {
+  test('on Linux the worktree folder beside must fit in 255 bytes; macOS and Windows count characters', () => {
     const long = '가'.repeat(81); // 243 bytes, 257 with -zm-baton-runs
     assert.match(refuseRepoName(long, 'linux'), /작업 트리 폴더/);
-    assert.match(refuseRepoName(long, 'darwin'), /작업 트리 폴더/);
+    assert.equal(refuseRepoName(long, 'darwin'), null);
     assert.equal(refuseRepoName(long, 'win32'), null);
     assert.equal(refuseRepoName('가'.repeat(80), 'linux'), null);
   });
@@ -377,6 +377,35 @@ describe('addProject', () => {
     await assert.rejects(addProject(await inspectFolder(d), 'files', 'zm-baton', run, late), /그대로 두었다/);
     assert.equal(git(d, 'rev-list', '--count', 'mine'), '2');
     assert.equal(git(d, 'show', ':a.txt'), 'staged while waiting');
+  });
+  test('a commit the person made before the app did is not called the app\'s', async () => {
+    const meanwhile = (d) => {
+      let once = true;
+      return async (file, args, opts) => {
+        if (once && args.includes('--verify')) {
+          once = false;
+          git(d, 'commit', '-q', '--allow-empty', '-m', 'mine');
+        }
+        return run(file, args, opts);
+      };
+    };
+    // a new folder: the app made the repository, the person the first commit
+    const d = folder({ 'a.txt': 'a' });
+    await assert.rejects(addProject(await inspectFolder(d), 'empty', 'zm-baton', meanwhile(d), refused), (err) => {
+      assert.match(err.message, /앱이 이번에 만든 Git 저장소는 그대로 두었다/);
+      assert.doesNotMatch(err.message, /첫 커밋/);
+      return true;
+    });
+    assert.equal(git(d, 'log', '--format=%s'), 'mine');
+    // a repository made by hand: the app made nothing
+    const e = folder();
+    git(e, 'init', '-q', '-b', 'main');
+    await assert.rejects(addProject(await inspectFolder(e), 'empty', 'zm-baton', meanwhile(e), refused), (err) => {
+      assert.match(err.message, /the server refused/);
+      assert.doesNotMatch(err.message, /그대로 두었다/);
+      return true;
+    });
+    assert.equal(git(e, 'log', '--format=%s'), 'mine');
   });
   test('a repository that had a commit gets the plain error', async () => {
     const d = folder();

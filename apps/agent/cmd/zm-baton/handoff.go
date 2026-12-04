@@ -79,7 +79,6 @@ func repoNameProblem(name string) error {
 }
 
 func repoAdd(args []string, stdout io.Writer) error {
-	added := false // the server took the repository: a worktree folder made for it stays
 	fs := flag.NewFlagSet("repo add", flag.ContinueOnError)
 	worktrees := fs.String("worktrees", "", "folder that holds each run's worktree (default: <repository folder>-zm-baton-runs beside it)")
 	if err := fs.Parse(args); err != nil {
@@ -116,9 +115,9 @@ func repoAdd(args []string, stdout io.Writer) error {
 	trees := *worktrees
 	if trees == "" {
 		runs := name + "-zm-baton-runs"
-		// Linux and macOS take a folder name of up to 255 bytes; Windows takes 255 UTF-16 units, always
-		// enough for a name the server takes.
-		if runtime.GOOS != "windows" && len(runs) > 255 {
+		// Linux file systems (ext4, XFS, Btrfs) take a folder name of up to 255 bytes. Windows (255 UTF-16
+		// units) and macOS (APFS: 255 characters) count characters: a name the server takes always fits.
+		if runtime.GOOS == "linux" && len(runs) > 255 {
 			return fmt.Errorf("the worktree folder name %q would be over 255 bytes; rename the folder, or pass --worktrees DIR", runs)
 		}
 		trees = filepath.Join(filepath.Dir(root), runs)
@@ -129,20 +128,10 @@ func repoAdd(args []string, stdout io.Writer) error {
 	if inside(trees, root) {
 		return fmt.Errorf("the worktree folder %s is inside the repository; pick a folder outside it", trees)
 	}
-	// A worktree folder this call makes goes again if the server does not take the repository. Only one it
-	// made: nothing, not even a link, was at that path before, and making it worked. os.Remove takes only
-	// an empty folder, so nothing put in it meanwhile is lost.
-	_, before := os.Lstat(trees)
+	// The worktree folder stays even if the server refuses below: removing it by its path could remove what
+	// someone put at that path meanwhile. Adding the repository again uses it.
 	if err := os.MkdirAll(trees, 0o755); err != nil {
 		return err
-	}
-	if errors.Is(before, os.ErrNotExist) {
-		made := trees
-		defer func() {
-			if !added {
-				_ = os.Remove(made)
-			}
-		}()
 	}
 	if trees, err = agent.CheckWorkdir(trees, tempDirs()); err != nil {
 		return fmt.Errorf("the worktree folder cannot be used: %w", err)
@@ -158,7 +147,6 @@ func repoAdd(args []string, stdout io.Writer) error {
 	if _, err := client.AddRepository(ctx, cfg.DeviceID, repo); err != nil {
 		return err
 	}
-	added = true
 	var replaced string
 	err = session.UpdateRepos(ctx, home, func(list []session.LocalRepo) ([]session.LocalRepo, error) {
 		out := []session.LocalRepo{}

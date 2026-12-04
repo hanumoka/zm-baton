@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hanumoka/zm-baton/apps/agent/internal/session"
@@ -68,9 +69,13 @@ func TestRepoAddRefusesANameTheServerRefuses(t *testing.T) {
 }
 
 // refusingServer answers every repository it is sent with 400, as the server does for a name it refuses.
-func refusingServer(t *testing.T) string {
+// meanwhile, if not nil, runs before it answers.
+func refusingServer(t *testing.T, meanwhile func()) string {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/devices/{id}/repositories", func(w http.ResponseWriter, r *http.Request) {
+		if meanwhile != nil {
+			meanwhile()
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		io.WriteString(w, `{"error":"name must be a folder name of 1-100 characters, not a path"}`)
@@ -80,27 +85,43 @@ func refusingServer(t *testing.T) string {
 	return srv.URL
 }
 
-// When the server refuses the repository, the worktree folder this call made beside it goes again;
-// one that was there before stays.
-func TestRepoAddTakesBackTheWorktreeFolderWhenTheServerRefuses(t *testing.T) {
-	home := loggedIn(t, refusingServer(t))
+// When the server refuses, repo add removes nothing: the worktree folder it made stays and the next add
+// uses it, and what someone put at that path while the server answered is kept.
+func TestRepoAddRemovesNothingWhenTheServerRefuses(t *testing.T) {
 	root := cliRepo(t)
 	trees := root + "-zm-baton-runs"
+	var swap atomic.Bool
+	home := loggedIn(t, refusingServer(t, func() {
+		if !swap.Load() {
+			return
+		}
+		// the person moves the empty folder away and puts a file of theirs there
+		if err := os.Rename(trees, trees+"-moved"); err != nil {
+			t.Error(err)
+		}
+		if err := os.WriteFile(trees, []byte("mine"), 0o644); err != nil {
+			t.Error(err)
+		}
+	}))
 	var out bytes.Buffer
 	if code := run([]string{"repo", "add", root}, nil, &out, &out); code == 0 {
 		t.Fatalf("repo add exited 0: %s", out.String())
 	}
-	if _, err := os.Stat(trees); !os.IsNotExist(err) {
-		t.Fatalf("the worktree folder was left: %v", err)
-	}
-	if err := os.Mkdir(trees, 0o755); err != nil {
-		t.Fatal(err)
+	if info, err := os.Stat(trees); err != nil || !info.IsDir() {
+		t.Fatalf("the worktree folder repo add made went: %v", err)
 	}
 	if code := run([]string{"repo", "add", root}, nil, &out, &out); code == 0 {
 		t.Fatalf("repo add exited 0: %s", out.String())
 	}
-	if _, err := os.Stat(trees); err != nil {
-		t.Fatalf("a worktree folder that was there before went: %v", err)
+	if err := os.Remove(trees); err != nil {
+		t.Fatal(err)
+	}
+	swap.Store(true)
+	if code := run([]string{"repo", "add", root}, nil, &out, &out); code == 0 {
+		t.Fatalf("repo add exited 0: %s", out.String())
+	}
+	if b, err := os.ReadFile(trees); err != nil || string(b) != "mine" {
+		t.Fatalf("the file put at the worktree path went or changed: %q %v", b, err)
 	}
 	if repos, _ := session.LoadRepos(home); len(repos) != 0 {
 		t.Fatalf("saved: %v", repos)
@@ -113,7 +134,7 @@ func TestRepoAddLeavesALinkAtTheWorktreePath(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symbolic links need a privilege on Windows")
 	}
-	loggedIn(t, refusingServer(t))
+	loggedIn(t, refusingServer(t, nil))
 	for _, gone := range []bool{false, true} {
 		root := cliRepo(t)
 		link := root + "-zm-baton-runs"
@@ -136,10 +157,10 @@ func TestRepoAddLeavesALinkAtTheWorktreePath(t *testing.T) {
 	}
 }
 
-// On Linux and macOS a default worktree folder name over 255 bytes is refused before anything is made.
+// On Linux a default worktree folder name over 255 bytes is refused before anything is made.
 func TestRepoAddRefusesADefaultWorktreeFolderOver255Bytes(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Windows counts a name in UTF-16 units")
+	if runtime.GOOS != "linux" {
+		t.Skip("Windows and macOS count a name in characters")
 	}
 	srv, url := newRepoServer(t)
 	loggedIn(t, url)

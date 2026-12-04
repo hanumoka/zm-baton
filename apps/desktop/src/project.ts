@@ -118,9 +118,10 @@ export function refuseRepoName(name: string, platform: NodeJS.Platform = process
   if (!name || name.length > 100 || /[\\/:]/.test(name) || edgeSpace.test(name)) {
     return `폴더 이름 「${name}」은 zm-baton 서버가 저장소 이름으로 받지 않는다. 1~100자이고, 「/」·「\\」·「:」가 없고, 앞뒤에 공백이나 제어 문자가 없어야 한다. 폴더 이름을 바꾼 뒤 다시 고른다`;
   }
-  // Linux and macOS take a folder name of up to 255 bytes (Windows: 255 UTF-16 units, always enough
-  // here): the worktree folder beside must fit too, or `repo add` fails after the first commit.
-  if (platform !== 'win32' && Buffer.byteLength(`${name}${RUNS}`, 'utf8') > 255) {
+  // Linux file systems (ext4, XFS, Btrfs) take a folder name of up to 255 bytes: the worktree folder
+  // beside must fit too, or `repo add` fails after the first commit. Windows (255 UTF-16 units) and
+  // macOS (APFS: 255 characters) count characters, and a name the server takes always fits there.
+  if (platform === 'linux' && Buffer.byteLength(`${name}${RUNS}`, 'utf8') > 255) {
     return `폴더 이름 「${name}」이 길어 그 옆에 둘 작업 트리 폴더(「${name}${RUNS}」)를 만들 수 없다. 이 PC에서는 폴더 이름을 UTF-8로 ${255 - RUNS.length}바이트까지 쓴다. 이름을 줄인 뒤 다시 고른다`;
   }
   return null;
@@ -242,7 +243,15 @@ const message = (root: string) => `chore: start ${basename(root)} with zm-baton`
  * one. `empty` leaves the index alone: files someone staged stay staged and out of the commit.
  */
 export async function prepare(f: Folder, first: FirstCommit, git: Run = run): Promise<string> {
-  if (f.hasCommit && f.root) return f.root;
+  return (await prepareMade(f, first, git)).root;
+}
+
+/** What one prepare made: the repository (`git init`) and the first commit, each only if this call made it. */
+type Made = { repo: boolean; commit: boolean };
+
+async function prepareMade(f: Folder, first: FirstCommit, git: Run): Promise<{ root: string; made: Made }> {
+  const made: Made = { repo: false, commit: false };
+  if (f.hasCommit && f.root) return { root: f.root, made };
   const at = f.root ?? f.dir;
   for (const v of ['GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT']) {
     const who = await git('git', ['-C', at, 'var', v]);
@@ -257,9 +266,10 @@ export async function prepare(f: Folder, first: FirstCommit, git: Run = run): Pr
     const init = await git('git', ['-C', f.dir, 'init', '-b', 'main']);
     if (init.code !== 0) throw new Error(`Git 저장소로 만들지 못했다: ${said(init)}`);
     root = resolve(f.dir);
+    made.repo = true;
   }
   const head = await git('git', ['-C', root, 'rev-parse', '--verify', '--quiet', 'HEAD']);
-  if (head.code === 0) return root; // someone committed meanwhile: that commit will do
+  if (head.code === 0) return { root, made }; // someone committed meanwhile: that commit will do
   let tree: Ran;
   if (first === 'files') {
     const add = await git('git', ['-C', root, 'add', '-A']);
@@ -276,7 +286,8 @@ export async function prepare(f: Folder, first: FirstCommit, git: Run = run): Pr
   // The old value "" makes this fail if the branch got a commit meanwhile instead of replacing it.
   const set = await git('git', ['-C', root, 'update-ref', name, commit.stdout.trim(), '']);
   if (set.code !== 0) throw new Error(`첫 커밋을 브랜치에 걸지 못했다: ${said(set)}`);
-  return root;
+  made.commit = true;
+  return { root, made };
 }
 
 /**
@@ -292,13 +303,15 @@ export async function addProject(
   git: Run = run,
   exec: Run = run,
 ): Promise<{ root: string; said: string }> {
-  const root = await prepare(f, first, git);
+  const { root, made } = await prepareMade(f, first, git);
   try {
     return { root, said: await register(cli, root, exec) };
   } catch (err) {
-    if (f.hasCommit) throw err;
-    const kept = f.root ? '앱이 남긴 첫 커밋은' : '앱이 만든 Git 저장소와 첫 커밋은';
-    throw new Error(`${(err as Error).message}\n\n${kept} 그대로 두었다. 원인을 고친 뒤 같은 폴더를 다시 더하면 등록만 한다`);
+    // Only what this call made is named: a commit the person made meanwhile is theirs.
+    const kept =
+      made.repo && made.commit ? 'Git 저장소와 첫 커밋은' : made.commit ? '첫 커밋은' : made.repo ? 'Git 저장소는' : '';
+    if (!kept) throw err;
+    throw new Error(`${(err as Error).message}\n\n앱이 이번에 만든 ${kept} 그대로 두었다. 원인을 고친 뒤 같은 폴더를 다시 더하면 등록만 한다`);
   }
 }
 
