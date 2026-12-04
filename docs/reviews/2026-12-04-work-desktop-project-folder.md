@@ -194,3 +194,34 @@
 - **소유자 호출 조건 1 해당.** `apps/desktop/src/main.ts`와 `.github/workflows/ci.yml`이 해당한다. 조건 2·3은 해당하지 않고 조건 4·5의 이견이나 면제 요청은 접수되지 않았다. 소유자 호출 근거는 **확인 못 함**이다. 로컬 원격 추적 브랜치는 대상 커밋과 일치했다. `gh pr view 63 -R hanumoka/zm-baton`은 프록시 연결 거부로 원격 최신 커밋·PR 본문·CI·소유자 결정 댓글을 확인하지 못했다.
 
 **최종 판정 — 병합 막음**
+
+## 6차 검토 — 9f0222e
+
+5차 지적 15번은 해소됐다. ADE가 작업 트리 목록에서 받은 경로를 diff 조회까지 보존한다. 새 진입 검사에서는 Linux의 유효한 폴더 이름을 거절하는 경우가 생겨 16번으로 기록한다.
+
+- 검토자 · Codex CLI 0.173.0 / GPT-6 / 독립 검토자 / 세션 `01a23efc-0e9c-7972-b457-ce14c19e3c4f` (`CODEX_THREAD_ID`). 대상 커밋에는 Claude Opus 5.5 공동 작성 표시가 있다. 이번 Codex 세션은 구현이 끝난 뒤 검토만 맡았다. 작성 세션 번호는 제공받지 못했다.
+- 적용 기준 · `AGENTS.md`, zm-baton 검토 기준 v0.5, 웹 변경에는 `apps/web/DESIGN.md`. PR #63의 기준 커밋은 `3dcba26f89bbd3cff1cffeb7cf3a413872a50a35`, 검토 커밋은 `9f0222efca12218ecff979569e7d5f551a9d52b8`이다. `4495084..HEAD`와 전체 PR에서 이어지는 메뉴의 선택·준비·등록, CLI의 루트 판정, ADE의 작업 트리 목록·diff 조회 및 웹 새로고침 경로를 대조했다.
+
+### 이전 지적의 처리
+
+| 번호 | 결과 · 확신 | 확인한 근거 |
+|---|---|---|
+| 14 | 해소 유지 · 높음 | 메뉴가 선택 경로와 Git이 알려 준 저장소 루트에 각각 `refuseFolder`를 적용한다(`main.ts:519,526`). 거절하면 `prepare`와 `register`에 도달하지 않는다. Windows 단위 시험에서 U+00A0으로 끝나는 이름, ASCII 공백으로 시작하는 이름, 그 하위 폴더를 거절하고 중간에 공백이 있는 `my game`을 허용했다. |
+| 15 | 해소 · 높음 | 웹은 목록의 `path`를 그대로 `URLSearchParams`에 넣고, `handleDiff`는 디코딩한 `worktree_path`를 그대로 `StatusAndDiff`에 넘긴다. `ResolveRepoWorktree`는 그 경로를 실제 Git 목록과 대조한다. 새 Go 시험은 형제 저장소 두 개 중 U+00A0으로 끝나는 쪽의 README만 변경하고, 그 경로를 요청했을 때 HTTP 200과 변경 파일 `README.md` 한 개를 요구한다. 앱 밖에서 이미 등록한 저장소에도 적용되는 수정이다. |
+
+1–13번은 앞선 해소 판정을 유지한다. `diff.go`에서 선택 파일 이름과 상태 출력의 파일 이름을 다듬는 기존 처리는 이번 저장소 루트 전달 경로와 별개다.
+
+### 새로 확인한 병합 막음 지적
+
+| 번호 | 위치 | 항목 | 심각도 · 확신 | 근거와 수정 확인 기준 |
+|---|---|---|---|---|
+| 16 | `apps/desktop/src/project.ts:82` | 1·7 | 낮음 · 높음 · 병합 막음 | POSIX에서 `/srv/alpha\ beta`의 마지막 구성요소는 `alpha\ beta` 하나이고 양끝은 글자다. 새 검사는 모든 OS에서 역슬래시도 구분자로 사용해 ` beta`를 별도 폴더로 보고 등록을 거절한다. Windows의 Node에서 `path.posix.basename`으로 이름을 확인하고 실경로 조회 결과만 위 문자열로 고정해 빌드된 `refuseFolder`의 거절을 재현했다. Linux 파일시스템에서 직접 실행한 결과는 아니다. 메뉴가 정상 폴더를 선택 단계에서 매번 거절하므로 기능 결함으로 분류한다. 실경로를 호스트의 `path.sep`로 나누고, Linux에서 이 이름의 실제 폴더는 허용하며 실제 구성요소 양끝의 공백은 계속 거절하는지 확인하면 된다. |
+
+### 검증 범위와 소유자 호출
+
+- 검토자 실행 · Windows, Git 2.53.0.windows.2, Node.js v24.16.0, 데스크톱 TypeScript 7.0.2. `git diff --check 4495084..HEAD`, `git diff --check origin/main..HEAD`, 웹·데스크톱 `tsc -p … --noEmit`, 데스크톱 임시 빌드가 통과했다. `refuseFolder` 시험 5건이 통과했다. 임시 빌드로 데스크톱 전체 `node --test --test-isolation=none`을 실행해 70건 중 50건 통과, 20건은 자식 프로세스 생성에서 `EPERM`으로 실패했다.
+- 작성자 보고 · Linux와 `GOOS=windows`의 Go vet, Linux의 `internal/ade`·`internal/session`·`cmd/zm-baton` 시험, Windows의 `internal/ade` 시험이 통과했다. 15번 회귀 시험은 종전 구현에서 실패하고 수정 뒤 양쪽 OS에서 통과했다고 보고했다. 데스크톱 시험은 Windows 70건과 Linux 70건씩 2회, 실제 앱·CLI 종단 간 시험은 앞선 절차 전부 통과로 보고했다. 검토자 환경에는 Go 명령이 없었고 WSL 접근은 거부됐다. Go·Linux·Electron 종단 간 시험, 웹 Vitest, 비공개 DEC-0281 원문은 독립 확인하지 않았다.
+- 고도화 후보 · 앞서 기록한 `apps/agent/internal/ade/lock.go`의 잠금 직후 이전 주소 표시 가능성은 유지한다(항목 4·7, 심각도 낮음, 확신 높음). 이번 수정은 주소 안내·토큰 보존 경로를 바꾸지 않았다.
+- **소유자 호출 조건 1 해당.** PR 전체에서 `apps/desktop/src/main.ts`와 `.github/workflows/ci.yml`이 해당한다. 조건 2·3은 해당하지 않고 조건 4·5의 이견이나 면제 요청은 접수되지 않았다. 소유자 호출 근거는 **확인 못 함**이다. 로컬 원격 추적 브랜치는 검토 커밋과 일치했다. `gh pr view 63 -R hanumoka/zm-baton`은 프록시 연결 거부로 끝나 원격 최신 커밋·PR 본문·CI·소유자 결정 댓글은 확인하지 못했다.
+
+**최종 판정 — 병합 막음**

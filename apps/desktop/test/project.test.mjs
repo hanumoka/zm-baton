@@ -82,6 +82,12 @@ describe('refuseFolder', () => {
     }
     assert.equal(refuseFolder(join(work, 'my game'), { home: join(base, 'nobody'), temps: [] }), null);
   });
+  test('on Linux and macOS a backslash is part of a folder name, not a separator', (t) => {
+    if (sep !== '/') return t.skip('Windows separates with a backslash');
+    const d = join(work, ['alpha', ' beta'].join(String.fromCharCode(92)));
+    mkdirSync(d, { recursive: true });
+    assert.equal(refuseFolder(d, { home: join(base, 'nobody'), temps: [] }), null);
+  });
   test('a home folder, a drive top and a temp folder are refused', () => {
     assert.match(refuseFolder(work, { home: work, temps: [] }), /사용자 폴더/);
     assert.match(refuseFolder(parse(work).root, { home: work, temps: [] }), /드라이브 맨 위/);
