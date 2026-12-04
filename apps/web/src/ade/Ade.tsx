@@ -356,7 +356,7 @@ export function Ade({ allowed, rolesLoading = false, onError, onRead }: Props) {
             <>
               <p>
                 내장 ADE는 코어 서버가 아니라 개발자 PC의 로컬 Go 에이전트(<code>127.0.0.1</code>)에서만 실행된다.
-                아래 명령을 로컬 터미널에서 실행한 뒤 안내된 토큰 파일(<code>ade-token</code>)의 값을 붙여 넣는다.
+                아래 명령을 로컬 터미널에서 실행한 뒤 안내된 토큰 파일(<code>ade-session-token</code>)의 값을 붙여 넣는다.
               </p>
               <pre className="ade-cmd-hint">zm-baton ade serve --addr 127.0.0.1:18082</pre>
             </>
@@ -382,7 +382,7 @@ export function Ade({ allowed, rolesLoading = false, onError, onRead }: Props) {
                 type="password"
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
-                placeholder="ade-token 파일의 토큰 값"
+                placeholder="ade-session-token 파일의 토큰 값"
                 autoComplete="off"
               />
             </div>

@@ -42,11 +42,14 @@ func adeCmd(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	// One ADE per config folder: an ADE of this folder on another port keeps its token file.
-	if err := ade.ClaimConfigDir(dir, ln.Addr().String()); err != nil {
+	// One ADE per config folder, held until this process ends: an ADE of this folder running on another
+	// port keeps its token file.
+	release, err := ade.LockConfigDir(dir, ln.Addr().String())
+	if err != nil {
 		_ = ln.Close()
 		return err
 	}
+	defer release()
 	token, tokenPath, err := ade.EnsureSessionToken(dir)
 	if err != nil {
 		_ = ln.Close()

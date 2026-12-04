@@ -151,6 +151,16 @@ describe('inspectFolder', () => {
     assert.equal(git(d, 'ls-tree', '-r', 'HEAD'), '');
     assert.equal(git(d, 'status', '--porcelain'), 'A  inner\n?? a.txt');
   });
+  test('a staged repository whose name holds a line break is still said', async () => {
+    const fake = async (_file, args) => ({
+      code: 0,
+      stderr: '',
+      stdout: args.includes('--stage') ? ['100644 e69de29 0\ta.txt', '160000 abc1234 0\tin\nner', ''].join('\x00') : '',
+    });
+    const problems = await notAllFiles('/p', '/p', fake);
+    assert.equal(problems.length, 1);
+    assert.ok(problems[0].includes('in\nner/'), problems[0]);
+  });
   test('a plain folder has nothing to say', async () => {
     const d = folder({ 'a.txt': 'a', 'src/b.js': 'b' });
     assert.deepEqual((await inspectFolder(d)).notAllFiles, []);

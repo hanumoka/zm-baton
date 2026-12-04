@@ -112,7 +112,8 @@ export class AdeKeeper {
 
   private token(): string {
     try {
-      return readFileSync(join(this.o.dir, 'ade-token'), 'utf8').trim();
+      // The token file of the ADE of this config folder (`ade serve`, TokenFileName).
+      return readFileSync(join(this.o.dir, 'ade-session-token'), 'utf8').trim();
     } catch {
       return '';
     }

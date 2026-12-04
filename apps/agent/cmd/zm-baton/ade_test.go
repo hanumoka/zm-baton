@@ -135,9 +135,10 @@ func TestAdeServeRefusesASecondADEOfTheSameFolder(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("ZM_BATON_HOME", dir)
 	const origin = "http://127.0.0.1:18091"
-	first, done, token := serveUntilClosed(t, dir, freeAddr(t), origin)
+	firstAddr := freeAddr(t)
+	first, done, token := serveUntilClosed(t, dir, firstAddr, origin)
 	err := adeCmd([]string{"serve", "--addr", freeAddr(t), "--allowed-origins", origin}, strings.NewReader(""), io.Discard, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "another ADE of this config folder") {
+	if err == nil || !strings.Contains(err.Error(), "another ADE of this config folder") || !strings.Contains(err.Error(), "running at "+firstAddr) {
 		t.Fatalf("second ADE of the same folder: %v", err)
 	}
 	if got, _ := os.ReadFile(filepath.Join(dir, ade.TokenFileName)); strings.TrimSpace(string(got)) != token {
@@ -151,6 +152,103 @@ func TestAdeServeRefusesASecondADEOfTheSameFolder(t *testing.T) {
 	second, done2, _ := serveUntilClosed(t, dir, freeAddr(t), origin)
 	second.Close()
 	if err := <-done2; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Two ADEs of one config folder starting at the same moment on two ports: one runs, the other stops
+// before it writes anything, and the token file is the running one's.
+func TestAdeServeTwoStartsOfOneFolderAtOnce(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("ZM_BATON_HOME", dir)
+	const origin = "http://127.0.0.1:18091"
+	addrs := []string{freeAddr(t), freeAddr(t)}
+	type started struct {
+		w    *io.PipeWriter
+		done chan error
+	}
+	runs := make([]started, 2)
+	for i, addr := range addrs {
+		r, w := io.Pipe()
+		runs[i] = started{w, make(chan error, 1)}
+		go func(addr string, r io.Reader, done chan error) {
+			done <- adeCmd([]string{"serve", "--addr", addr, "--allowed-origins", origin, "--until-stdin-closes"}, r, io.Discard, io.Discard)
+		}(addr, r, runs[i].done)
+	}
+	var refused error
+	loser := -1
+	select {
+	case refused = <-runs[0].done:
+		loser = 0
+	case refused = <-runs[1].done:
+		loser = 1
+	case <-time.After(10 * time.Second):
+		t.Fatal("neither start was refused")
+	}
+	if refused == nil || !strings.Contains(refused.Error(), "another ADE of this config folder") {
+		t.Fatalf("refused start: %v", refused)
+	}
+	winner := 1 - loser
+	tok, err := os.ReadFile(filepath.Join(dir, ade.TokenFileName))
+	for i := 0; i < 100 && len(tok) == 0; i++ {
+		time.Sleep(50 * time.Millisecond)
+		tok, err = os.ReadFile(filepath.Join(dir, ade.TokenFileName))
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, "http://"+addrs[winner]+"/api/ade/health", nil)
+	req.Header.Set("Origin", origin)
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(tok)))
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("the token file does not open the running ADE: %d", res.StatusCode)
+	}
+	runs[winner].w.Close()
+	if err := <-runs[winner].done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Two config folders run their ADEs side by side.
+func TestAdeServeTwoFoldersSideBySide(t *testing.T) {
+	const origin = "http://127.0.0.1:18091"
+	a, b := t.TempDir(), t.TempDir()
+	t.Setenv("ZM_BATON_HOME", a)
+	first, doneA, _ := serveUntilClosed(t, a, freeAddr(t), origin)
+	t.Setenv("ZM_BATON_HOME", b)
+	second, doneB, _ := serveUntilClosed(t, b, freeAddr(t), origin)
+	first.Close()
+	second.Close()
+	if err := <-doneA; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-doneB; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The token file of versions before the folder lock is left as it is: an older ADE may still use it.
+func TestAdeServeLeavesTheOlderTokenFile(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("ZM_BATON_HOME", dir)
+	older := filepath.Join(dir, "ade-token")
+	if err := os.WriteFile(older, []byte("older\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w, done, token := serveUntilClosed(t, dir, freeAddr(t), "http://127.0.0.1:18091")
+	if got, _ := os.ReadFile(older); string(got) != "older\n" {
+		t.Fatalf("the older token file was changed: %q", got)
+	}
+	if token == "older" {
+		t.Fatal("the new ADE took the older token")
+	}
+	w.Close()
+	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
 }

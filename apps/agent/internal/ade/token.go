@@ -17,10 +17,13 @@ import (
 	"strings"
 )
 
-const TokenFileName = "ade-token"
+// TokenFileName holds the running ADE's session token. Versions before the config folder lock wrote
+// "ade-token"; this name is new so that an older ADE still running keeps its file (zm-docs DEC-0281).
+const TokenFileName = "ade-session-token"
 
 // EnsureSessionToken generates a fresh 32-byte random hex session token and writes it atomically
-// to <dir>/ade-token with owner-only permissions (0600 on Unix, current-user ACL on Windows).
+// to <dir>/ade-session-token with owner-only permissions (0600 on Unix, current-user ACL on Windows).
+// Call it only while holding LockConfigDir: the folder has one token file for one ADE.
 func EnsureSessionToken(dir string) (token string, tokenPath string, err error) {
 	if strings.TrimSpace(dir) == "" {
 		return "", "", errors.New("ade config dir is required")

@@ -25,8 +25,10 @@ export const run: Run = (file, args, opts = {}) =>
       },
     );
     // Nothing waits on a person typing: stdin gets the input, if any, and ends. A program that ends
-    // before reading it closes the pipe (EPIPE): that is no failure of its own, its exit code says.
-    child.stdin?.on('error', () => undefined);
+    // before reading it closes the pipe (EPIPE; EOF on Windows): its exit code says how it went.
+    child.stdin?.on('error', (err: NodeJS.ErrnoException) => {
+      if (err.code !== 'EPIPE' && err.code !== 'EOF') fail(err);
+    });
     child.stdin?.end(opts.input ?? '');
   });
 
@@ -132,8 +134,9 @@ export async function notAllFiles(dir: string, root: string | null, git: Run = r
       const stage = await git('git', [...at, 'ls-files', '--stage', '-z']);
       if (stage.code !== 0) throw new Error(`Git이 스테이징한 파일을 읽지 못했다: ${said(stage)}`);
       for (const e of names(stage.stdout)) {
-        const m = /^160000 [0-9a-f]+ \d+\t(.+)$/.exec(e);
-        if (m) nested.push(`${m[1]}/`);
+        // "<mode> <object> <stage>\t<path>": the path is everything after the first tab, line breaks too.
+        const tab = e.indexOf('\t');
+        if (tab > 0 && e.slice(0, tab).startsWith('160000 ')) nested.push(`${e.slice(tab + 1)}/`);
       }
     }
     const problems: string[] = [];

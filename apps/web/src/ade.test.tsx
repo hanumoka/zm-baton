@@ -57,7 +57,7 @@ describe('embedded ADE role gate (DEC-0093 §3)', () => {
     const html = renderToStaticMarkup(<Ade allowed={true} />);
     expect(html).toContain('로컬 Go 에이전트에 연결한다');
     expect(html).toContain('zm-baton ade serve --addr 127.0.0.1:18082');
-    expect(html).toContain('ade-token');
+    expect(html).toContain('ade-session-token');
   });
 });
 

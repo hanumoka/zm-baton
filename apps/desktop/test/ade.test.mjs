@@ -31,7 +31,7 @@ function pc({ up = null, fileToken = null, dies = null, ends = 'closes' } = {}) 
   const dir = mkdtempSync(join(tmpdir(), 'zmb-ade-'));
   dirs.push(dir);
   const s = { up, spawned: [], closed: [], seen: [], dies, gate: null };
-  const writeToken = (t) => writeFileSync(join(dir, 'ade-token'), `${t}\n`);
+  const writeToken = (t) => writeFileSync(join(dir, 'ade-session-token'), `${t}\n`);
   if (fileToken) writeToken(fileToken);
   const fetch = async (url, init) => {
     assert.equal(url, 'http://127.0.0.1:18082/api/ade/health');
