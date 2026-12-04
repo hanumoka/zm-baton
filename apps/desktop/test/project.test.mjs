@@ -1,7 +1,7 @@
 // 「프로젝트 폴더 더하기…」 without Electron (zm-docs DEC-0281): real Git in temporary folders, a fake zm-baton command.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, parse, sep, win32 } from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -428,6 +428,26 @@ describe('addProject', () => {
     assert.equal(git(d, 'symbolic-ref', 'HEAD'), 'refs/heads/mine');
     assert.throws(() => git(d, 'rev-parse', '--verify', '-q', 'HEAD'));
   });
+  test('a .git moved away while the app works never sends a Git call to the repository above', async () => {
+    for (const [first, at] of [['files', '--git-path'], ['empty', '--verify'], ['files', 'write-tree']]) {
+      const parent = folder({ 'outside.txt': 'o', 'picked/local.txt': 'l' });
+      git(parent, 'init', '-q', '-b', 'main');
+      const picked = join(parent, 'picked');
+      git(picked, 'init', '-q', '-b', 'main');
+      const f = await inspectFolder(picked);
+      let once = true;
+      const move = async (file, args, opts) => {
+        if (once && args.includes(at)) {
+          once = false;
+          renameSync(join(picked, '.git'), join(folder(), 'kept-away'));
+        }
+        return run(file, args, opts);
+      };
+      await assert.rejects(addProject(f, first, 'zm-baton', move, refused));
+      assert.throws(() => git(parent, 'rev-parse', '--verify', '-q', 'HEAD'), `${first} at ${at}: the repository above got a commit`);
+      assert.deepEqual(readdirSync(join(parent, '.git')).filter((n) => n.startsWith('index')), [], `${first} at ${at}: the index above changed`);
+    }
+  });
   test('a repository that had a commit gets the plain error', async () => {
     const d = folder();
     git(d, 'init', '-q', '-b', 'main');
@@ -516,6 +536,54 @@ describe('「파일을 모두 넣어」 under Git\'s index lock', () => {
     await assert.rejects(addProject(await inspectFolder(d), 'files', 'zm-baton', blocked, refused), /첫 커밋은 만들었지만 스테이징을 그 커밋에 맞추지 못했다.*git reset/s);
     assert.equal(git(d, 'ls-tree', '-r', '--name-only', 'HEAD'), 'b.txt');
     assert.deepEqual(leftovers(d), []); // no index.lock left to block Git
+  });
+  test('a .gitignore changed back before the check is judged by the rules the commit holds', async () => {
+    const d = folder({ 'local.txt': 'l', 'b.txt': 'b' });
+    git(d, 'init', '-q', '-b', 'main');
+    git(d, 'add', 'local.txt');
+    let step = 0;
+    const flip = async (file, args, opts) => {
+      if (step === 0 && args.includes('add')) {
+        step = 1;
+        writeFileSync(join(d, '.gitignore'), 'local.txt'); // in before the app adds
+      }
+      const r = await run(file, args, opts);
+      if (step === 1 && args.includes('write-tree')) {
+        step = 2;
+        writeFileSync(join(d, '.gitignore'), ''); // out again before the app checks
+      }
+      return r;
+    };
+    await assert.rejects(addProject(await inspectFolder(d), 'files', 'zm-baton', flip, refused), /\.gitignore에 적힌 것이 있다\(local\.txt\)/);
+    assert.throws(() => git(d, 'rev-parse', '--verify', '-q', 'HEAD'));
+    assert.equal(git(d, 'diff', '--cached', '--name-only'), 'local.txt');
+    assert.deepEqual(leftovers(d), []);
+  });
+  test('the temp folder is not used: missing, or inside the project, the commit holds only the project', async () => {
+    const keep = { TEMP: process.env.TEMP, TMP: process.env.TMP, TMPDIR: process.env.TMPDIR };
+    const set = (v) => {
+      for (const k of Object.keys(keep)) process.env[k] = v;
+    };
+    try {
+      const d = folder({ 'b.txt': 'b' });
+      git(d, 'init', '-q', '-b', 'main');
+      set(join(d, 'no-such-folder'));
+      await assert.rejects(addProject(await inspectFolder(d), 'files', 'zm-baton', run, refused), /그대로 있다/);
+      assert.equal(git(d, 'ls-tree', '-r', '--name-only', 'HEAD'), 'b.txt');
+      assert.deepEqual(leftovers(d), []);
+      const e = folder({ 'b.txt': 'b' });
+      git(e, 'init', '-q', '-b', 'main');
+      mkdirSync(join(e, 'scratch'));
+      set(join(e, 'scratch'));
+      await assert.rejects(addProject(await inspectFolder(e), 'files', 'zm-baton', run, refused), /그대로 있다/);
+      assert.equal(git(e, 'ls-tree', '-r', '--name-only', 'HEAD'), 'b.txt');
+      assert.equal(git(e, 'status', '--porcelain'), '');
+    } finally {
+      for (const [k, v] of Object.entries(keep)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
   test('an index.lock someone holds: nothing is made and their lock is left', async () => {
     const d = folder({ 'b.txt': 'b' });

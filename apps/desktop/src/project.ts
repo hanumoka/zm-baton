@@ -241,24 +241,51 @@ function changedMeanwhile(): Error {
   );
 }
 
+/** A repository named by its top folder and its own Git folder. */
+type Pin = { root: string; gitDir: string };
+
+/**
+ * The repository that contains `dir`, read in one Git call (its top folder and its Git folder together),
+ * or null when there is none.
+ */
+async function locate(dir: string, git: Run): Promise<Pin | null> {
+  const r = await git('git', ['-C', dir, 'rev-parse', '--show-toplevel', '--absolute-git-dir']);
+  if (r.code !== 0) {
+    if (/not a git repository/i.test(r.stderr)) return null;
+    throw new Error(`Git이 이 폴더를 읽지 못했다: ${said(r)}`);
+  }
+  const lines = r.stdout.split('\n');
+  if (lines.length !== 3 || lines[2] !== '' || !lines[0] || !lines[1]) {
+    throw new Error('Git이 알려 준 저장소 경로에 줄바꿈이 있어 이 폴더를 다룰 수 없다');
+  }
+  return { root: resolve(lines[0]), gitDir: resolve(lines[1]) };
+}
+
+/**
+ * Git options that name the repository outright. Git then never looks for one: if its Git folder is
+ * moved meanwhile, the call fails instead of finding another repository above.
+ */
+const pinned = (p: Pin, at = p.root) => ['-C', at, `--git-dir=${p.gitDir}`, `--work-tree=${at}`];
+
 /**
  * Makes `f` a repository with a commit, as plan() said. Returns the repository's top folder.
  *
  * The person may change the folder while the app asks, or while it works. So:
- * 1. Before changing anything the folder is read again; when its repository is not the one asked about
- *    (one appeared, or the folder is now inside another), nothing is changed. A commit that appeared in
- *    it meanwhile is used as the first commit.
+ * 1. Before changing anything the folder is read again, its top folder and Git folder in one Git call;
+ *    when its repository is not the one asked about (one appeared, or the folder is now inside
+ *    another), nothing is changed.
  * 2. Who commits (Git's name and mail) is checked, and for `files`, what notAllFiles() names.
  * 3. A new repository: the app makes `.git` itself with one mkdir that fails if anything is there, and
  *    `git init` fills it.
- * 4. `files`: see filesTree(). `empty`: an empty tree; the index is not touched.
- * 5. The commit is set on the branch only if the branch still has none.
+ * 4. From here every Git call names that Git folder (pinned()). A commit that appeared meanwhile is
+ *    used as the first commit.
+ * 5. `files`: see filesTree(). `empty`: an empty tree; the index is not touched.
+ * 6. The commit is set on the branch only if the branch still has none.
  */
 export async function prepare(f: Folder, first: FirstCommit, git: Run = run): Promise<string> {
   if (f.hasCommit && f.root) return f.root;
-  const now = await inspectFolder(f.dir, git);
-  if (now.root !== f.root) throw changedMeanwhile();
-  if (now.root && now.hasCommit) return now.root;
+  const now = await locate(f.dir, git);
+  if ((now?.root ?? null) !== f.root) throw changedMeanwhile();
   const at = f.root ?? f.dir;
   for (const v of ['GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT']) {
     const who = await git('git', ['-C', at, 'var', v]);
@@ -268,8 +295,8 @@ export async function prepare(f: Folder, first: FirstCommit, git: Run = run): Pr
     const problems = await notAllFiles(f.dir, f.root, git);
     if (problems.length) throw new Error(`파일을 모두 넣지 않았다. ${problems.join(' ')}. 빈 첫 커밋을 고르거나 직접 커밋한다`);
   }
-  let root = f.root;
-  if (!root) {
+  let pin = now;
+  if (!pin) {
     const dotGit = join(f.dir, '.git');
     try {
       mkdirSync(dotGit);
@@ -286,106 +313,138 @@ export async function prepare(f: Folder, first: FirstCommit, git: Run = run): Pr
       }
       throw new Error(`Git 저장소로 만들지 못했다: ${said(init)}`);
     }
-    root = resolve(f.dir);
+    pin = { root: resolve(f.dir), gitDir: resolve(dotGit) };
   }
-  const head = await git('git', ['-C', root, 'rev-parse', '--verify', '--quiet', 'HEAD']);
-  if (head.code === 0) return root; // someone committed meanwhile: that commit will do
+  const head = await git('git', [...pinned(pin), 'rev-parse', '--verify', '--quiet', 'HEAD']);
+  if (head.code === 0) return pin.root; // someone committed meanwhile: that commit will do
   if (first === 'files') {
-    await filesTree(root, git, (tree) => firstCommit(root as string, tree, git));
+    await filesTree(pin, git);
   } else {
-    const tree = await git('git', ['-C', root, 'mktree'], { input: '' });
+    const tree = await git('git', [...pinned(pin), 'mktree'], { input: '' });
     if (tree.code !== 0) throw commitProblem(tree);
-    await firstCommit(root, tree.stdout.trim(), git);
+    await firstCommit(pin, tree.stdout.trim(), git);
   }
-  return root;
+  return pin.root;
 }
 
 /** Makes the first commit of `tree` and sets it on the branch, only if the branch still has none. */
-async function firstCommit(root: string, tree: string, git: Run): Promise<void> {
-  const commit = await git('git', ['-C', root, 'commit-tree', tree, '-m', message(root)]);
+async function firstCommit(pin: Pin, tree: string, git: Run): Promise<void> {
+  const commit = await git('git', [...pinned(pin), 'commit-tree', tree, '-m', message(pin.root)]);
   if (commit.code !== 0) throw commitProblem(commit);
-  const ref = await git('git', ['-C', root, 'symbolic-ref', '-q', 'HEAD']);
+  const ref = await git('git', [...pinned(pin), 'symbolic-ref', '-q', 'HEAD']);
   const name = ref.code === 0 && printed(ref.stdout) ? printed(ref.stdout) : 'refs/heads/main';
   // The old value "" makes this fail if the branch got a commit meanwhile instead of replacing it.
-  const set = await git('git', ['-C', root, 'update-ref', name, commit.stdout.trim(), '']);
+  const set = await git('git', [...pinned(pin), 'update-ref', name, commit.stdout.trim(), '']);
   if (set.code !== 0) throw new Error(`첫 커밋을 브랜치에 걸지 못했다: ${said(set)}`);
 }
 
 /**
  * 「파일을 모두 넣어」 without a moment in which the person's staging can be lost or slip into the commit:
- * 1. The app takes Git's own lock on the index (`index.lock`, made only if it is not there). While the
- *    app holds it, every Git command that would change the index waits or fails, as with any Git command.
- * 2. It copies the index into a folder of its own in the temp folder (never a path in `.git` someone may
- *    use) and runs `git add -A` and `git write-tree` on the copy.
- * 3. It checks the tree it would commit: no repository inside (mode 160000), nothing .gitignore names.
- *    If there is, it stops: no commit, the index as it was.
- * 4. `commit` makes the first commit of that tree.
- * 5. The copy becomes the index the way Git does it: written into `index.lock`, which is renamed over
+ * 1. The app makes a folder of its own inside the Git folder (Git never adds what is there, and it is a
+ *    new folder nobody else uses). If that fails, nothing else is done.
+ * 2. It takes Git's own lock on the index (`index.lock`, made only if it is not there). While the app
+ *    holds it, every Git command that would change the index fails, as with any Git command.
+ * 3. It copies the index into its folder and runs `git add -A` and `git write-tree` on the copy.
+ * 4. It checks the tree it would commit, by the tree's own content: no repository inside (mode 160000),
+ *    and no file that the tree's own `.gitignore` files name. If there is, it stops: no commit, the
+ *    index as it was.
+ * 5. It makes the first commit of that tree.
+ * 6. The copy becomes the index the way Git does it: written into `index.lock`, which is renamed over
  *    `index`. When anything fails, the lock goes and the index is as it was; if that is after the commit,
  *    the message says the commit is there and how to bring the staging in line (`git reset`).
  */
-async function filesTree(root: string, git: Run, commit: (tree: string) => Promise<void>): Promise<void> {
-  const where = await git('git', ['-C', root, 'rev-parse', '--git-path', 'index']);
+async function filesTree(pin: Pin, git: Run): Promise<void> {
+  const where = await git('git', [...pinned(pin), 'rev-parse', '--git-path', 'index']);
   if (where.code !== 0) throw new Error(`Git의 스테이징 파일을 찾지 못했다: ${said(where)}`);
-  const index = resolve(root, printed(where.stdout));
+  const index = resolve(pin.root, printed(where.stdout));
   const lock = `${index}.lock`;
-  let fd: number;
+  let scratch: string;
   try {
-    fd = openSync(lock, 'wx');
+    scratch = mkdtempSync(join(pin.gitDir, 'zm-baton-'));
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new Error(`Git이 이 저장소에서 다른 일을 하고 있다(${lock}이 있다). 그 일이 끝난 뒤 다시 더한다`);
-    }
-    throw new Error(`Git의 스테이징 파일을 잠그지 못했다: ${(err as Error).message}`);
+    throw new Error(`Git 폴더 안에 작업 폴더를 만들지 못했다: ${(err as Error).message}`);
   }
-  let held = true; // the app's index.lock is still there
-  let open = true; // and its handle
-  const scratch = mkdtempSync(join(tmpdir(), 'zm-baton-index-'));
-  const copy = join(scratch, 'index');
   try {
-    if (existsSync(index)) copyFileSync(index, copy);
-    const env = { GIT_INDEX_FILE: copy };
-    const add = await git('git', ['-C', root, 'add', '-A'], { env });
-    if (add.code !== 0) throw new Error(`파일을 커밋에 넣지 못했다: ${said(add)}`);
-    const tree = await git('git', ['-C', root, 'write-tree'], { env });
-    if (tree.code !== 0) throw commitProblem(tree);
-    const problems = await treeProblems(root, tree.stdout.trim(), git);
-    if (problems.length) throw new Error(`파일을 모두 넣지 않았다. ${problems.join(' ')}. 빈 첫 커밋을 고르거나 직접 커밋한다`);
-    await commit(tree.stdout.trim());
+    let fd: number;
     try {
-      writeFileSync(fd, readFileSync(copy));
-      closeSync(fd);
-      open = false;
-      renameSync(lock, index);
-      held = false;
+      fd = openSync(lock, 'wx');
     } catch (err) {
-      throw new Error(
-        `첫 커밋은 만들었지만 스테이징을 그 커밋에 맞추지 못했다: ${(err as Error).message}. 스테이징은 앞의 상태 그대로다. 이 폴더에서 「git reset」을 하면 커밋에 맞춰진다`,
-      );
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+        throw new Error(`Git이 이 저장소에서 다른 일을 하고 있다(${lock}이 있다). 그 일이 끝난 뒤 다시 더한다`);
+      }
+      throw new Error(`Git의 스테이징 파일을 잠그지 못했다: ${(err as Error).message}`);
+    }
+    let held = true; // the app's index.lock is still there
+    let open = true; // and its handle
+    try {
+      const copy = join(scratch, 'index');
+      if (existsSync(index)) copyFileSync(index, copy);
+      const env = { GIT_INDEX_FILE: copy };
+      const add = await git('git', [...pinned(pin), 'add', '-A'], { env });
+      if (add.code !== 0) throw new Error(`파일을 커밋에 넣지 못했다: ${said(add)}`);
+      const tree = await git('git', [...pinned(pin), 'write-tree'], { env });
+      if (tree.code !== 0) throw commitProblem(tree);
+      const problems = await treeProblems(pin, scratch, tree.stdout.trim(), git);
+      if (problems.length) throw new Error(`파일을 모두 넣지 않았다. ${problems.join(' ')}. 빈 첫 커밋을 고르거나 직접 커밋한다`);
+      await firstCommit(pin, tree.stdout.trim(), git);
+      try {
+        writeFileSync(fd, readFileSync(copy));
+        closeSync(fd);
+        open = false;
+        renameSync(lock, index);
+        held = false;
+      } catch (err) {
+        throw new Error(
+          `첫 커밋은 만들었지만 스테이징을 그 커밋에 맞추지 못했다: ${(err as Error).message}. 스테이징은 앞의 상태 그대로다. 이 폴더에서 「git reset」을 하면 커밋에 맞춰진다`,
+        );
+      }
+    } finally {
+      if (open) closeSync(fd);
+      if (held) rmSync(lock, { force: true });
     }
   } finally {
-    if (open) closeSync(fd);
-    if (held) rmSync(lock, { force: true });
     rmSync(scratch, { recursive: true, force: true });
   }
 }
 
-/** What in `tree` 「파일을 모두 넣어」 does not promise: a repository inside, or a file .gitignore names. */
-async function treeProblems(root: string, tree: string, git: Run): Promise<string[]> {
-  const ls = await git('git', ['-C', root, 'ls-tree', '-r', '-z', tree]);
+/**
+ * What in `tree` 「파일을 모두 넣어」 does not promise: a repository inside, or a file that the tree's own
+ * `.gitignore` files name. The rules are taken from the tree, not from the folder, so what is checked
+ * is what would be committed: the tree's `.gitignore` files are written into a folder of the app's
+ * (inside `scratch`), and Git checks the paths there.
+ */
+async function treeProblems(pin: Pin, scratch: string, tree: string, git: Run): Promise<string[]> {
+  const ls = await git('git', [...pinned(pin), 'ls-tree', '-r', '-z', tree]);
   if (ls.code !== 0) throw new Error(`Git이 커밋할 파일 목록을 읽지 못했다: ${said(ls)}`);
   const nested: string[] = [];
   const files: string[] = [];
+  const rules: string[] = [];
   for (const e of names(ls.stdout)) {
     // "<mode> <type> <object>\t<path>": the path is everything after the first tab.
     const tab = e.indexOf('\t');
     if (tab < 0) continue;
-    (e.startsWith('160000 ') ? nested : files).push(e.slice(tab + 1));
+    const path = e.slice(tab + 1);
+    if (e.startsWith('160000 ')) {
+      nested.push(path);
+      continue;
+    }
+    files.push(path);
+    if ((path === '.gitignore' || path.endsWith('/.gitignore')) && !e.startsWith('120000 ')) rules.push(path);
   }
   const problems: string[] = [];
   if (nested.length) problems.push(`안에 Git 저장소가 있다(${some(nested.map((n) => `${n}/`))}). 그 파일은 커밋에 들어가지 않고 그 저장소의 커밋 번호만 들어간다`);
   if (files.length) {
-    const ignored = await git('git', ['-C', root, 'check-ignore', '--no-index', '-z', '--stdin'], { input: `${files.join('\0')}\0` });
+    const wt = join(scratch, 'rules');
+    mkdirSync(wt);
+    const at = pinned(pin, wt);
+    const env = { GIT_INDEX_FILE: join(scratch, 'rules-index') };
+    if (rules.length) {
+      const read = await git('git', [...at, 'read-tree', tree], { env });
+      if (read.code !== 0) throw new Error(`Git이 커밋할 .gitignore를 읽지 못했다: ${said(read)}`);
+      const out = await git('git', [...at, 'checkout-index', '-z', '--stdin'], { env, input: `${rules.join('\0')}\0` });
+      if (out.code !== 0) throw new Error(`Git이 커밋할 .gitignore를 꺼내지 못했다: ${said(out)}`);
+    }
+    const ignored = await git('git', [...at, 'check-ignore', '--no-index', '-z', '--stdin'], { input: `${files.join('\0')}\0` });
     if (ignored.code === 0) problems.push(`커밋할 파일 중 .gitignore에 적힌 것이 있다(${some(names(ignored.stdout))})`);
     else if (ignored.code !== 1) throw new Error(`Git이 .gitignore를 읽지 못했다: ${said(ignored)}`);
   }
