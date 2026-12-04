@@ -5,12 +5,18 @@
 // On a first start it opens 「서버 연결」, where a person types the server address. Once they sign in
 // on the server's own sign-in screen, the app connects this PC as their device: the device token
 // goes into the config.json the zm-baton command and hooks read. ZM_BATON_SERVER_URL skips the setup.
+//
+// 「프로젝트 폴더 더하기…」 makes a folder a Git repository with a first commit and registers it with
+// the zm-baton command; the development workspace screen gets this PC's ADE from the app, which starts
+// it if need be (zm-docs DEC-0281).
 import { app, BrowserWindow, dialog, ipcMain, Menu, session, type Session } from 'electron';
 import { createHash } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
+import { AdeKeeper, adeAddr, DEFAULT_ADE_ADDR } from './ade.js';
 import { configDir, connectDevice, normalizeServer, osName, probeServer, readDeviceConfig, readSignIn, readSettings, saveSettings } from './connect.js';
+import { findCli, inspectFolder, plan, prepare, refuseFolder, register, type FirstCommit } from './project.js';
 
 const DEFAULT_SERVER = 'http://127.0.0.1:18081';
 let serverUrl = new URL(process.env.ZM_BATON_SERVER_URL ?? `${DEFAULT_SERVER}/`);
@@ -30,12 +36,22 @@ const webPreferences = {
   webSecurity: true,
 } as const;
 
-// Added to the server's responses; any policy the server sends itself still applies too.
+/** Where the development workspace's ADE listens; ZM_BATON_ADE_ADDR is for tests and must be 127.0.0.1:<port>. */
+const ADE_ADDR = (() => {
+  try {
+    return adeAddr();
+  } catch {
+    return DEFAULT_ADE_ADDR;
+  }
+})();
+
+// Added to the server's responses; any policy the server sends itself still applies too. The page may
+// reach its server and this PC's ADE, nothing else.
 const csp = [
   "default-src 'self'",
   "script-src 'self'",
   "style-src 'self'",
-  "connect-src 'self'",
+  `connect-src 'self' http://${ADE_ADDR} ws://${ADE_ADDR}`,
   "img-src 'self' data:",
   "frame-src 'none'",
   "child-src 'none'",
@@ -264,6 +280,8 @@ function suggestion(): string {
 }
 
 let mainWin: BrowserWindow | null = null;
+/** Each server window's server, fixed when the window is made. */
+const windowOrigins = new WeakMap<BrowserWindow, string>();
 
 /**
  * Opens the server's window at `start` (the server's root unless ZM_BATON_SERVER_URL named a page). It
@@ -274,8 +292,14 @@ function openServerWindow(origin: string, start = `${origin}/`) {
   serverUrl = new URL(start);
   const before = mainWin;
   // A copy: Electron writes into the object it is given.
-  const win = new BrowserWindow({ width: 1200, height: 800, title: 'zm-baton', webPreferences: { ...webPreferences, session: sessionFor(origin) } });
+  const win = new BrowserWindow({
+    width: 1200,
+    height: 800,
+    title: 'zm-baton',
+    webPreferences: { ...webPreferences, session: sessionFor(origin), preload: join(__dirname, 'server-preload.js') },
+  });
   mainWin = win;
+  windowOrigins.set(win, origin);
   guardWindow(win, origin);
   setMenu();
   const device = new DeviceWatch(win, origin);
@@ -409,12 +433,140 @@ class DeviceWatch {
   }
 }
 
+// ------------------------------------------------------------------ project folders and ADE
+
+const problem = (err: unknown) => {
+  const e = err as NodeJS.ErrnoException;
+  if (e?.code === 'ENOENT') return `실행할 프로그램을 찾지 못했다(${e.path ?? 'git'}). Git과 zm-baton 명령이 이 PC에 설치되어 있는지 확인한다`;
+  return err instanceof Error ? err.message : String(err);
+};
+
+/** A note, not a question: a box of its own, so it never locks the app window (see DeviceWatch.tell). */
+function note(type: 'info' | 'warning', message: string, detail: string) {
+  void dialog.showMessageBox({ type, title: 'zm-baton', message, detail });
+}
+
+let keeper: AdeKeeper | null = null;
+function ade(): AdeKeeper {
+  keeper ??= new AdeKeeper({ dir: dir(), addr: ADE_ADDR, cli: () => findCli() });
+  return keeper;
+}
+
+/**
+ * The development workspace screen asks for this PC's ADE. Only the main frame of the app's window on
+ * its own server is answered, and only while that window is the app's window; the answer is the ADE's
+ * address and token, or what went wrong.
+ */
+function handleServerRequests() {
+  ipcMain.handle('zm-baton:ade', async (e) => {
+    const win = mainWin;
+    if (!win || win.isDestroyed() || e.sender !== win.webContents) return null;
+    const origin = windowOrigins.get(win);
+    const frame = e.senderFrame;
+    if (!origin || !frame || frame !== e.sender.mainFrame || frame.origin !== origin) return null;
+    try {
+      const link = await ade().ensure(origin);
+      return mainWin === win && !win.isDestroyed() ? link : null;
+    } catch (err) {
+      return { problem: problem(err) };
+    }
+  });
+}
+
+let addingFolder = false;
+
+/**
+ * 「프로젝트 폴더 더하기…」: a person picks (or makes) a folder; the app says what it will do and, once
+ * they agree, makes it a repository with a first commit if need be and registers it (project.ts). Then it
+ * starts the ADE so the development workspace can open the new repository.
+ */
+async function addProjectFolder() {
+  const win = mainWin;
+  if (!win || win.isDestroyed()) return;
+  if (addingFolder) {
+    note('info', '앞의 프로젝트 폴더를 더하는 중이다', '그 일이 끝난 뒤 다시 고른다.');
+    return;
+  }
+  addingFolder = true;
+  try {
+    const cli = findCli();
+    if (!cli) {
+      note('warning', 'zm-baton 명령을 찾지 못했다', '저장소 등록은 이 PC의 zm-baton 명령이 한다. 설치 안내의 「zm-baton 명령 설치」대로 설치한 뒤 다시 더한다.');
+      return;
+    }
+    const pick = await dialog.showOpenDialog(win, {
+      title: '프로젝트 폴더 고르기',
+      buttonLabel: '이 폴더 쓰기',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (pick.canceled || !pick.filePaths[0] || win.isDestroyed()) return;
+    const picked = pick.filePaths[0];
+    const refused = refuseFolder(picked);
+    if (refused) {
+      note('warning', '이 폴더는 프로젝트로 더할 수 없다', refused);
+      return;
+    }
+    const folder = await inspectFolder(picked);
+    const name = basename(folder.root ?? picked);
+    const steps = (f: FirstCommit) => plan(folder, f).map((s, i) => `  ${i + 1}. ${s}`).join('\n');
+    let first: FirstCommit = 'empty';
+    if (!folder.hasCommit && folder.entries > 0) {
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'question',
+        title: 'zm-baton',
+        message: `${name} 폴더를 프로젝트로 더한다. 첫 커밋에 무엇을 넣을까?`,
+        detail: `이 폴더에는 아직 커밋이 없고 항목이 ${folder.entries}개 있다.\n\n파일을 모두 넣으면:\n${steps('files')}\n\n빈 첫 커밋이면:\n${steps('empty')}\n  파일은 그대로 남지만, 커밋하기 전까지 개발 워크스페이스의 작업 트리에는 나오지 않는다.`,
+        buttons: ['파일을 모두 넣어 첫 커밋', '빈 첫 커밋', '그만두기'],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true,
+      });
+      if (response === 2 || win.isDestroyed()) return;
+      first = response === 0 ? 'files' : 'empty';
+    } else {
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'question',
+        title: 'zm-baton',
+        message: `${name} 폴더를 프로젝트로 더한다`,
+        detail: `앱이 다음을 한다.\n${steps('empty')}`,
+        buttons: ['더하기', '그만두기'],
+        defaultId: 0,
+        cancelId: 1,
+        noLink: true,
+      });
+      if (response !== 0 || win.isDestroyed()) return;
+    }
+    const root = await prepare(folder, first);
+    const said = await register(cli, root);
+    const origin = windowOrigins.get(win);
+    let adeLine = '';
+    if (origin && mainWin === win) {
+      try {
+        await ade().ensure(origin);
+        adeLine = '개발 워크스페이스의 ADE도 켜 두었다.';
+      } catch (err) {
+        adeLine = `개발 워크스페이스의 ADE는 켜지 못했다: ${problem(err)}`;
+      }
+    }
+    note(
+      'info',
+      `${basename(root)}을(를) 프로젝트로 더했다`,
+      `${said}\n\n왼쪽 메뉴의 「개발 워크스페이스」에서 이 저장소를 고르면 Claude·Codex·셸 탭을 연다.${adeLine ? `\n${adeLine}` : ''}`,
+    );
+  } catch (err) {
+    note('warning', '프로젝트 폴더를 더하지 못했다', problem(err));
+  } finally {
+    addingFolder = false;
+  }
+}
+
 function setMenu() {
   Menu.setApplicationMenu(
     Menu.buildFromTemplate([
       {
         label: 'zm-baton',
         submenu: [
+          { label: '프로젝트 폴더 더하기…', click: () => void addProjectFolder() },
           { label: '서버 바꾸기…', click: () => void changeServer() },
           { role: 'reload', label: '새로 고침' },
           { type: 'separator' },
@@ -476,8 +628,12 @@ async function runCheck(file: string) {
 app.whenReady().then(() => {
   if (checkFile) return runCheck(checkFile);
   handleSetupRequests();
+  handleServerRequests();
   return start();
 });
+
+// An ADE this app started ends with the app, and the terminals in it too (DEC-0281 4항).
+app.on('will-quit', () => keeper?.stopNow());
 
 // A window is open at every moment of a server change (the next opens before the last closes), so no
 // windows left means the person closed the app.

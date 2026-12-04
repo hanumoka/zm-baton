@@ -19,7 +19,7 @@ const LEADS: Record<NewDraft['kind'], string> = {
   team: '팀은 프로젝트를 맡는다. 팀 공유 범위의 기록은 그 프로젝트를 맡은 팀의 사람이 본다.',
   product: '제품은 프로젝트 여럿으로 이뤄진다.',
   project: '여기서 만든 프로젝트다. zm-docs에서 가져온 프로젝트는 가져오기가 만든다.',
-  repository: '조직의 저장소다. PC가 zm-baton repo add로 더한 저장소는 저절로 여기에도 생긴다. 같은 저장소 키로 잇는다.',
+  repository: '조직의 저장소다. PC가 데스크톱 앱의 「프로젝트 폴더 더하기…」나 zm-baton repo add로 더한 저장소는 저절로 여기에도 생긴다. 같은 저장소 키로 잇는다.',
   environment: '프로젝트가 돌아가는 곳이다. 개발·검증·운영 같은 종류로 나눈다.',
 };
 

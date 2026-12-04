@@ -1,0 +1,191 @@
+// 「프로젝트 폴더 더하기…」 without Electron (zm-docs DEC-0281): real Git in temporary folders, a fake zm-baton command.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, parse } from 'node:path';
+import { after, before, describe, test } from 'node:test';
+import { findCli, inspectFolder, plan, prepare, refuseFolder, register } from '../dist/project.js';
+
+const base = mkdtempSync(join(tmpdir(), 'zmb-project-'));
+const saved = {};
+before(() => {
+  // A Git of its own: no global settings of this PC, a fixed person for commits.
+  const empty = join(base, 'gitconfig');
+  writeFileSync(empty, '');
+  for (const [k, v] of Object.entries({
+    GIT_CONFIG_GLOBAL: empty,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 'Tester',
+    GIT_AUTHOR_EMAIL: 'tester@example.invalid',
+    GIT_COMMITTER_NAME: 'Tester',
+    GIT_COMMITTER_EMAIL: 'tester@example.invalid',
+  })) {
+    saved[k] = process.env[k];
+    process.env[k] = v;
+  }
+});
+after(() => {
+  for (const [k, v] of Object.entries(saved)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  rmSync(base, { recursive: true, force: true });
+});
+
+let n = 0;
+const folder = (files = {}) => {
+  const d = join(base, `p${++n}`);
+  mkdirSync(d, { recursive: true });
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(join(d, name, '..'), { recursive: true });
+    writeFileSync(join(d, name), text);
+  }
+  return d;
+};
+const git = (d, ...args) => execFileSync('git', ['-C', d, ...args], { encoding: 'utf8' }).trim();
+
+describe('findCli', () => {
+  const has = (...paths) => (p) => paths.includes(p);
+  test('ZM_BATON_CLI wins, but only if it exists', () => {
+    assert.equal(findCli({ ZM_BATON_CLI: 'C:\\x\\zm-baton.exe', PATH: 'C:\\y' }, has('C:\\x\\zm-baton.exe', 'C:\\y\\zm-baton.exe'), 'win32'), 'C:\\x\\zm-baton.exe');
+    assert.equal(findCli({ ZM_BATON_CLI: 'C:\\x\\zm-baton.exe' }, has(), 'win32'), null);
+  });
+  test('the first on PATH, then the install folder', () => {
+    assert.equal(findCli({ PATH: 'C:\\a;C:\\b' }, has('C:\\b\\zm-baton.exe'), 'win32'), join('C:\\b', 'zm-baton.exe'));
+    assert.equal(findCli({ PATH: 'C:\\a', LOCALAPPDATA: 'C:\\L' }, has(join('C:\\L', 'zm-baton', 'bin', 'zm-baton.exe')), 'win32'), join('C:\\L', 'zm-baton', 'bin', 'zm-baton.exe'));
+    assert.equal(findCli({ PATH: 'C:\\a', LOCALAPPDATA: 'C:\\L' }, has(), 'win32'), null);
+  });
+});
+
+describe('refuseFolder', () => {
+  const work = folder();
+  test('a home folder, a drive top and a temp folder are refused', () => {
+    assert.match(refuseFolder(work, { home: work, temps: [] }), /사용자 폴더/);
+    assert.match(refuseFolder(parse(work).root, { home: work, temps: [] }), /드라이브 맨 위/);
+    assert.match(refuseFolder(work, { home: join(base, 'nobody'), temps: [base] }), /임시 폴더/);
+  });
+  test('a folder of its own is fine', () => {
+    assert.equal(refuseFolder(work, { home: join(base, 'nobody'), temps: [join(base, 'elsewhere')] }), null);
+  });
+});
+
+describe('inspectFolder', () => {
+  test('a folder that is no repository: its entries are counted', async () => {
+    const d = folder({ 'a.txt': 'a', 'src/b.js': 'b' });
+    assert.deepEqual(await inspectFolder(d), { dir: d, root: null, hasCommit: false, entries: 2 });
+  });
+  test('a repository with no commit counts what waits, staged or not', async () => {
+    const d = folder({ 'a.txt': 'a', 'b.txt': 'b' });
+    git(d, 'init', '-q', '-b', 'main');
+    git(d, 'add', 'a.txt');
+    const f = await inspectFolder(d);
+    assert.equal(f.hasCommit, false);
+    assert.equal(f.entries, 2);
+  });
+  test('a folder inside a repository names the repository', async () => {
+    const d = folder({ 'sub/x.txt': 'x' });
+    git(d, 'init', '-q', '-b', 'main');
+    git(d, 'commit', '-q', '--allow-empty', '-m', 'one');
+    const f = await inspectFolder(join(d, 'sub'));
+    assert.equal(f.root?.toLowerCase(), d.toLowerCase());
+    assert.equal(f.hasCommit, true);
+  });
+  test('a Git failure other than "no repository" is said, not taken for an empty folder', async () => {
+    const fake = async () => ({ code: 128, stdout: '', stderr: 'fatal: detected dubious ownership in repository' });
+    await assert.rejects(inspectFolder('C:\\nowhere', fake), /Git이 이 폴더를 읽지 못했다: fatal: detected dubious ownership/);
+  });
+});
+
+describe('prepare', () => {
+  test('an empty folder becomes a repository on main with an empty first commit', async () => {
+    const d = folder();
+    const root = await prepare(await inspectFolder(d), 'empty');
+    assert.equal(root.toLowerCase(), d.toLowerCase());
+    assert.equal(git(d, 'branch', '--show-current'), 'main');
+    assert.equal(git(d, 'ls-tree', '-r', 'HEAD'), '');
+    assert.match(git(d, 'log', '--format=%s'), /^chore: start p\d+ with zm-baton$/);
+  });
+  test('「파일을 모두 넣어」 commits what .gitignore lets in', async () => {
+    const d = folder({ 'index.html': '<p>hi</p>', '.gitignore': 'secret.txt\n', 'secret.txt': 'x' });
+    await prepare(await inspectFolder(d), 'files');
+    assert.deepEqual(git(d, 'ls-tree', '-r', '--name-only', 'HEAD').split('\n').sort(), ['.gitignore', 'index.html']);
+    assert.equal(git(d, 'status', '--porcelain'), '');
+  });
+  test('「빈 첫 커밋」 leaves the files and what was staged where they were', async () => {
+    const d = folder({ 'a.txt': 'a', 'b.txt': 'b' });
+    git(d, 'init', '-q', '-b', 'main');
+    git(d, 'add', 'a.txt');
+    await prepare(await inspectFolder(d), 'empty');
+    assert.equal(git(d, 'ls-tree', '-r', 'HEAD'), '');
+    assert.equal(git(d, 'status', '--porcelain'), 'A  a.txt\n?? b.txt');
+  });
+  test('when everything is ignored, 「파일을 모두 넣어」 still leaves a first commit', async () => {
+    const d = folder({ '.gitignore': '*\n' });
+    await prepare(await inspectFolder(d), 'files');
+    assert.equal(git(d, 'rev-list', '--count', 'HEAD'), '1');
+  });
+  test('a repository someone else began on another branch name keeps that name', async () => {
+    const d = folder();
+    git(d, 'init', '-q', '-b', 'trunk');
+    await prepare(await inspectFolder(d), 'empty');
+    assert.equal(git(d, 'branch', '--show-current'), 'trunk');
+  });
+  test('a repository that already has a commit is left as it is', async () => {
+    const d = folder({ 'a.txt': 'a' });
+    git(d, 'init', '-q', '-b', 'main');
+    git(d, 'commit', '-q', '--allow-empty', '-m', 'mine');
+    await prepare(await inspectFolder(d), 'files');
+    assert.equal(git(d, 'log', '--format=%s'), 'mine');
+    assert.equal(git(d, 'status', '--porcelain'), '?? a.txt');
+  });
+  test('a commit made meanwhile is kept instead of a second first commit', async () => {
+    const d = folder();
+    git(d, 'init', '-q', '-b', 'main');
+    const f = await inspectFolder(d);
+    git(d, 'commit', '-q', '--allow-empty', '-m', 'meanwhile');
+    await prepare(f, 'empty');
+    assert.equal(git(d, 'log', '--format=%s'), 'meanwhile');
+  });
+  test('no name for commits: says what to set, with no commit made', async () => {
+    const d = folder();
+    git(d, 'init', '-q', '-b', 'main');
+    git(d, 'config', 'user.useConfigOnly', 'true');
+    const keep = {};
+    for (const k of ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL']) {
+      keep[k] = process.env[k];
+      delete process.env[k];
+    }
+    try {
+      await assert.rejects(prepare(await inspectFolder(d), 'empty'), /이름과 메일이 없어/);
+    } finally {
+      Object.assign(process.env, keep);
+    }
+    assert.throws(() => git(d, 'rev-parse', '--verify', '-q', 'HEAD'));
+  });
+});
+
+describe('plan', () => {
+  test('says each step in order', () => {
+    assert.deepEqual(plan({ dir: 'C:\\p', root: null, hasCommit: false, entries: 0 }, 'empty'), [
+      'Git 저장소로 만든다(git init, 브랜치 main)',
+      '빈 첫 커밋을 남긴다(파일은 커밋하지 않는다)',
+      '이 PC의 저장소로 등록한다(zm-baton repo add)',
+    ]);
+    assert.match(plan({ dir: 'C:\\p', root: null, hasCommit: false, entries: 3 }, 'files')[1], /항목 3개/);
+    assert.match(plan({ dir: 'C:\\p\\sub', root: 'C:\\p', hasCommit: true, entries: 0 }, 'empty')[0], /저장소 C:\\p 전체/);
+  });
+});
+
+describe('register', () => {
+  test('runs `repo add <root>` and gives back what it printed', async () => {
+    const calls = [];
+    const fake = async (file, args) => (calls.push([file, args]), { code: 0, stdout: '저장소를 등록했다: p (git:abc)\n', stderr: '' });
+    assert.equal(await register('C:\\zm\\zm-baton.exe', 'C:\\p', fake), '저장소를 등록했다: p (git:abc)');
+    assert.deepEqual(calls, [['C:\\zm\\zm-baton.exe', ['repo', 'add', 'C:\\p']]]);
+  });
+  test('its error is said as it is', async () => {
+    const fake = async () => ({ code: 1, stdout: '', stderr: 'this device is not registered yet; run zm-baton login first\n' });
+    await assert.rejects(register('zm-baton', 'C:\\p', fake), /저장소를 등록하지 못했다: this device is not registered yet/);
+  });
+});

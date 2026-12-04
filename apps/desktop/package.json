@@ -9,7 +9,7 @@
     "start": "npm run build && electron .",
     "test": "npm run build && node test/probe.mjs",
     "package": "npm run build && electron-packager . zm-baton-desktop --platform=win32 --arch=x64 --out=out --overwrite --ignore=^/src --ignore=^/out --ignore=^/tsconfig.json --ignore=^/test",
-    "test:unit": "npm run build && node --test test/connect.test.mjs"
+    "test:unit": "npm run build && node --test test/connect.test.mjs test/project.test.mjs test/ade.test.mjs"
   },
   "devDependencies": {
     "@electron/packager": "20.3.0",

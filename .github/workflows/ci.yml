@@ -79,7 +79,7 @@ jobs:
       - run: npm run build
 
   desktop:
-    # Compile only: the denial test (npm test) needs a desktop session and runs on a PC.
+    # Compile and the unit tests: the denial test (npm test) needs a desktop session and runs on a PC.
     name: desktop (Electron, compile)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -97,3 +97,5 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
       - run: npm run build
+      # Setup, device, project folder and ADE logic without Electron; the folder tests use real Git.
+      - run: node --test test/connect.test.mjs test/project.test.mjs test/ade.test.mjs

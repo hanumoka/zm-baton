@@ -5,7 +5,7 @@ import { Ade } from './ade/Ade';
 import { DiffPane } from './ade/DiffPane';
 import { TerminalPane } from './ade/TerminalPane';
 import { WorktreeList } from './ade/WorktreeList';
-import { buildAdeWebSocketUrl, buildAdeWsSubprotocol, normalizeLoopbackBaseUrl } from './adeApi';
+import { askDesktopAde, buildAdeWebSocketUrl, buildAdeWsSubprotocol, desktopBridge, normalizeLoopbackBaseUrl } from './adeApi';
 import { Sidebar } from './shell/Sidebar';
 import { TabBar } from './shell/TabBar';
 import { commandTarget, matchScreen } from './shell/screens';
@@ -155,5 +155,49 @@ describe('embedded ADE three-column panes', () => {
     );
     expect(diffHtml).toContain('README.md');
     expect(diffHtml).toContain('+new');
+  });
+});
+
+describe('embedded ADE inside the desktop app (DEC-0281)', () => {
+  it('finds the app only when it offers an ade function', () => {
+    expect(desktopBridge({})).toBeNull();
+    expect(desktopBridge({ zmBatonDesktop: {} })).toBeNull();
+    expect(desktopBridge(null)).toBeNull();
+    const bridge = { ade: async () => null };
+    expect(desktopBridge({ zmBatonDesktop: bridge })).toBe(bridge);
+  });
+
+  it('takes the address and token the app gives, held to the typed rules', async () => {
+    expect(await askDesktopAde({ ade: async () => ({ baseUrl: 'http://127.0.0.1:18082/', token: ' abc ' }) })).toEqual({
+      cfg: { baseUrl: 'http://127.0.0.1:18082', token: 'abc' },
+    });
+    expect(await askDesktopAde({ ade: async () => ({ baseUrl: 'http://192.168.0.9:18082', token: 'abc' }) })).toEqual({
+      problem: '보안 정책상 127.0.0.1 루프백 주소만 연결할 수 있다',
+    });
+    expect(await askDesktopAde({ ade: async () => ({ baseUrl: 'http://127.0.0.1:18082', token: 'a b' }) })).toEqual({
+      problem: '앱이 알려 준 ADE 토큰이 올바르지 않다',
+    });
+  });
+
+  it('says what the app could not do, or that it gave nothing', async () => {
+    expect(await askDesktopAde({ ade: async () => ({ problem: 'zm-baton 명령을 찾지 못해 ADE를 켜지 못했다' }) })).toEqual({
+      problem: 'zm-baton 명령을 찾지 못해 ADE를 켜지 못했다',
+    });
+    expect('problem' in (await askDesktopAde({ ade: async () => null }))).toBe(true);
+    expect(await askDesktopAde({ ade: async () => Promise.reject(new Error('gone')) })).toEqual({ problem: '앱에 ADE를 묻지 못했다: gone' });
+  });
+
+  it('shows no terminal command or token field in the app, only reconnecting and adding a project folder', () => {
+    const g = globalThis as { zmBatonDesktop?: unknown };
+    g.zmBatonDesktop = { ade: async () => null };
+    try {
+      const html = renderToStaticMarkup(<Ade allowed={true} />);
+      expect(html).toContain('앱에서 다시 연결');
+      expect(html).toContain('프로젝트 폴더 더하기…');
+      expect(html).not.toContain('zm-baton ade serve --addr');
+      expect(html).toMatch(/<form class="ade-connect-form" hidden=""/);
+    } finally {
+      delete g.zmBatonDesktop;
+    }
   });
 });
