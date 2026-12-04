@@ -1,0 +1,63 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/hanumoka/zm-baton/apps/agent/internal/session"
+)
+
+func TestRepoNameProblemCountsAsTheServerDoes(t *testing.T) {
+	for _, ok := range []string{"demo", "두근두근 게임", strings.Repeat("가", 100)} {
+		if err := repoNameProblem(ok); err != nil {
+			t.Fatalf("%q: %v", ok, err)
+		}
+	}
+	// 51 characters outside the basic plane are 102 UTF-16 units, over the server's 100.
+	for _, bad := range []string{"", " ", strings.Repeat("x", 101), strings.Repeat("😀", 51), "a:b", "a/b", `a\b`} {
+		if err := repoNameProblem(bad); err == nil {
+			t.Fatalf("%q was accepted", bad)
+		}
+	}
+}
+
+// A repository whose folder name the server would refuse is refused before the worktree folder is
+// made beside it and before anything reaches the server.
+func TestRepoAddRefusesANameTheServerRefuses(t *testing.T) {
+	srv, url := newRepoServer(t)
+	home := loggedIn(t, url)
+	names := []string{strings.Repeat("x", 101)}
+	if runtime.GOOS != "windows" {
+		names = append(names, "a:b", `alpha\ beta`)
+	}
+	for _, name := range names {
+		root := filepath.Join(t.TempDir(), name)
+		if err := os.Mkdir(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"init", "--quiet"}, {"commit", "--quiet", "--allow-empty", "-m", "first"}} {
+			cmd := exec.Command("git", append([]string{"-C", root, "-c", "user.name=t", "-c", "user.email=t@example.com"}, args...)...)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		var out bytes.Buffer
+		if code := run([]string{"repo", "add", root}, nil, &out, &out); code == 0 || !strings.Contains(out.String(), "cannot be a repository name") {
+			t.Fatalf("%q: exited %d: %s", name, code, out.String())
+		}
+		if _, err := os.Stat(root + "-zm-baton-runs"); !os.IsNotExist(err) {
+			t.Fatalf("%q: the worktree folder was made: %v", name, err)
+		}
+	}
+	if len(srv.bodies) != 0 {
+		t.Fatalf("refused repositories reached the server: %v", srv.bodies)
+	}
+	if repos, _ := session.LoadRepos(home); len(repos) != 0 {
+		t.Fatalf("saved: %v", repos)
+	}
+}

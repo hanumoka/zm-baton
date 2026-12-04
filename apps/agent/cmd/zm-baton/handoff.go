@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/hanumoka/zm-baton/apps/agent/internal/agent"
 	"github.com/hanumoka/zm-baton/apps/agent/internal/api"
@@ -53,6 +54,17 @@ func device() (string, session.Config, error) {
 	return dir, cfg, nil
 }
 
+// repoNameProblem says why the server would refuse name as a repository name: it keeps the trimmed
+// folder name of 1-100 characters (UTF-16, as the server counts) without a slash, a backslash or a
+// colon (server Delegations.addRepository). Checked before anything is made on this PC.
+func repoNameProblem(name string) error {
+	n := strings.TrimSpace(name)
+	if units := len(utf16.Encode([]rune(n))); units > 0 && units <= 100 && !strings.ContainsAny(n, `/\:`) {
+		return nil
+	}
+	return fmt.Errorf("the folder name %q cannot be a repository name on the server (1-100 characters without / \\ or :); rename the folder, then add it", name)
+}
+
 func repoAdd(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("repo add", flag.ContinueOnError)
 	worktrees := fs.String("worktrees", "", "folder that holds each run's worktree (default: <repository folder>-zm-baton-runs beside it)")
@@ -83,9 +95,13 @@ func repoAdd(args []string, stdout io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("the repository cannot be used: %w", err)
 	}
+	name := filepath.Base(root)
+	if err := repoNameProblem(name); err != nil {
+		return err
+	}
 	trees := *worktrees
 	if trees == "" {
-		trees = filepath.Join(filepath.Dir(root), filepath.Base(root)+"-zm-baton-runs")
+		trees = filepath.Join(filepath.Dir(root), name+"-zm-baton-runs")
 	}
 	if trees, err = filepath.Abs(trees); err != nil {
 		return err
@@ -100,7 +116,7 @@ func repoAdd(args []string, stdout io.Writer) error {
 		return fmt.Errorf("the worktree folder cannot be used: %w", err)
 	}
 	repo := session.LocalRepo{
-		Key: info.Key, Name: filepath.Base(root), Root: root, Worktrees: trees, Remote: info.Remote,
+		Key: info.Key, Name: name, Root: root, Worktrees: trees, Remote: info.Remote,
 		AddedAt: time.Now().UTC(),
 	}
 	client, err := session.ClientFor(cfg, 10*time.Second)

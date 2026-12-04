@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, parse, sep, win32 } from 'node:path';
 import { after, before, describe, test } from 'node:test';
-import { findCli, inspectFolder, notAllFiles, plan, prepare, refuseFolder, register, run, tempDirs, within } from '../dist/project.js';
+import { findCli, inspectFolder, notAllFiles, plan, prepare, refuseFolder, refuseRepoName, register, run, tempDirs, within } from '../dist/project.js';
 
 const base = mkdtempSync(join(tmpdir(), 'zmb-project-'));
 const saved = {};
@@ -106,6 +106,15 @@ describe('refuseFolder', () => {
   test('the temp folders are the ones the zm-baton command refuses, TMPDIR too', () => {
     const t = tempDirs({ TMP: 'x1', TEMP: 'x2', TMPDIR: 'x3' });
     for (const x of ['x1', 'x2', 'x3']) assert.ok(t.includes(x), x);
+  });
+});
+
+describe('refuseRepoName', () => {
+  test('the server takes a folder name of 1-100 characters without a slash, a backslash or a colon', () => {
+    for (const ok of ['demo', '두근두근 게임', 'x'.repeat(100)]) assert.equal(refuseRepoName(ok), null, ok);
+    for (const bad of ['', '   ', 'x'.repeat(101), 'a:b', 'a/b', ['alpha', ' beta'].join(String.fromCharCode(92))]) {
+      assert.match(refuseRepoName(bad), /저장소 이름으로 받지 않는다/, JSON.stringify(bad));
+    }
   });
 });
 

@@ -225,3 +225,33 @@
 - **소유자 호출 조건 1 해당.** PR 전체에서 `apps/desktop/src/main.ts`와 `.github/workflows/ci.yml`이 해당한다. 조건 2·3은 해당하지 않고 조건 4·5의 이견이나 면제 요청은 접수되지 않았다. 소유자 호출 근거는 **확인 못 함**이다. 로컬 원격 추적 브랜치는 검토 커밋과 일치했다. `gh pr view 63 -R hanumoka/zm-baton`은 프록시 연결 거부로 끝나 원격 최신 커밋·PR 본문·CI·소유자 결정 댓글은 확인하지 못했다.
 
 **최종 판정 — 병합 막음**
+
+## 7차 검토 — 4c71f44
+
+6차 지적 16번은 해소됐다. 다만 새 시험과 같은 이름의 폴더를 저장소 루트로 고르면 선택 검사는 통과해도 등록은 실패한다. 서버가 거절하기 전에 첫 커밋과 작업 트리용 폴더까지 만들어질 수 있어 17번으로 기록한다.
+
+- 검토자 · Codex CLI 0.173.0 / GPT-6 / 독립 검토자 / 세션 `01a23eff-b8ad-78d1-bbbe-368e3eef124d` (`CODEX_THREAD_ID`). 대상 커밋에는 Claude Opus 5.5 공동 작성 표시가 있다. 이번 Codex 세션은 구현 뒤 검토만 맡았고 작성 세션 번호는 제공받지 못했다.
+- 적용 기준 · `AGENTS.md`, zm-baton 검토 기준 v0.5, 웹 화면은 `apps/web/DESIGN.md`. PR #63의 공통 조상은 `3dcba26f89bbd3cff1cffeb7cf3a413872a50a35`, 검토 커밋은 `4c71f44a6bde26cc6eb517efa37bc879b58327f8`이다. `9f0222e..HEAD`의 변경과 전체 PR의 폴더 선택·준비, CLI 등록, 서버의 저장소 이름 검사, ADE 작업 트리·diff 경로를 대조했다.
+
+### 이전 지적의 처리
+
+| 번호 | 결과 · 확신 | 확인한 근거 |
+|---|---|---|
+| 16 | 해소 · 높음 | `project.ts:83`에서 POSIX 실경로는 `/`로만 나눈다. `alpha\ beta`는 한 구성요소여서 내부 공백으로 거절되지 않는다. Windows 분기는 6차와 같은 정규식을 쓴다. 새 시험은 실제 디렉터리를 만들고 `refuseFolder`가 `null`을 반환하는지 검사한다. 기존 시험은 구성요소 양끝에 공백이 있는 폴더와 그 하위 폴더를 계속 거절하는지 검사한다. |
+
+1–15번의 앞선 해소 판정은 유지한다.
+
+### 새로 확인한 병합 막음 지적
+
+| 번호 | 위치 | 항목 | 심각도 · 확신 | 근거와 수정 확인 기준 |
+|---|---|---|---|---|
+| 17 | `apps/desktop/src/main.ts:573`, `apps/agent/cmd/zm-baton/handoff.go:96,103,110`, `apps/agent/internal/session/repos.go:91`, `Delegations.kt:123` | 1·7 | 중간 · 높음 · 병합 막음 | POSIX에서 새 시험의 `alpha\ beta` 자체를 저장소 루트로 고르면 앱은 `prepare`를 마친 뒤 `repo add`를 호출한다. CLI는 형제 작업 트리용 폴더를 만든 뒤 `filepath.Base(root)`를 JSON의 `name`으로 보낸다. 서버의 `addRepository`는 이름에 역슬래시가 하나라도 있으면 DB 쓰기 전에 `BadRequestException`을 던진다. 로컬 등록 목록도 갱신되지 않지만 새 프로젝트에 만든 첫 커밋과 형제 폴더는 남는다. 같은 이름의 실제 POSIX 폴더로 등록까지 시험해 서버가 받는 표시 이름과 기기에 보존한 원래 경로를 확인해야 한다. 지원하지 않는 이름으로 정한다면 파일을 변경하기 전에 이유를 안내하고 Git 저장소·첫 커밋·형제 폴더가 생기지 않는지 확인해야 한다. |
+
+### 검증 범위와 소유자 호출
+
+- 검토자 실행 · Windows, Git 2.53.0.windows.2, Node.js v24.16.0, 데스크톱 TypeScript 7.0.2. `git diff --check 9f0222e..HEAD`, `git diff --check origin/main..HEAD`, 웹 `tsc -p apps/web --noEmit`, 데스크톱 `tsc -p apps/desktop --outDir` 임시 빌드가 통과했다. 임시 빌드로 `node --test --test-isolation=none test/connect.test.mjs test/project.test.mjs test/ade.test.mjs`를 실행해 71건 중 50건 통과, 20건은 자식 프로세스 생성이 `EPERM`으로 거절돼 실패했고 POSIX 전용 1건은 건너뛰었다.
+- 작성자 보고 · Windows에서 70건 통과·1건 건너뜀, Linux(`node:24`)에서 71건씩 2회 통과했다. 새 시험이 Linux에서 6차 구현으로 실패하고 수정 뒤 통과한 것도 작성자가 확인했다. 이 시험의 마지막 단언은 폴더 선택 검사다. 검토자는 Linux·macOS 시험과 실제 Electron·CLI·서버 등록을 재실행하지 않았다. 17번은 시험의 이름을 실제 인수·요청 필드·서버 조건에 대응시킨 코드 검토 결과다.
+- 고도화 후보 · 앞선 `apps/agent/internal/ade/lock.go`의 잠금 직후 이전 주소 표시 가능성은 유지한다(항목 4·7, 심각도 낮음, 확신 높음).
+- **소유자 호출 조건 1 해당.** PR 전체에서 `apps/desktop/src/main.ts`와 `.github/workflows/ci.yml`이 해당한다. 조건 2·3은 해당하지 않고 조건 4·5의 이견이나 면제 요청은 접수되지 않았다. 소유자 호출 근거는 **확인 못 함**이다. 로컬 원격 추적 브랜치는 검토 커밋과 일치했다. `gh pr view 63 -R hanumoka/zm-baton`은 프록시 연결 거부로 끝나 원격 최신 커밋, PR 본문의 여덟 항목, CI와 소유자 결정 댓글을 확인하지 못했다.
+
+**최종 판정 — 병합 막음**

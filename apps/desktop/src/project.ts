@@ -99,6 +99,17 @@ export function refuseFolder(dir: string, opts: { home?: string; temps?: string[
 }
 
 /**
+ * Why the server would refuse `name` as a repository name, or null. The name is the repository's folder
+ * name; the server keeps 1-100 characters without a slash, a backslash or a colon (server
+ * Delegations.addRepository, also checked by `zm-baton repo add`). Checked before anything is made.
+ */
+export function refuseRepoName(name: string): string | null {
+  const n = name.trim();
+  if (n && n.length <= 100 && !/[\\/:]/.test(n)) return null;
+  return `폴더 이름 「${name}」은 zm-baton 서버가 저장소 이름으로 받지 않는다. 1~100자이고 「/」·「\\」·「:」가 없어야 한다. 폴더 이름을 바꾼 뒤 다시 고른다`;
+}
+
+/**
  * A folder as found: the repository it is in (null if none), whether that has a commit, how many entries
  * are waiting, and why 「파일을 모두 넣어」 would not do what it says here (empty when it would).
  */
