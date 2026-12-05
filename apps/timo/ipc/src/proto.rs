@@ -1,0 +1,334 @@
+//! Messages on the channel.
+//!
+//! Each frame is length-delimited (tokio-util's 4-byte big-endian length prefix). The first
+//! byte of the body says what follows:
+//! - 0: a control message as JSON (`Control`). Unknown fields are ignored and an unknown
+//!   `type` reads as `Control::Unknown`, so either side can add messages later.
+//! - 1: keyboard input bytes, client to core.
+//! - 2: terminal output bytes, core to client.
+//!
+//! Terminal bytes travel as they are; JSON is only for the small control messages.
+
+use std::io;
+
+use bytes::{BufMut, Bytes, BytesMut};
+use serde::{Deserialize, Serialize};
+use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
+
+/// Version of this protocol. A peer that sends another version is refused.
+///
+/// 2: the core sends its record of the output on attach (`Attached`, `Resized`, `Live`) instead
+/// of a redrawn screen, `Attach` no longer sizes the terminal, the core tells every client when
+/// the size changes (`Resized`), `ShellStarted` follows every restart, and `Shutdown` names what
+/// the person agreed to end. A version 1 core is refused, so a window never waits for a message
+/// it cannot send.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Largest frame either side accepts. Output is sent in chunks well below this.
+pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
+
+const KIND_CONTROL: u8 = 0;
+const KIND_INPUT: u8 = 1;
+const KIND_OUTPUT: u8 = 2;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Frame {
+    Control(Control),
+    Input(Bytes),
+    Output(Bytes),
+    /// A frame kind this build does not know. Receivers ignore it.
+    Unknown(u8),
+}
+
+/// A program running under the terminal's shell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramInfo {
+    pub pid: u32,
+    pub name: String,
+    /// When the process started, as the OS records it (Windows: 100 ns steps since 1601,
+    /// macOS: microseconds since 1970), to tell it from a later process with the same pid.
+    pub start_time: u64,
+}
+
+/// Programs running in the terminal besides the shell (zm-docs DEC-0290 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Programs {
+    /// False when the core could not find out. Callers then treat the terminal as busy.
+    pub known: bool,
+    pub programs: Vec<ProgramInfo>,
+}
+
+/// What the person agreed to end when they quit (zm-docs DEC-0290 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Agreed {
+    /// Whatever runs: they were told that what runs could not be found out.
+    Anything,
+    /// These programs and what runs under them, and nothing else. An empty list: they were
+    /// not asked, because nothing ran.
+    Only(Vec<ProgramInfo>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Control {
+    /// Client to core, first message.
+    Hello {
+        protocol: u32,
+        client: String,
+    },
+    /// Core to client, answer to `Hello`.
+    Welcome {
+        protocol: u32,
+        core_pid: u32,
+    },
+    /// Client to core: send the record of the output, then the live output. Does not change
+    /// the terminal's size; the client sends `Resize` once the record has been read.
+    Attach {},
+    /// Core to client, answer to `Attach`: reset the terminal and size it to this. The record
+    /// follows as output frames and `Resized`, then `Live`.
+    Attached {
+        cols: u16,
+        rows: u16,
+    },
+    /// Core to client: the terminal has this size from here on. Sent within the record and
+    /// live, at the same place in the output for every client, so a window changes its size
+    /// only when told and not when it asks.
+    Resized {
+        cols: u16,
+        rows: u16,
+    },
+    /// Core to client: the record has been sent; what follows is live.
+    Live,
+    /// Client to core: the client's window has room for this size. The core answers every
+    /// client with `Resized` if the size changes.
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
+    /// Client to core: start a new shell after the last one ended. The core answers
+    /// `ShellStarted`, or `Error` if no shell could be started.
+    Restart,
+    /// Core to client: a new shell runs; output from it follows.
+    ShellStarted,
+    /// Core to client: the shell ended. Sent after the last output the core read from it, and
+    /// to a client that attaches after that, right after `Live`.
+    ShellExited {
+        code: Option<u32>,
+    },
+    /// Client to core: which programs are running besides the shell.
+    QueryPrograms,
+    /// Core to client, answer to `QueryPrograms`.
+    Programs(Programs),
+    /// Client to core: end the terminal and the core, if what runs is what the person agreed
+    /// to end. Otherwise the core answers `ProgramsChanged` and keeps running.
+    Shutdown {
+        agreed: Agreed,
+    },
+    /// Core to client, answer to `Shutdown`: what ran under the shell when it began to end.
+    ShuttingDown(Programs),
+    /// Core to client, answer to `Shutdown`: something runs that the person did not agree to
+    /// end, or what runs could not be found out. Nothing was ended; ask again with this.
+    ProgramsChanged(Programs),
+    Error {
+        message: String,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+pub struct FrameCodec {
+    inner: LengthDelimitedCodec,
+}
+
+impl FrameCodec {
+    pub fn new() -> Self {
+        Self {
+            inner: LengthDelimitedCodec::builder()
+                .max_frame_length(MAX_FRAME_LEN)
+                .new_codec(),
+        }
+    }
+}
+
+impl Default for FrameCodec {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+impl Decoder for FrameCodec {
+    type Item = Frame;
+    type Error = io::Error;
+
+    fn decode(&mut self, src: &mut BytesMut) -> io::Result<Option<Frame>> {
+        let Some(mut body) = self.inner.decode(src)? else {
+            return Ok(None);
+        };
+        if body.is_empty() {
+            return Err(invalid("empty frame"));
+        }
+        let payload = body.split_off(1).freeze();
+        Ok(Some(match body[0] {
+            KIND_CONTROL => Frame::Control(
+                serde_json::from_slice(&payload)
+                    .map_err(|e| invalid(format!("bad control message: {e}")))?,
+            ),
+            KIND_INPUT => Frame::Input(payload),
+            KIND_OUTPUT => Frame::Output(payload),
+            other => Frame::Unknown(other),
+        }))
+    }
+}
+
+impl Encoder<Frame> for FrameCodec {
+    type Error = io::Error;
+
+    fn encode(&mut self, frame: Frame, dst: &mut BytesMut) -> io::Result<()> {
+        let mut body = BytesMut::new();
+        match frame {
+            Frame::Control(control) => {
+                body.put_u8(KIND_CONTROL);
+                body.extend_from_slice(&serde_json::to_vec(&control)?);
+            }
+            Frame::Input(bytes) => {
+                body.put_u8(KIND_INPUT);
+                body.extend_from_slice(&bytes);
+            }
+            Frame::Output(bytes) => {
+                body.put_u8(KIND_OUTPUT);
+                body.extend_from_slice(&bytes);
+            }
+            Frame::Unknown(kind) => return Err(invalid(format!("cannot send frame kind {kind}"))),
+        }
+        self.inner.encode(body.freeze(), dst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roundtrip(frame: Frame) -> Frame {
+        let mut codec = FrameCodec::new();
+        let mut buf = BytesMut::new();
+        codec.encode(frame, &mut buf).unwrap();
+        let decoded = codec.decode(&mut buf).unwrap().unwrap();
+        assert!(buf.is_empty());
+        decoded
+    }
+
+    #[test]
+    fn every_frame_kind_survives_a_roundtrip() {
+        let frames = [
+            Frame::Control(Control::Hello {
+                protocol: PROTOCOL_VERSION,
+                client: "test".into(),
+            }),
+            Frame::Control(Control::Programs(Programs {
+                known: true,
+                programs: vec![ProgramInfo {
+                    pid: 7,
+                    name: "ping".into(),
+                    start_time: 1,
+                }],
+            })),
+            Frame::Control(Control::ShellExited { code: None }),
+            Frame::Control(Control::Shutdown {
+                agreed: Agreed::Only(vec![]),
+            }),
+            Frame::Control(Control::Shutdown {
+                agreed: Agreed::Anything,
+            }),
+            Frame::Control(Control::ShuttingDown(Programs {
+                known: false,
+                programs: vec![],
+            })),
+            Frame::Control(Control::ProgramsChanged(Programs {
+                known: true,
+                programs: vec![],
+            })),
+            Frame::Control(Control::ShellStarted),
+            Frame::Control(Control::Attach {}),
+            Frame::Control(Control::Attached { cols: 80, rows: 24 }),
+            Frame::Control(Control::Resized {
+                cols: 120,
+                rows: 40,
+            }),
+            Frame::Control(Control::Live),
+            Frame::Input(Bytes::from_static("한글 입력\r".as_bytes())),
+            Frame::Output(Bytes::from_static(b"\x1b[31mred\x1b[m")),
+        ];
+        for frame in frames {
+            assert_eq!(roundtrip(frame.clone()), frame);
+        }
+    }
+
+    #[test]
+    fn unknown_control_type_and_extra_fields_are_ignored() {
+        let mut codec = FrameCodec::new();
+        let mut buf = BytesMut::new();
+        for json in [
+            br#"{"type":"something_new","x":1}"#.as_slice(),
+            br#"{"type":"attach","cols":80,"rows":24,"later":"field"}"#.as_slice(),
+        ] {
+            let mut body = BytesMut::new();
+            body.put_u8(KIND_CONTROL);
+            body.extend_from_slice(json);
+            LengthDelimitedCodec::new()
+                .encode(body.freeze(), &mut buf)
+                .unwrap();
+        }
+        assert_eq!(
+            codec.decode(&mut buf).unwrap(),
+            Some(Frame::Control(Control::Unknown))
+        );
+        assert_eq!(
+            codec.decode(&mut buf).unwrap(),
+            Some(Frame::Control(Control::Attach {}))
+        );
+    }
+
+    #[test]
+    fn a_shutdown_that_does_not_say_what_was_agreed_is_refused() {
+        let mut codec = FrameCodec::new();
+        let mut buf = BytesMut::new();
+        let mut body = BytesMut::new();
+        body.put_u8(KIND_CONTROL);
+        body.extend_from_slice(br#"{"type":"shutdown"}"#);
+        LengthDelimitedCodec::new()
+            .encode(body.freeze(), &mut buf)
+            .unwrap();
+        assert!(codec.decode(&mut buf).is_err());
+    }
+
+    #[test]
+    fn unknown_frame_kind_is_reported_not_fatal() {
+        let mut codec = FrameCodec::new();
+        let mut buf = BytesMut::new();
+        LengthDelimitedCodec::new()
+            .encode(Bytes::from_static(&[9, 1, 2]), &mut buf)
+            .unwrap();
+        assert_eq!(codec.decode(&mut buf).unwrap(), Some(Frame::Unknown(9)));
+    }
+
+    #[test]
+    fn bad_json_and_empty_frames_are_errors() {
+        let mut codec = FrameCodec::new();
+        let mut buf = BytesMut::new();
+        LengthDelimitedCodec::new()
+            .encode(Bytes::from_static(&[KIND_CONTROL, b'{']), &mut buf)
+            .unwrap();
+        assert!(codec.decode(&mut buf).is_err());
+
+        let mut buf = BytesMut::new();
+        LengthDelimitedCodec::new()
+            .encode(Bytes::new(), &mut buf)
+            .unwrap();
+        assert!(codec.decode(&mut buf).is_err());
+    }
+}

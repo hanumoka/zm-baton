@@ -1,0 +1,207 @@
+//! Commands the web page calls. The page draws the terminal; this side holds the connection.
+//!
+//! `attach` connects to the core (starting it if needed), asks for the record of the output
+//! and then streams everything to the page over one Tauri channel, in the order the core sent
+//! it. A Tauri channel keeps the order of its own messages only, so output and events share
+//! one: each message is a kind byte and then its body (`OUTPUT`: the bytes as they came;
+//! `EVENT`: a `TermEvent` as JSON). Input, resize and restart go back over the connection.
+//!
+//! Each attach and each closing of the window gets a new number. An attach keeps its
+//! connection only if no newer one came while it connected, so a slow attach from a window
+//! that has closed never replaces the connection of the window that is open now.
+
+use std::sync::{Mutex, MutexGuard};
+
+use futures_util::{SinkExt, StreamExt};
+use serde::Serialize;
+use tauri::State;
+use tauri::async_runtime::JoinHandle;
+use tauri::ipc::{Channel, Response};
+use timo_ipc::{Control, Frame};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+use crate::core_client;
+
+/// The first byte of a message to the page (src/terminal.ts reads the same values).
+const OUTPUT: u8 = 0;
+const EVENT: u8 = 1;
+
+/// The window's connection to the core, if attached.
+#[derive(Default)]
+pub struct Session {
+    state: Mutex<Attachment>,
+}
+
+#[derive(Default)]
+struct Attachment {
+    /// Bumped by every attach and every stop.
+    generation: u64,
+    link: Option<Link>,
+}
+
+struct Link {
+    outgoing: UnboundedSender<Frame>,
+    task: JoinHandle<()>,
+}
+
+impl Session {
+    fn state(&self) -> MutexGuard<'_, Attachment> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Drops the connection, and makes an attach still on its way drop its own. The terminal
+    /// keeps running in the core. Returns the new number.
+    pub fn stop(&self) -> u64 {
+        let mut state = self.state();
+        state.generation += 1;
+        if let Some(link) = state.link.take() {
+            link.task.abort();
+        }
+        state.generation
+    }
+
+    fn send(&self, frame: Frame) -> Result<(), String> {
+        match &self.state().link {
+            Some(link) => link
+                .outgoing
+                .send(frame)
+                .map_err(|_| "티모 코어와 연결이 끊겼습니다.".to_string()),
+            None => Err("티모 코어에 붙어 있지 않습니다.".into()),
+        }
+    }
+}
+
+/// Events for the page besides output.
+#[derive(Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TermEvent {
+    /// Reset the terminal and size it to this: the record of the output follows.
+    Attached {
+        cols: u16,
+        rows: u16,
+    },
+    /// In the record and live: the terminal has this size from here on.
+    Resized {
+        cols: u16,
+        rows: u16,
+    },
+    /// The record has been sent; what follows is live.
+    Live,
+    ShellExited {
+        code: Option<u32>,
+    },
+    ShellStarted,
+    Disconnected,
+    CoreError {
+        message: String,
+    },
+}
+
+fn message(kind: u8, body: &[u8]) -> Response {
+    let mut bytes = Vec::with_capacity(body.len() + 1);
+    bytes.push(kind);
+    bytes.extend_from_slice(body);
+    Response::new(bytes)
+}
+
+fn event(event: &TermEvent) -> Response {
+    message(EVENT, &serde_json::to_vec(event).unwrap_or_default())
+}
+
+/// The event for a message from the core, if the page needs one.
+fn event_for(control: Control) -> Option<TermEvent> {
+    Some(match control {
+        Control::Attached { cols, rows } => TermEvent::Attached { cols, rows },
+        Control::Resized { cols, rows } => TermEvent::Resized { cols, rows },
+        Control::Live => TermEvent::Live,
+        Control::ShellExited { code } => TermEvent::ShellExited { code },
+        Control::ShellStarted => TermEvent::ShellStarted,
+        Control::Error { message } => TermEvent::CoreError { message },
+        _ => return None,
+    })
+}
+
+#[tauri::command]
+pub async fn attach(
+    session: State<'_, Session>,
+    on_message: Channel<Response>,
+) -> Result<(), String> {
+    let generation = session.stop();
+    let mut core = core_client::connect_or_start().await?;
+    core.send(Control::Attach {})
+        .await
+        .map_err(|e| format!("티모 코어에 붙지 못했습니다. ({e})"))?;
+
+    // Checked and stored under one lock, so a stop cannot come between.
+    let mut state = session.state();
+    if state.generation != generation {
+        return Err("창이 닫히거나 다시 붙어, 이 연결은 쓰지 않았습니다.".into());
+    }
+    let (outgoing, mut queue) = unbounded_channel::<Frame>();
+    let mut conn = core.conn;
+    let task = tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::select! {
+                frame = queue.recv() => match frame {
+                    Some(frame) => {
+                        if conn.send(frame).await.is_err() {
+                            let _ = on_message.send(event(&TermEvent::Disconnected));
+                            return;
+                        }
+                    }
+                    None => return,
+                },
+                incoming = conn.next() => {
+                    let sent = match incoming {
+                        Some(Ok(Frame::Output(bytes))) => on_message.send(message(OUTPUT, &bytes)),
+                        Some(Ok(Frame::Control(control))) => match event_for(control) {
+                            Some(term_event) => on_message.send(event(&term_event)),
+                            None => Ok(()),
+                        },
+                        Some(Ok(_)) => Ok(()),
+                        None | Some(Err(_)) => {
+                            let _ = on_message.send(event(&TermEvent::Disconnected));
+                            return;
+                        }
+                    };
+                    if sent.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    state.link = Some(Link { outgoing, task });
+    Ok(())
+}
+
+#[tauri::command]
+pub fn send_input(session: State<'_, Session>, data: Vec<u8>) -> Result<(), String> {
+    session.send(Frame::Input(data.into()))
+}
+
+#[tauri::command]
+pub fn resize(session: State<'_, Session>, cols: u16, rows: u16) -> Result<(), String> {
+    session.send(Frame::Control(Control::Resize { cols, rows }))
+}
+
+#[tauri::command]
+pub fn restart_shell(session: State<'_, Session>) -> Result<(), String> {
+    session.send(Frame::Control(Control::Restart))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_are_json_after_their_kind_byte() {
+        let json = serde_json::to_string(&TermEvent::Attached { cols: 80, rows: 24 }).unwrap();
+        assert_eq!(json, r#"{"type":"attached","cols":80,"rows":24}"#);
+        let json = serde_json::to_string(&TermEvent::Live).unwrap();
+        assert_eq!(json, r#"{"type":"live"}"#);
+        assert!(event_for(Control::QueryPrograms).is_none());
+    }
+}

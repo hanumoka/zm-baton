@@ -1,0 +1,216 @@
+import { Channel, invoke } from '@tauri-apps/api/core';
+import { FitAddon } from '@xterm/addon-fit';
+import { Unicode11Addon } from '@xterm/addon-unicode11';
+import { Terminal } from '@xterm/xterm';
+import '@xterm/xterm/css/xterm.css';
+
+import {
+  CORE_QUERIES,
+  type ShellState,
+  binaryBytes,
+  coreAnswers,
+  inputAction,
+  textBytes,
+} from './input';
+import { type CoreEvent, readMessage } from './messages';
+import { endRecord, resizeAt, startRecord } from './replay';
+
+interface Hooks {
+  /** Shows a problem with a retry button, or hides it with null. */
+  onProblem(message: string | null): void;
+}
+
+/** Same as the core's scrollback (core/src/terminal.rs SCROLLBACK_LINES). */
+const SCROLLBACK_LINES = 2000;
+
+/**
+ * The terminal in the window. xterm.js draws; the core holds the shell.
+ *
+ * Attaching reads the core's record of the output into this terminal the way a window that
+ * stayed attached read it (core/src/restore.rs, zm-docs DEC-0291):
+ * 1. `attached`: reset, and take the size the record began with;
+ * 2. output and `resized`, in order;
+ * 3. `live`: ask the core for the size the window has room for.
+ *
+ * Until `live` the terminal belongs to the record: keys are not sent, the window's size is
+ * not asked for, and the answers xterm.js gives to queries in the record are dropped. Each
+ * step happens between the bytes it came between (`replay`).
+ *
+ * While attached, the terminal changes size only when the core says `resized`, at that place
+ * in the output; the window only asks. So it reads every byte at the size the record has for
+ * it, and a window that attaches later reads the same.
+ *
+ * Every attach starts a new connection number, and so does the end of one (disconnected, or
+ * the view closed). Messages and write callbacks of an earlier number change nothing.
+ *
+ * The core answers the terminal queries it knows, so xterm.js leaves those unanswered
+ * (`coreAnswers`).
+ */
+export class TerminalView {
+  private readonly term: Terminal;
+  private readonly fit = new FitAddon();
+  private readonly observer: ResizeObserver;
+  /** The record has been read and the connection is open: keys and sizes go to the core. */
+  private live = false;
+  /** From an attach until its record has been read: the record decides the size. */
+  private replaying = false;
+  private shell: ShellState = 'running';
+  /** The connection number: only the current connection's messages and callbacks count. */
+  private attempt = 0;
+
+  constructor(
+    host: HTMLElement,
+    private readonly hooks: Hooks,
+  ) {
+    this.term = new Terminal({
+      allowProposedApi: true,
+      cursorBlink: true,
+      fontFamily:
+        '"Cascadia Mono", Consolas, Menlo, "SF Mono", D2Coding, "Malgun Gothic", "Apple SD Gothic Neo", monospace',
+      fontSize: 14,
+      scrollback: SCROLLBACK_LINES,
+      theme: { background: '#1b1d21' },
+    });
+    this.term.loadAddon(this.fit);
+    this.term.loadAddon(new Unicode11Addon());
+    this.term.unicode.activeVersion = '11';
+    this.term.open(host);
+    this.fit.fit();
+
+    for (const id of CORE_QUERIES) {
+      const prefix = 'prefix' in id ? id.prefix : '';
+      this.term.parser.registerCsiHandler(id, (params) => coreAnswers(prefix, id.final, params));
+    }
+
+    this.term.onData((data) => this.input(data, textBytes));
+    this.term.onBinary((data) => this.input(data, binaryBytes));
+    this.observer = new ResizeObserver(() => this.fitToWindow());
+    this.observer.observe(host);
+  }
+
+  async attach(): Promise<void> {
+    const attempt = ++this.attempt;
+    this.live = false;
+    this.replaying = true;
+    this.shell = 'running';
+
+    const channel = new Channel<ArrayBuffer>();
+    channel.onmessage = (message) => {
+      if (attempt !== this.attempt) return;
+      const read = readMessage(new Uint8Array(message));
+      if (read.kind === 'output') this.term.write(read.bytes);
+      else this.onCoreEvent(read.event, attempt);
+    };
+
+    try {
+      await invoke('attach', { onMessage: channel });
+      if (attempt !== this.attempt) return;
+      this.hooks.onProblem(null);
+      this.term.focus();
+    } catch (error) {
+      if (attempt !== this.attempt) return;
+      this.replaying = false;
+      this.fitToWindow();
+      this.hooks.onProblem(String(error));
+    }
+  }
+
+  dispose(): void {
+    this.attempt++;
+    this.observer.disconnect();
+    this.term.dispose();
+  }
+
+  /**
+   * Sizes the terminal to the window. While attached, asks the core, which answers with
+   * `resized` at its place in the output; while the record is read, waits for `live`; with no
+   * connection, sizes the terminal at once.
+   */
+  private fitToWindow(): void {
+    if (this.replaying) return;
+    if (!this.live) {
+      this.fit.fit();
+      return;
+    }
+    const size = this.fit.proposeDimensions();
+    if (size && Number.isFinite(size.cols) && Number.isFinite(size.rows)) {
+      this.sendSize(size.cols, size.rows);
+    }
+  }
+
+  private sendSize(cols: number, rows: number): void {
+    void invoke('resize', { cols, rows }).catch(() => {});
+  }
+
+  private input(data: string, toBytes: (data: string) => number[]): void {
+    if (!this.live) return;
+    switch (inputAction(this.shell, data)) {
+      case 'send':
+        void invoke('send_input', { data: toBytes(data) }).catch(() => {});
+        break;
+      case 'restart': {
+        // Stays 'starting' until the core says a new shell runs, or says why not.
+        this.shell = 'starting';
+        const attempt = this.attempt;
+        void invoke('restart_shell').catch((error) => {
+          if (attempt === this.attempt) this.restartFailed(String(error));
+        });
+        break;
+      }
+      case 'ignore':
+        break;
+    }
+  }
+
+  private onCoreEvent(event: CoreEvent, attempt: number): void {
+    switch (event.type) {
+      case 'attached':
+        startRecord(this.term, event.cols, event.rows);
+        break;
+      case 'resized':
+        resizeAt(this.term, event.cols, event.rows);
+        break;
+      case 'live':
+        endRecord(
+          this.term,
+          () => attempt === this.attempt,
+          () => {
+            this.replaying = false;
+            this.live = true;
+            this.fitToWindow();
+          },
+        );
+        break;
+      case 'shell_exited': {
+        this.shell = 'ended';
+        const code = event.code === null ? '' : ` (종료 코드 ${event.code})`;
+        this.term.write(`\r\n[셸이 끝났습니다${code}. Enter를 누르면 새 셸을 엽니다.]\r\n`);
+        break;
+      }
+      case 'disconnected':
+        // What this connection still has in xterm.js's write queue changes nothing now.
+        this.attempt++;
+        this.live = false;
+        this.replaying = false;
+        this.fitToWindow();
+        this.hooks.onProblem('티모 코어와 연결이 끊겼습니다. 코어가 끝났을 수 있습니다.');
+        break;
+      case 'shell_started':
+        this.shell = 'running';
+        break;
+      case 'core_error':
+        if (this.shell === 'starting') {
+          this.restartFailed(event.message);
+        } else {
+          this.term.write(`\r\n[티모 코어: ${event.message}]\r\n`);
+        }
+        break;
+    }
+  }
+
+  /** A new shell could not be started: Enter tries again. */
+  private restartFailed(message: string): void {
+    this.shell = 'ended';
+    this.term.write(`\r\n[새 셸을 열지 못했습니다: ${message}. Enter를 누르면 다시 시도합니다.]\r\n`);
+  }
+}

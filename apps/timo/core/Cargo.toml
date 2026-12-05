@@ -1,0 +1,30 @@
+[package]
+name = "timo-core"
+description = "The Timo core: keeps the terminal running while windows come and go"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "timo-core"
+path = "src/main.rs"
+
+[dependencies]
+timo-ipc.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+portable-pty = "0.9"
+sysinfo.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+vt100 = "0.18"
+# The same parser vt100 reads with, to find where the PTY output may be cut (src/stream.rs).
+vte = { version = "0.15", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Wdk_System_Threading: a process's parent, read through the same handle as its start time.
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader", "Wdk_System_Threading"] }
