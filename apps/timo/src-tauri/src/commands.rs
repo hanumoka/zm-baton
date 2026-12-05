@@ -82,7 +82,7 @@ pub enum TermEvent {
         cols: u16,
         rows: u16,
     },
-    /// Within the record: the terminal had this size from here on.
+    /// In the record and live: the terminal has this size from here on.
     Resized {
         cols: u16,
         rows: u16,

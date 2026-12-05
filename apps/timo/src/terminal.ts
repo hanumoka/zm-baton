@@ -13,7 +13,7 @@ import {
   textBytes,
 } from './input';
 import { type CoreEvent, readMessage } from './messages';
-import { endRecord, resizeInRecord, startRecord } from './replay';
+import { endRecord, resizeAt, startRecord } from './replay';
 
 interface Hooks {
   /** Shows a problem with a retry button, or hides it with null. */
@@ -27,14 +27,21 @@ const SCROLLBACK_LINES = 2000;
  * The terminal in the window. xterm.js draws; the core holds the shell.
  *
  * Attaching reads the core's record of the output into this terminal the way a window that
- * stayed attached read it (core/src/restore.rs):
+ * stayed attached read it (core/src/restore.rs, zm-docs DEC-0291):
  * 1. `attached`: reset, and take the size the record began with;
  * 2. output and `resized`, in order;
- * 3. `live`: fit the window again and tell the core this size.
+ * 3. `live`: ask the core for the size the window has room for.
  *
  * Until `live` the terminal belongs to the record: keys are not sent, the window's size is
- * not applied, and the answers xterm.js gives to queries in the record are dropped. Each step
- * happens between the bytes it came between (`replay`).
+ * not asked for, and the answers xterm.js gives to queries in the record are dropped. Each
+ * step happens between the bytes it came between (`replay`).
+ *
+ * While attached, the terminal changes size only when the core says `resized`, at that place
+ * in the output; the window only asks. So it reads every byte at the size the record has for
+ * it, and a window that attaches later reads the same.
+ *
+ * Every attach starts a new connection number, and so does the end of one (disconnected, or
+ * the view closed). Messages and write callbacks of an earlier number change nothing.
  *
  * The core answers the terminal queries it knows, so xterm.js leaves those unanswered
  * (`coreAnswers`).
@@ -48,7 +55,7 @@ export class TerminalView {
   /** From an attach until its record has been read: the record decides the size. */
   private replaying = false;
   private shell: ShellState = 'running';
-  /** Counts attach attempts, so only the newest one's messages and result count. */
+  /** The connection number: only the current connection's messages and callbacks count. */
   private attempt = 0;
 
   constructor(
@@ -77,12 +84,7 @@ export class TerminalView {
 
     this.term.onData((data) => this.input(data, textBytes));
     this.term.onBinary((data) => this.input(data, binaryBytes));
-    this.term.onResize(({ cols, rows }) => {
-      if (this.live) this.sendSize(cols, rows);
-    });
-    this.observer = new ResizeObserver(() => {
-      if (!this.replaying) this.fit.fit();
-    });
+    this.observer = new ResizeObserver(() => this.fitToWindow());
     this.observer.observe(host);
   }
 
@@ -97,7 +99,7 @@ export class TerminalView {
       if (attempt !== this.attempt) return;
       const read = readMessage(new Uint8Array(message));
       if (read.kind === 'output') this.term.write(read.bytes);
-      else this.onCoreEvent(read.event);
+      else this.onCoreEvent(read.event, attempt);
     };
 
     try {
@@ -108,14 +110,32 @@ export class TerminalView {
     } catch (error) {
       if (attempt !== this.attempt) return;
       this.replaying = false;
-      this.fit.fit();
+      this.fitToWindow();
       this.hooks.onProblem(String(error));
     }
   }
 
   dispose(): void {
+    this.attempt++;
     this.observer.disconnect();
     this.term.dispose();
+  }
+
+  /**
+   * Sizes the terminal to the window. While attached, asks the core, which answers with
+   * `resized` at its place in the output; while the record is read, waits for `live`; with no
+   * connection, sizes the terminal at once.
+   */
+  private fitToWindow(): void {
+    if (this.replaying) return;
+    if (!this.live) {
+      this.fit.fit();
+      return;
+    }
+    const size = this.fit.proposeDimensions();
+    if (size && Number.isFinite(size.cols) && Number.isFinite(size.rows)) {
+      this.sendSize(size.cols, size.rows);
+    }
   }
 
   private sendSize(cols: number, rows: number): void {
@@ -128,32 +148,38 @@ export class TerminalView {
       case 'send':
         void invoke('send_input', { data: toBytes(data) }).catch(() => {});
         break;
-      case 'restart':
+      case 'restart': {
         // Stays 'starting' until the core says a new shell runs, or says why not.
         this.shell = 'starting';
-        void invoke('restart_shell').catch((error) => this.restartFailed(String(error)));
+        const attempt = this.attempt;
+        void invoke('restart_shell').catch((error) => {
+          if (attempt === this.attempt) this.restartFailed(String(error));
+        });
         break;
+      }
       case 'ignore':
         break;
     }
   }
 
-  private onCoreEvent(event: CoreEvent): void {
+  private onCoreEvent(event: CoreEvent, attempt: number): void {
     switch (event.type) {
       case 'attached':
         startRecord(this.term, event.cols, event.rows);
         break;
       case 'resized':
-        resizeInRecord(this.term, event.cols, event.rows);
+        resizeAt(this.term, event.cols, event.rows);
         break;
       case 'live':
-        endRecord(this.term, () => {
-          this.replaying = false;
-          this.fit.fit();
-          this.live = true;
-          // Always, even if the size did not change here: the core may have another one.
-          this.sendSize(this.term.cols, this.term.rows);
-        });
+        endRecord(
+          this.term,
+          () => attempt === this.attempt,
+          () => {
+            this.replaying = false;
+            this.live = true;
+            this.fitToWindow();
+          },
+        );
         break;
       case 'shell_exited': {
         this.shell = 'ended';
@@ -162,8 +188,11 @@ export class TerminalView {
         break;
       }
       case 'disconnected':
+        // What this connection still has in xterm.js's write queue changes nothing now.
+        this.attempt++;
         this.live = false;
         this.replaying = false;
+        this.fitToWindow();
         this.hooks.onProblem('티모 코어와 연결이 끊겼습니다. 코어가 끝났을 수 있습니다.');
         break;
       case 'shell_started':

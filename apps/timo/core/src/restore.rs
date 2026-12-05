@@ -12,9 +12,14 @@
 //! A window that stayed attached read the same bytes at the same sizes, so both end up the
 //! same.
 //!
+//! A window that stays attached changes its size only when the core tells it (`Resized`), at
+//! the same place in the output as the record has it. zm-docs DEC-0291 chose this way of
+//! restoring the screen.
+//!
 //! The record is cut when it passes 16 MiB of output, so it does not grow for ever. Then the
 //! screen parser's state, redrawn (`Screens::restore_bytes`), starts the new record; what
-//! vt100 reads differently from xterm.js is lost at that place (known limit, README).
+//! vt100 reads differently from xterm.js is lost at that place (a known limit DEC-0291
+//! accepted, hardening backlog H-129).
 //!
 //! The screen parser also answers the terminal queries (`replies`). It reads the output only
 //! up to the last place where nothing is unfinished (`stream::Held`), so a cut is never made

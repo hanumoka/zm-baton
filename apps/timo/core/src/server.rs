@@ -3,15 +3,16 @@
 use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
-use timo_ipc::{BoxConn, Control, Frame, FrameCodec, PROTOCOL_VERSION};
+use timo_ipc::{Agreed, BoxConn, Control, Frame, FrameCodec, PROTOCOL_VERSION, Programs};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_util::codec::Framed;
 
 use crate::restore::Step;
+use crate::stream;
 use crate::terminal::{Event, Terminal};
 
-/// Output is sent in pieces this large or smaller.
+/// Output is sent in pieces this large or smaller, cut between characters.
 const CHUNK: usize = 64 * 1024;
 
 type Conn = Framed<BoxConn, FrameCodec>;
@@ -21,7 +22,7 @@ async fn send(conn: &mut Conn, control: Control) -> std::io::Result<()> {
 }
 
 async fn send_output(conn: &mut Conn, bytes: &[u8]) -> std::io::Result<()> {
-    for piece in bytes.chunks(CHUNK) {
+    for piece in stream::pieces(bytes, CHUNK) {
         conn.feed(Frame::Output(bytes::Bytes::copy_from_slice(piece)))
             .await?;
     }
@@ -55,9 +56,9 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
                     }
                     Frame::Control(Control::Attach {}) => {
                         let attachment = terminal.attach();
-                        let (record, shell_running) = (attachment.record, attachment.shell_running);
+                        let (record, ended) = (attachment.record, attachment.ended);
                         events = Some(attachment.events);
-                        send_record(&mut conn, record, shell_running).await
+                        send_record(&mut conn, record, ended).await
                     }
                     Frame::Control(Control::Resize { cols, rows }) => {
                         terminal.resize(rows, cols);
@@ -76,13 +77,18 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
                         let query = Arc::clone(&terminal);
                         let programs = tokio::task::spawn_blocking(move || query.running_programs())
                             .await
-                            .unwrap_or(timo_ipc::Programs { known: false, programs: Vec::new() });
+                            .unwrap_or(Programs { known: false, programs: Vec::new() });
                         send(&mut conn, Control::Programs(programs)).await
                     }
-                    Frame::Control(Control::Shutdown) => {
-                        shutdown(&mut conn, &terminal).await;
-                        stop.notify_one();
-                        return;
+                    Frame::Control(Control::Shutdown { agreed }) => {
+                        match shutdown(&mut conn, &terminal, agreed).await {
+                            Ok(true) => {
+                                stop.notify_one();
+                                return;
+                            }
+                            Ok(false) => Ok(()),
+                            Err(e) => Err(e),
+                        }
                     }
                     // Unknown and unexpected messages are ignored, so newer clients still work.
                     _ => Ok(()),
@@ -94,6 +100,7 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
             event = next_event(&mut events) => {
                 let result = match event {
                     Some(Event::Output(bytes)) => send_output(&mut conn, &bytes).await,
+                    Some(Event::Resized { rows, cols }) => send(&mut conn, Control::Resized { cols, rows }).await,
                     Some(Event::ShellExited(code)) => send(&mut conn, Control::ShellExited { code }).await,
                     Some(Event::ShellStarted) => send(&mut conn, Control::ShellStarted).await,
                     None => {
@@ -114,7 +121,7 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
 async fn send_record(
     conn: &mut Conn,
     record: crate::restore::Record,
-    shell_running: bool,
+    ended: Option<Option<u32>>,
 ) -> std::io::Result<()> {
     send(
         conn,
@@ -132,8 +139,8 @@ async fn send_record(
         }
     }
     send(conn, Control::Live).await?;
-    if !shell_running {
-        send(conn, Control::ShellExited { code: None }).await?;
+    if let Some(code) = ended {
+        send(conn, Control::ShellExited { code }).await?;
     }
     Ok(())
 }
@@ -164,19 +171,32 @@ async fn handshake(conn: &mut Conn) -> std::io::Result<()> {
     }
 }
 
-/// Tells the client what is running, then ends the shell and those programs.
-async fn shutdown(conn: &mut Conn, terminal: &Arc<Terminal>) {
-    let list = Arc::clone(terminal);
-    let programs = tokio::task::spawn_blocking(move || list.running_programs().programs)
+/// Ends the shell, the programs under it and then the core, if the person agreed to end what
+/// runs now (zm-docs DEC-0290 2). Tells the client what runs either way: `ShuttingDown`, or
+/// `ProgramsChanged` and nothing is ended. Returns whether it ended them.
+async fn shutdown(
+    conn: &mut Conn,
+    terminal: &Arc<Terminal>,
+    agreed: Agreed,
+) -> std::io::Result<bool> {
+    let check = Arc::clone(terminal);
+    let checked = tokio::task::spawn_blocking(move || check.programs_to_end(&agreed))
         .await
-        .unwrap_or_default();
-    let _ = send(
-        conn,
-        Control::ShuttingDown {
-            programs: programs.clone(),
-        },
-    )
-    .await;
+        .unwrap_or_else(|_| {
+            Err(Programs {
+                known: false,
+                programs: Vec::new(),
+            })
+        });
+    let programs = match checked {
+        Ok(programs) => programs,
+        Err(programs) => {
+            send(conn, Control::ProgramsChanged(programs)).await?;
+            return Ok(false);
+        }
+    };
+    let _ = send(conn, Control::ShuttingDown(programs.clone())).await;
     let end = Arc::clone(terminal);
-    let _ = tokio::task::spawn_blocking(move || end.end(&programs)).await;
+    let _ = tokio::task::spawn_blocking(move || end.end(&programs.programs)).await;
+    Ok(true)
 }

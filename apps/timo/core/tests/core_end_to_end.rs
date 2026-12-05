@@ -1,15 +1,20 @@
 //! The core end to end, with this OS's real default shell, over the real channel:
 //! attach and see output, find a running program, attach again and read the record of the
 //! output, then shut down and check the program is gone (zm-docs DEC-0289 2, DEC-0290 1·2).
+//! Also: the shell's last output comes before the news that it ended, a client that attaches
+//! later gets its exit code, and a shell that cannot be restarted leaves the record.
 
 use std::num::NonZeroU16;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
+use portable_pty::CommandBuilder;
 use timo_core::{default_shell, serve};
 use timo_ipc::{
-    BoxConn, ConnectError, Control, Endpoint, Frame, FrameCodec, PROTOCOL_VERSION, ProgramInfo,
-    connect,
+    Agreed, BoxConn, ConnectError, Control, Endpoint, Frame, FrameCodec, PROTOCOL_VERSION,
+    Programs, connect,
 };
 use tokio::time::timeout;
 use tokio_util::codec::Framed;
@@ -81,6 +86,9 @@ async fn read_until(conn: &mut Conn, screen: &mut Screen, done: impl Fn(&str) ->
         while !done(&screen.text()) {
             match conn.next().await {
                 Some(Ok(Frame::Output(bytes))) => screen.parser.process(&bytes),
+                Some(Ok(Frame::Control(Control::Resized { rows, cols }))) => {
+                    screen.parser.set_size(size(rows), size(cols));
+                }
                 Some(Ok(_)) => {}
                 other => panic!("connection ended: {other:?}"),
             }
@@ -91,8 +99,22 @@ async fn read_until(conn: &mut Conn, screen: &mut Screen, done: impl Fn(&str) ->
 }
 
 /// Attaches as the window does: reads the record into a screen of the size it began with,
-/// changing the size where it says, then sizes the terminal to this client.
+/// changing the size where it says, then asks for this client's size. The core answers with
+/// `Resized`, which `read_until` applies.
 async fn attach(conn: &mut Conn) -> Screen {
+    let (screen, _) = attach_and_end(conn).await;
+    conn.send(Frame::Control(Control::Resize {
+        cols: COLS,
+        rows: ROWS,
+    }))
+    .await
+    .unwrap();
+    screen
+}
+
+/// Reads the record, and returns the screen and the exit code if the core said right after
+/// `Live` that the shell has ended (`None` if it did not say).
+async fn attach_and_end(conn: &mut Conn) -> (Screen, Option<Option<u32>>) {
     conn.send(Frame::Control(Control::Attach {})).await.unwrap();
     let mut screen = loop {
         match conn.next().await {
@@ -113,14 +135,36 @@ async fn attach(conn: &mut Conn) -> Screen {
             other => panic!("expected the record, got {other:?}"),
         }
     }
-    screen.parser.set_size(size(ROWS), size(COLS));
-    conn.send(Frame::Control(Control::Resize {
-        cols: COLS,
-        rows: ROWS,
-    }))
+    // The core sends what it knows right after `Live`; a short wait tells nothing from it.
+    let ended = match timeout(Duration::from_millis(500), conn.next()).await {
+        Ok(Some(Ok(Frame::Control(Control::ShellExited { code })))) => Some(code),
+        Ok(Some(Ok(Frame::Output(bytes)))) => {
+            screen.parser.process(&bytes);
+            None
+        }
+        _ => None,
+    };
+    (screen, ended)
+}
+
+/// Sends `Shutdown` and returns the core's answer.
+async fn shut_down(conn: &mut Conn, agreed: Agreed) -> Control {
+    conn.send(Frame::Control(Control::Shutdown { agreed }))
+        .await
+        .unwrap();
+    timeout(WAIT, async {
+        loop {
+            match conn.next().await {
+                Some(Ok(Frame::Control(
+                    answer @ (Control::ShuttingDown(_) | Control::ProgramsChanged(_)),
+                ))) => return answer,
+                Some(Ok(_)) => {}
+                other => panic!("expected an answer to Shutdown, got {other:?}"),
+            }
+        }
+    })
     .await
-    .unwrap();
-    screen
+    .expect("no answer to Shutdown")
 }
 
 async fn query_programs(endpoint: &Endpoint) -> timo_ipc::Programs {
@@ -154,9 +198,24 @@ async fn the_terminal_survives_detach_and_ends_on_shutdown() {
         tokio::spawn(async move { serve(&endpoint, default_shell()).await })
     };
 
-    // 1. Attach and run a command.
+    // 1. Attach and run a command. The size this client asked for comes back as `Resized`,
+    //    at its place in the output, for every client.
     let mut first = open(&endpoint).await;
     let mut screen = attach(&mut first).await;
+    let resized = timeout(WAIT, async {
+        loop {
+            match first.next().await {
+                Some(Ok(Frame::Output(bytes))) => screen.parser.process(&bytes),
+                Some(Ok(Frame::Control(Control::Resized { rows, cols }))) => return (rows, cols),
+                Some(Ok(_)) => {}
+                other => panic!("connection ended: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("no Resized");
+    assert_eq!(resized, (ROWS, COLS));
+    screen.parser.set_size(size(ROWS), size(COLS));
     first
         .send(Frame::Input("echo timo-marker-1\r".into()))
         .await
@@ -211,24 +270,26 @@ async fn the_terminal_survives_detach_and_ends_on_shutdown() {
         "{LONG_PROGRAM} should still run after the client left"
     );
 
-    // 5. Shut down: the core reports the program, ends it and stops serving.
-    second
-        .send(Frame::Control(Control::Shutdown))
-        .await
-        .unwrap();
-    let reported: Vec<ProgramInfo> = timeout(WAIT, async {
-        loop {
-            match second.next().await {
-                Some(Ok(Frame::Control(Control::ShuttingDown { programs }))) => return programs,
-                Some(Ok(_)) => {}
-                other => panic!("expected ShuttingDown, got {other:?}"),
-            }
-        }
-    })
-    .await
-    .expect("no ShuttingDown");
+    // 5. A shutdown agreed while nothing ran ends nothing: the program started since.
+    let changed = match shut_down(&mut second, Agreed::Only(Vec::new())).await {
+        Control::ProgramsChanged(programs) => programs,
+        other => panic!("expected ProgramsChanged, got {other:?}"),
+    };
+    assert!(changed.known, "{changed:?}");
     assert!(
-        reported.iter().any(|p| p.pid == running.pid),
+        changed.programs.iter().any(|p| p.pid == running.pid),
+        "{changed:?}"
+    );
+    assert!(is_running(running.pid), "{LONG_PROGRAM} must still run");
+
+    // 6. Agreed to what runs: the core reports the program, ends it and stops serving.
+    let reported: Programs = match shut_down(&mut second, Agreed::Only(changed.programs)).await {
+        Control::ShuttingDown(programs) => programs,
+        other => panic!("expected ShuttingDown, got {other:?}"),
+    };
+    assert!(reported.known, "{reported:?}");
+    assert!(
+        reported.programs.iter().any(|p| p.pid == running.pid),
         "{reported:?}"
     );
     timeout(WAIT, core)
@@ -244,5 +305,93 @@ async fn the_terminal_survives_detach_and_ends_on_shutdown() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    endpoint.remove_test_folder();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_exit_code_follows_the_last_output_and_a_failed_restart_keeps_the_record() {
+    let endpoint = Endpoint::for_test(&format!("e2e-exit-{}", std::process::id())).unwrap();
+    // The first shell is the real one; no later one can be started.
+    let starts = Arc::new(AtomicUsize::new(0));
+    let command: timo_core::ShellCommand = Arc::new(move || {
+        if starts.fetch_add(1, Ordering::SeqCst) == 0 {
+            (default_shell())()
+        } else {
+            CommandBuilder::new("timo-test-no-such-shell")
+        }
+    });
+    let core = {
+        let endpoint = endpoint.clone();
+        tokio::spawn(async move { serve(&endpoint, command).await })
+    };
+
+    // 1. The shell prints a line and ends with code 7. The quotes keep the typed line from
+    //    showing the marker: only the output does.
+    let mut first = open(&endpoint).await;
+    let mut screen = attach(&mut first).await;
+    first
+        .send(Frame::Input("echo timo-\"last\"; exit 7\r".into()))
+        .await
+        .unwrap();
+    let code = timeout(WAIT, async {
+        loop {
+            match first.next().await {
+                Some(Ok(Frame::Output(bytes))) => screen.parser.process(&bytes),
+                Some(Ok(Frame::Control(Control::Resized { rows, cols }))) => {
+                    screen.parser.set_size(size(rows), size(cols));
+                }
+                Some(Ok(Frame::Control(Control::ShellExited { code }))) => return code,
+                Some(Ok(_)) => {}
+                other => panic!("connection ended: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the shell did not end");
+    assert_eq!(code, Some(7));
+    assert!(
+        screen.text().contains("timo-last"),
+        "the last output should come before the end:\n{}",
+        screen.text()
+    );
+
+    // 2. No new shell can be started: the client is told, and nothing is reset.
+    first.send(Frame::Control(Control::Restart)).await.unwrap();
+    let answer = timeout(WAIT, async {
+        loop {
+            match first.next().await {
+                Some(Ok(Frame::Control(
+                    control @ (Control::Error { .. } | Control::ShellStarted),
+                ))) => {
+                    return control;
+                }
+                Some(Ok(Frame::Output(bytes))) => {
+                    panic!("output after a failed restart: {bytes:?}")
+                }
+                Some(Ok(_)) => {}
+                other => panic!("connection ended: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("no answer to Restart");
+    assert!(matches!(answer, Control::Error { .. }), "{answer:?}");
+
+    // 3. A client that attaches now reads the same output and the same exit code.
+    let mut second = open(&endpoint).await;
+    let (later, ended) = attach_and_end(&mut second).await;
+    assert!(later.text().contains("timo-last"), "{}", later.text());
+    assert_eq!(ended, Some(Some(7)));
+
+    // 4. Nothing runs: the core ends.
+    assert!(matches!(
+        shut_down(&mut second, Agreed::Only(Vec::new())).await,
+        Control::ShuttingDown(_)
+    ));
+    timeout(WAIT, core)
+        .await
+        .expect("the core did not stop")
+        .unwrap()
+        .unwrap();
     endpoint.remove_test_folder();
 }

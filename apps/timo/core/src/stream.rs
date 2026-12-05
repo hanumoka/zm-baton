@@ -3,14 +3,17 @@
 //! 1. `SevenBit` rewrites the C1 controls a program may send as UTF-8 (U+0080 to U+009F) into
 //!    7-bit forms that xterm.js reads the same way. vt100 reads U+009B as a character and
 //!    xterm.js as the start of a control sequence; after the rewrite both read the same bytes
-//!    the same way. Everything after this step (windows, record, screen state) gets the
-//!    rewritten bytes.
+//!    the same way. It also holds back a character that a read ends inside until the rest of
+//!    it comes: xterm.js 6.0.0 drops a character cut after its second byte, so the windows and
+//!    the record get only whole characters, and read the same text however the output was
+//!    cut. Everything after this step (windows, record, screen state) gets these bytes.
 //! 2. `Held` decides how much of the output the screen state may read now. A read can end
-//!    inside a character or a control sequence, and the screen state is copied (for a
-//!    checkpoint of the record, `restore`) only at a place where nothing is unfinished. The
-//!    windows get every byte at once; only the screen state waits.
+//!    inside a control sequence, and the screen state is copied (for a checkpoint of the
+//!    record, `restore`) only at a place where nothing is unfinished. The windows get every
+//!    byte at once; only the screen state waits.
 //! 3. `alternate_switches` finds where the output switches to the alternate screen, read by
 //!    the same parser vt100 uses, so `restore::Screens` can copy the normal screen first.
+//! 4. `pieces` cuts output into frames between characters, for the same reason as 1.
 
 /// A sequence still unfinished after this many bytes is dropped (see `Held::pass`).
 const MAX_TAIL: usize = 1024 * 1024;
@@ -44,39 +47,92 @@ fn seven_bit(c1: u8) -> &'static [u8] {
     }
 }
 
-/// Rewrites C1 controls sent as UTF-8 (0xC2 0x80 to 0xC2 0x9F) across reads.
+/// Rewrites C1 controls sent as UTF-8 (0xC2 0x80 to 0xC2 0x9F), and holds back a character
+/// a read ends inside until its next read.
 #[derive(Debug, Default)]
 pub struct SevenBit {
-    /// A 0xC2 that ended the last read.
-    carry: bool,
+    /// The start of a character the last read ended inside (at most three bytes).
+    carry: Vec<u8>,
 }
 
 impl SevenBit {
+    /// The bytes to send on: whole characters only, C1 controls rewritten.
     pub fn convert(&mut self, read: &[u8]) -> Vec<u8> {
-        if !self.carry && !read.contains(&0xc2) {
-            return read.to_vec();
-        }
-        let mut out = Vec::with_capacity(read.len() + 8);
-        let mut after_c2 = std::mem::take(&mut self.carry);
-        for &byte in read {
-            if after_c2 {
-                after_c2 = false;
-                if (0x80..=0x9f).contains(&byte) {
-                    out.extend_from_slice(seven_bit(byte));
-                    continue;
-                }
-                out.push(0xc2);
-            }
-            if byte == 0xc2 {
-                after_c2 = true;
-            } else {
-                out.push(byte);
-            }
-        }
-        // 0xC2 alone shows nothing until its next byte comes, here or in a terminal.
-        self.carry = after_c2;
-        out
+        let mut data = std::mem::take(&mut self.carry);
+        data.extend_from_slice(read);
+        let whole = whole_characters(&data);
+        // A character not finished yet shows nothing until the rest comes, here or in a
+        // terminal.
+        self.carry = data.split_off(whole);
+        rewrite_c1(&data)
     }
+}
+
+/// How many bytes of `bytes` end between characters: all of them, unless they end inside a
+/// UTF-8 character, whose start is then left out. Bytes that are not UTF-8 count as whole.
+fn whole_characters(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    for back in 1..=len.min(4) {
+        let at = len - back;
+        let byte = bytes[at];
+        if is_continuation(byte) {
+            continue;
+        }
+        let needed = match byte {
+            0xc0..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf7 => 4,
+            _ => 1,
+        };
+        return if back < needed { at } else { len };
+    }
+    len
+}
+
+/// A byte in the middle of a UTF-8 character: 10xxxxxx.
+fn is_continuation(byte: u8) -> bool {
+    byte & 0xc0 == 0x80
+}
+
+fn rewrite_c1(data: &[u8]) -> Vec<u8> {
+    if !data.contains(&0xc2) {
+        return data.to_vec();
+    }
+    let mut out = Vec::with_capacity(data.len() + 8);
+    let mut bytes = data.iter().copied().peekable();
+    while let Some(byte) = bytes.next() {
+        match bytes.peek() {
+            Some(&next) if byte == 0xc2 && (0x80..=0x9f).contains(&next) => {
+                bytes.next();
+                out.extend_from_slice(seven_bit(next));
+            }
+            _ => out.push(byte),
+        }
+    }
+    out
+}
+
+/// `bytes` in pieces of at most `max` bytes, each cut between UTF-8 characters (see
+/// `SevenBit`). Where the bytes are not UTF-8, a piece is cut at `max`.
+pub fn pieces(bytes: &[u8], max: usize) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut rest = bytes;
+    while rest.len() > max {
+        let mut cut = max;
+        while cut + 3 > max && cut > 0 && is_continuation(rest[cut]) {
+            cut -= 1;
+        }
+        if cut == 0 || is_continuation(rest[cut]) {
+            cut = max;
+        }
+        let (piece, after) = rest.split_at(cut);
+        out.push(piece);
+        rest = after;
+    }
+    if !rest.is_empty() {
+        out.push(rest);
+    }
+    out
 }
 
 /// The output the screen state has not read yet, because it ends inside a character or a
@@ -117,18 +173,21 @@ impl Held {
 /// were found unfinished before.
 ///
 /// An unfinished tail starts at an escape (an escape inside any sequence ends that sequence
-/// and starts a new one) or at the first byte of a character. Places in the new bytes are
-/// tried from the end. If none is found, nothing is cut: the screen state then waits for
-/// more, which is always safe.
+/// and starts a new one), or at the first byte of a character the data ends inside, which
+/// can only be among its last four bytes. Places in the new bytes are tried from the end. If
+/// none is found, nothing is cut: the screen state then waits for more, which is always safe.
+/// Characters inside an unfinished title are never tried, so a finished query before such a
+/// title is read at once.
 fn cut_point(data: &[u8], old: usize) -> usize {
     if ends_clean(data) {
         return data.len();
     }
+    let len = data.len();
     data.iter()
         .enumerate()
         .skip(old)
         .rev()
-        .filter(|(_, byte)| **byte == 0x1b || **byte >= 0xc0)
+        .filter(|&(at, &byte)| byte == 0x1b || (byte >= 0xc0 && len - at <= 4))
         .take(MAX_TRIES)
         .map(|(at, _)| at)
         .find(|&at| ends_clean(&data[..at]))
@@ -292,6 +351,62 @@ mod tests {
         assert_eq!(seven.convert("\u{a0}é".as_bytes()), "\u{a0}é".as_bytes());
         assert_eq!(seven.convert(b"\xc2"), b"");
         assert_eq!(seven.convert(b"\xa9"), "\u{a9}".as_bytes());
+    }
+
+    #[test]
+    fn every_piece_sent_on_ends_between_characters() {
+        // 3- and 4-byte characters, a C1 control, and a character next to an escape.
+        let text = "퀀텀Z 🫠é\u{9b}6n한\x1b[m".as_bytes();
+        let mut whole = SevenBit::default();
+        let expected = whole.convert(text);
+        for split in 0..=text.len() {
+            let mut seven = SevenBit::default();
+            let first = seven.convert(&text[..split]);
+            let second = seven.convert(&text[split..]);
+            assert!(std::str::from_utf8(&first).is_ok(), "split at {split}");
+            assert!(std::str::from_utf8(&second).is_ok(), "split at {split}");
+            assert_eq!([first, second].concat(), expected, "split at {split}");
+        }
+        // One byte at a time: nothing is lost either.
+        let mut seven = SevenBit::default();
+        let mut sent = Vec::new();
+        for byte in text {
+            let piece = seven.convert(std::slice::from_ref(byte));
+            assert!(std::str::from_utf8(&piece).is_ok());
+            sent.extend(piece);
+        }
+        assert_eq!(sent, expected);
+    }
+
+    #[test]
+    fn pieces_are_cut_between_characters() {
+        let text = "가나다🫠라".repeat(7);
+        let bytes = text.as_bytes();
+        for max in 4..=20 {
+            let cut = pieces(bytes, max);
+            assert_eq!(cut.concat(), bytes, "max {max}");
+            for piece in &cut {
+                assert!(piece.len() <= max, "max {max}");
+                assert!(std::str::from_utf8(piece).is_ok(), "max {max}: {piece:?}");
+            }
+        }
+        // Bytes that are not UTF-8 are cut at the limit.
+        let odd = [0x80u8; 10];
+        assert_eq!(pieces(&odd, 4), vec![&odd[..4], &odd[4..8], &odd[8..]]);
+        assert!(pieces(b"", 4).is_empty());
+    }
+
+    #[test]
+    fn a_finished_query_before_an_unfinished_title_is_read_at_once() {
+        let mut read = b"ok\x1b[6n".to_vec();
+        read.extend_from_slice(b"\x1b]0;");
+        read.extend("한글 제목".repeat(10).as_bytes());
+        let mut held = Held::default();
+        let (ready, cancelled) = held.pass(&read);
+        assert!(!cancelled);
+        assert_eq!(ready, b"ok\x1b[6n");
+        let (ready, _) = held.pass(b"\x07");
+        assert_eq!(ready.len(), read.len() - 6 + 1);
     }
 
     #[test]

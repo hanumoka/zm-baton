@@ -18,8 +18,10 @@ use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 /// Version of this protocol. A peer that sends another version is refused.
 ///
 /// 2: the core sends its record of the output on attach (`Attached`, `Resized`, `Live`) instead
-/// of a redrawn screen, `Attach` no longer sizes the terminal, and `ShellStarted` follows every
-/// restart. A version 1 core is refused, so a window never waits for a message it cannot send.
+/// of a redrawn screen, `Attach` no longer sizes the terminal, the core tells every client when
+/// the size changes (`Resized`), `ShellStarted` follows every restart, and `Shutdown` names what
+/// the person agreed to end. A version 1 core is refused, so a window never waits for a message
+/// it cannot send.
 pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Largest frame either side accepts. Output is sent in chunks well below this.
@@ -56,6 +58,17 @@ pub struct Programs {
     pub programs: Vec<ProgramInfo>,
 }
 
+/// What the person agreed to end when they quit (zm-docs DEC-0290 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Agreed {
+    /// Whatever runs: they were told that what runs could not be found out.
+    Anything,
+    /// These programs and what runs under them, and nothing else. An empty list: they were
+    /// not asked, because nothing ran.
+    Only(Vec<ProgramInfo>),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Control {
@@ -78,14 +91,17 @@ pub enum Control {
         cols: u16,
         rows: u16,
     },
-    /// Core to client, within the record: the terminal had this size from here on.
+    /// Core to client: the terminal has this size from here on. Sent within the record and
+    /// live, at the same place in the output for every client, so a window changes its size
+    /// only when told and not when it asks.
     Resized {
         cols: u16,
         rows: u16,
     },
     /// Core to client: the record has been sent; what follows is live.
     Live,
-    /// Client to core: the client terminal changed size.
+    /// Client to core: the client's window has room for this size. The core answers every
+    /// client with `Resized` if the size changes.
     Resize {
         cols: u16,
         rows: u16,
@@ -95,7 +111,8 @@ pub enum Control {
     Restart,
     /// Core to client: a new shell runs; output from it follows.
     ShellStarted,
-    /// Core to client: the shell ended.
+    /// Core to client: the shell ended. Sent after the last output the core read from it, and
+    /// to a client that attaches after that, right after `Live`.
     ShellExited {
         code: Option<u32>,
     },
@@ -103,12 +120,16 @@ pub enum Control {
     QueryPrograms,
     /// Core to client, answer to `QueryPrograms`.
     Programs(Programs),
-    /// Client to core: end the terminal and the core.
-    Shutdown,
-    /// Core to client, answer to `Shutdown`: what was running under the shell when it started.
-    ShuttingDown {
-        programs: Vec<ProgramInfo>,
+    /// Client to core: end the terminal and the core, if what runs is what the person agreed
+    /// to end. Otherwise the core answers `ProgramsChanged` and keeps running.
+    Shutdown {
+        agreed: Agreed,
     },
+    /// Core to client, answer to `Shutdown`: what ran under the shell when it began to end.
+    ShuttingDown(Programs),
+    /// Core to client, answer to `Shutdown`: something runs that the person did not agree to
+    /// end, or what runs could not be found out. Nothing was ended; ask again with this.
+    ProgramsChanged(Programs),
     Error {
         message: String,
     },
@@ -217,6 +238,20 @@ mod tests {
                 }],
             })),
             Frame::Control(Control::ShellExited { code: None }),
+            Frame::Control(Control::Shutdown {
+                agreed: Agreed::Only(vec![]),
+            }),
+            Frame::Control(Control::Shutdown {
+                agreed: Agreed::Anything,
+            }),
+            Frame::Control(Control::ShuttingDown(Programs {
+                known: false,
+                programs: vec![],
+            })),
+            Frame::Control(Control::ProgramsChanged(Programs {
+                known: true,
+                programs: vec![],
+            })),
             Frame::Control(Control::ShellStarted),
             Frame::Control(Control::Attach {}),
             Frame::Control(Control::Attached { cols: 80, rows: 24 }),
@@ -256,6 +291,19 @@ mod tests {
             codec.decode(&mut buf).unwrap(),
             Some(Frame::Control(Control::Attach {}))
         );
+    }
+
+    #[test]
+    fn a_shutdown_that_does_not_say_what_was_agreed_is_refused() {
+        let mut codec = FrameCodec::new();
+        let mut buf = BytesMut::new();
+        let mut body = BytesMut::new();
+        body.put_u8(KIND_CONTROL);
+        body.extend_from_slice(br#"{"type":"shutdown"}"#);
+        LengthDelimitedCodec::new()
+            .encode(body.freeze(), &mut buf)
+            .unwrap();
+        assert!(codec.decode(&mut buf).is_err());
     }
 
     #[test]

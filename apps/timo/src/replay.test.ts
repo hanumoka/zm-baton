@@ -1,7 +1,7 @@
 import { Terminal } from '@xterm/xterm';
 import { describe, expect, it } from 'vitest';
 
-import { endRecord, resizeInRecord, startRecord } from './replay';
+import { endRecord, resizeAt, startRecord } from './replay';
 
 /**
  * A window that attaches and reads the core's record must end up where a window that stayed
@@ -95,9 +95,15 @@ async function replayed(steps: Step[]): Promise<Terminal> {
   startRecord(term, START.cols, START.rows);
   for (const step of steps) {
     if ('output' in step) term.write(step.output);
-    else resizeInRecord(term, step.cols, step.rows);
+    else resizeAt(term, step.cols, step.rows);
   }
-  await new Promise<void>((done) => endRecord(term, done));
+  await new Promise<void>((done) =>
+    endRecord(
+      term,
+      () => true,
+      () => done(),
+    ),
+  );
   return term;
 }
 
@@ -124,6 +130,54 @@ describe('the record of the output', () => {
     expect(term.buffer.active.type).toBe('normal');
     expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe('fresh');
     expect([term.cols, term.rows]).toEqual([START.cols, START.rows]);
+    term.dispose();
+  });
+
+  it('changes the size after the output that came before it, read or not', async () => {
+    // The core sends output written at 20 columns on the alternate screen, then `resized`
+    // to 8. A window that has not read the output yet still reads it at 20 columns.
+    const output = encoder.encode('\x1b[?1049h\x1b[H\x1b[2J' + 'x'.repeat(5000) + '\x1b[1;12HX');
+    const late = terminal(20, 5);
+    late.write(output);
+    resizeAt(late, 8, 5);
+    await write(late, new Uint8Array());
+
+    const inOrder = terminal(20, 5);
+    await write(inOrder, output);
+    inOrder.resize(8, 5);
+    expect(snapshot(late)).toEqual(snapshot(inOrder));
+    late.dispose();
+    inOrder.dispose();
+  });
+
+  it('leaves the next connection alone when the one that sent `live` has ended', async () => {
+    const term = terminal(20, 5);
+    let connection = 1;
+    let live = false;
+    // A large record is still being read when `live` comes, and the connection then ends.
+    term.write(encoder.encode('line\r\n'.repeat(20000)));
+    const sentBy = connection;
+    endRecord(
+      term,
+      () => sentBy === connection,
+      () => {
+        live = true;
+      },
+    );
+    connection = 2;
+    await write(term, new Uint8Array());
+    expect(live).toBe(false);
+
+    // The current connection's `live` still counts.
+    endRecord(
+      term,
+      () => connection === 2,
+      () => {
+        live = true;
+      },
+    );
+    await write(term, new Uint8Array());
+    expect(live).toBe(true);
     term.dispose();
   });
 });

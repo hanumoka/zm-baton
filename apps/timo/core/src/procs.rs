@@ -18,6 +18,7 @@
 //! handle for a process that is not the core's own child, so there the core ends only its
 //! own shell (`terminal`) and reports what else is left.
 
+#[cfg(not(target_os = "macos"))]
 use std::collections::HashMap;
 use std::ffi::OsString;
 
@@ -77,14 +78,91 @@ pub fn liveness(program: &ProgramInfo) -> Liveness {
     }
 }
 
+/// A process under the root, and whether it is one of some agreed processes or under one
+/// (see `walk`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub program: ProgramInfo,
+    pub agreed: bool,
+}
+
 /// Every process under `root`, not including `root`. None if that cannot be known: the
-/// process list cannot be read, `root` is not running, or a process that may be under it
+/// processes cannot be listed, `root` is not running, or a process that may be under it
 /// cannot be read.
 pub fn descendants(root: &ProgramInfo) -> Option<Vec<ProgramInfo>> {
+    walk(root, &[]).map(|found| found.into_iter().map(|f| f.program).collect())
+}
+
+/// Every process under `root`, each marked whether it is one of `agreed` (same pid and start
+/// time) or under one of them. None as for `descendants`.
+pub fn walk(root: &ProgramInfo, agreed: &[ProgramInfo]) -> Option<Vec<Found>> {
     if liveness(root) != Liveness::Running {
         return None;
     }
-    let system = processes_with(ProcessesToUpdate::All, ProcessRefreshKind::nothing())?;
+    tree(root, platform::children()?, read, agreed)
+}
+
+/// The processes under `root`. `children` lists the pids the OS puts under a pid, or None if
+/// it cannot say. Each is read again, and counts only if that read names the same parent and
+/// a start no earlier than the parent's. A pid that went to another process meanwhile, or to
+/// a process that a former owner of the parent's pid started, is left out.
+fn tree(
+    root: &ProgramInfo,
+    mut children: impl FnMut(u32) -> Option<Vec<u32>>,
+    read: impl Fn(u32) -> Read,
+    agreed: &[ProgramInfo],
+) -> Option<Vec<Found>> {
+    let mut found: Vec<Found> = Vec::new();
+    let mut queue = vec![(root.pid, root.start_time, false)];
+    while let Some((parent, parent_start, parent_agreed)) = queue.pop() {
+        for pid in children(parent)? {
+            match read(pid) {
+                Read::Ended => {}
+                Read::Unknown => return None,
+                Read::Running(now) => {
+                    if now.parent != Some(parent) || now.start_time < parent_start {
+                        continue;
+                    }
+                    if found.iter().any(|f| f.program.pid == pid) {
+                        continue;
+                    }
+                    let program = ProgramInfo {
+                        pid,
+                        name: now.name,
+                        start_time: now.start_time,
+                    };
+                    // The same process: same pid and start time (the name may read differently).
+                    let agreed = parent_agreed
+                        || agreed
+                            .iter()
+                            .any(|a| a.pid == pid && a.start_time == program.start_time);
+                    queue.push((pid, program.start_time, agreed));
+                    found.push(Found { program, agreed });
+                }
+            }
+        }
+    }
+    Some(found)
+}
+
+/// The children of each pid, from one list of every process (sysinfo). None if the list
+/// could not be read: sysinfo then leaves it empty, and an empty list would say that nothing
+/// runs. At least this process runs, so a list without it was not read.
+#[cfg(not(target_os = "macos"))]
+fn listed_children() -> Option<impl FnMut(u32) -> Option<Vec<u32>>> {
+    let mut system = System::new().ok()?;
+    let updated = system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    if updated == 0
+        || !system
+            .processes()
+            .contains_key(&Pid::from_u32(std::process::id()))
+    {
+        return None;
+    }
     let mut listed: HashMap<u32, Vec<u32>> = HashMap::new();
     for (pid, process) in system.processes() {
         if let Some(parent) = process.parent() {
@@ -94,43 +172,7 @@ pub fn descendants(root: &ProgramInfo) -> Option<Vec<ProgramInfo>> {
                 .push(pid.as_u32());
         }
     }
-    tree(root, &listed, read)
-}
-
-/// The processes under `root`. `listed` says which pids the process list put under which
-/// parent; each is read again, and counts only if that read names the same parent and a
-/// start no earlier than the parent's. A pid that went to another process meanwhile, or to a
-/// process that a former owner of the parent's pid started, is left out.
-fn tree(
-    root: &ProgramInfo,
-    listed: &HashMap<u32, Vec<u32>>,
-    read: impl Fn(u32) -> Read,
-) -> Option<Vec<ProgramInfo>> {
-    let mut found = Vec::new();
-    let mut queue = vec![(root.pid, root.start_time)];
-    while let Some((parent, parent_start)) = queue.pop() {
-        for &pid in listed.get(&parent).into_iter().flatten() {
-            match read(pid) {
-                Read::Ended => {}
-                Read::Unknown => return None,
-                Read::Running(now) => {
-                    if now.parent != Some(parent) || now.start_time < parent_start {
-                        continue;
-                    }
-                    if found.iter().any(|p: &ProgramInfo| p.pid == pid) {
-                        continue;
-                    }
-                    queue.push((pid, now.start_time));
-                    found.push(ProgramInfo {
-                        pid,
-                        name: now.name,
-                        start_time: now.start_time,
-                    });
-                }
-            }
-        }
-    }
-    Some(found)
+    Some(move |parent| Some(listed.remove(&parent).unwrap_or_default()))
 }
 
 fn processes_with(which: ProcessesToUpdate<'_>, kind: ProcessRefreshKind) -> Option<System> {
@@ -186,6 +228,10 @@ mod platform {
     };
 
     use super::{Read, Snapshot};
+
+    pub fn children() -> Option<impl FnMut(u32) -> Option<Vec<u32>>> {
+        super::listed_children()
+    }
 
     /// `PROCESS_BASIC_INFORMATION` (winternl.h).
     #[repr(C)]
@@ -308,6 +354,54 @@ mod platform {
 mod platform {
     use super::{Read, Snapshot};
 
+    /// `PROC_PPID_ONLY` in libproc.h: list the processes whose parent is the given pid.
+    const PROC_PPID_ONLY: u32 = 6;
+
+    /// The kernel lists the children of each pid when asked (`proc_listpids`), so a pid the
+    /// process list could not read is never taken for one without a parent.
+    pub fn children() -> Option<impl FnMut(u32) -> Option<Vec<u32>>> {
+        Some(child_pids)
+    }
+
+    /// The pids whose parent is `parent`. None if the kernel did not say.
+    fn child_pids(parent: u32) -> Option<Vec<u32>> {
+        let width = std::mem::size_of::<libc::pid_t>();
+        let mut capacity = 64usize;
+        loop {
+            let mut pids: Vec<libc::pid_t> = vec![0; capacity];
+            let size = libc::c_int::try_from(capacity * width).ok()?;
+            // SAFETY: this thread's errno, cleared to tell an error from a list of none.
+            unsafe { *libc::__error() = 0 };
+            // SAFETY: the buffer holds `size` bytes.
+            let bytes = unsafe {
+                libc::proc_listpids(PROC_PPID_ONLY, parent, pids.as_mut_ptr().cast(), size)
+            };
+            if bytes < 0 {
+                return None;
+            }
+            if bytes == 0 {
+                let error = std::io::Error::last_os_error().raw_os_error();
+                return (error == Some(0)).then(Vec::new);
+            }
+            if bytes >= size {
+                // The list may not have fit; it is read again with more room.
+                if capacity >= 1 << 16 {
+                    return None;
+                }
+                capacity *= 4;
+                continue;
+            }
+            let count = usize::try_from(bytes).ok()? / width;
+            return Some(
+                pids[..count]
+                    .iter()
+                    .filter_map(|&pid| u32::try_from(pid).ok())
+                    .filter(|&pid| pid != 0)
+                    .collect(),
+            );
+        }
+    }
+
     /// `SZOMB` in the BSD process status: ended, waiting for its parent to collect it.
     const ZOMBIE: u32 = 5;
 
@@ -359,6 +453,10 @@ mod platform {
 mod platform {
     use super::{Read, Snapshot};
 
+    pub fn children() -> Option<impl FnMut(u32) -> Option<Vec<u32>>> {
+        super::listed_children()
+    }
+
     pub fn read(pid: u32) -> Read {
         let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => stat,
@@ -390,6 +488,7 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
 
@@ -425,11 +524,21 @@ mod tests {
         })
     }
 
+    /// The pids a fake list puts under each parent.
+    fn listed(pairs: &[(u32, &[u32])]) -> impl FnMut(u32) -> Option<Vec<u32>> {
+        let map: HashMap<u32, Vec<u32>> = pairs.iter().map(|(p, c)| (*p, c.to_vec())).collect();
+        move |parent| Some(map.get(&parent).cloned().unwrap_or_default())
+    }
+
+    fn pids(found: &[Found]) -> Vec<u32> {
+        found.iter().map(|f| f.program.pid).collect()
+    }
+
     #[test]
     fn a_pid_that_went_to_another_process_is_not_taken_as_a_child() {
         let root = program(10, 100);
         // The list put 11, 12 and 13 under 10; 14 under 11.
-        let listed = HashMap::from([(10, vec![11, 12, 13]), (11, vec![14])]);
+        let children = listed(&[(10, &[11, 12, 13]), (11, &[14])]);
         let table = |pid| match pid {
             // Still the child the list saw.
             11 => running(10, 150),
@@ -441,28 +550,62 @@ mod tests {
             14 => running(11, 170),
             _ => Read::Ended,
         };
-        let found: Vec<u32> = tree(&root, &listed, table)
-            .unwrap()
-            .iter()
-            .map(|p| p.pid)
-            .collect();
-        assert_eq!(found, vec![11, 14]);
+        let found = tree(&root, children, table, &[]).unwrap();
+        assert_eq!(pids(&found), vec![11, 14]);
     }
 
     #[test]
     fn a_child_that_cannot_be_read_makes_the_tree_unknown() {
         let root = program(10, 100);
-        let listed = HashMap::from([(10, vec![11, 12])]);
         let table = |pid| match pid {
             11 => Read::Ended,
             _ => Read::Unknown,
         };
-        assert_eq!(tree(&root, &listed, table), None);
+        assert_eq!(tree(&root, listed(&[(10, &[11, 12])]), table, &[]), None);
         let table = |pid| match pid {
             11 => Read::Ended,
             _ => running(10, 120),
         };
-        assert_eq!(tree(&root, &listed, table).unwrap().len(), 1);
+        let found = tree(&root, listed(&[(10, &[11, 12])]), table, &[]).unwrap();
+        assert_eq!(found.len(), 1);
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_makes_the_tree_unknown() {
+        let root = program(10, 100);
+        let table = |pid| running(if pid == 11 { 10 } else { 11 }, 150);
+        // The children of 10 are known, those of 11 are not.
+        let children = |parent| (parent == 10).then(|| vec![11]);
+        assert_eq!(tree(&root, children, table, &[]), None);
+    }
+
+    #[test]
+    fn what_is_under_an_agreed_program_counts_as_agreed() {
+        let root = program(10, 100);
+        let children = listed(&[(10, &[11, 12]), (11, &[13])]);
+        let table = |pid| match pid {
+            11 | 12 => running(10, 150),
+            13 => running(11, 160),
+            _ => Read::Ended,
+        };
+        let agreed = [ProgramInfo {
+            pid: 11,
+            name: "p11".into(),
+            start_time: 150,
+        }];
+        let found = tree(&root, children, table, &agreed).unwrap();
+        let marks: Vec<(u32, bool)> = found.iter().map(|f| (f.program.pid, f.agreed)).collect();
+        assert!(marks.contains(&(11, true)), "{marks:?}");
+        assert!(marks.contains(&(13, true)), "under 11: {marks:?}");
+        assert!(marks.contains(&(12, false)), "{marks:?}");
+        // The same pid with another start time is another process.
+        let later = [ProgramInfo {
+            start_time: 151,
+            ..agreed[0].clone()
+        }];
+        let children = listed(&[(10, &[11, 12]), (11, &[13])]);
+        let found = tree(&root, children, table, &later).unwrap();
+        assert!(found.iter().all(|f| !f.agreed));
     }
 
     /// Not run by itself: other tests start this test binary running only this, with or

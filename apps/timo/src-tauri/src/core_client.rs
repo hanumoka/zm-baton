@@ -24,8 +24,8 @@ use std::time::{Duration, Instant, SystemTime};
 use futures_util::{SinkExt, StreamExt};
 use timo_core::procs as core_procs;
 use timo_ipc::{
-    BoxConn, ConnectError, Control, Endpoint, Frame, FrameCodec, PROTOCOL_VERSION, ProgramInfo,
-    Programs,
+    Agreed, BoxConn, ConnectError, Control, Endpoint, Frame, FrameCodec, PROTOCOL_VERSION,
+    ProgramInfo, Programs,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::Framed;
@@ -264,31 +264,55 @@ fn start(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Holds the child until it ends, and ends it when asked. A request is answered when the
-/// child has ended, or when it could not be asked to end or did not end within five seconds;
-/// then the child is still held and can be asked again.
+/// Holds the child until it is seen to end, and ends it when asked. Only an end the OS
+/// reported lets the child go: if waiting for it fails, whether it ended is not known, and it
+/// stays held so the window can still report it and ask again.
+///
+/// A request is answered when the child has ended (Ok), or with why not: it could not be asked
+/// to end, did not end within five seconds, or waiting for it failed.
 async fn hold(
     mut child: tokio::process::Child,
     mut kill_requests: mpsc::UnboundedReceiver<oneshot::Sender<Result<(), String>>>,
     pid: u32,
     marker: String,
 ) {
+    // False once waiting has failed: then it is tried again only when asked to end the child.
+    let mut watching = true;
     loop {
         tokio::select! {
-            _ = child.wait() => break,
-            Some(reply) = kill_requests.recv() => {
+            status = child.wait(), if watching => match status {
+                Ok(_) => break,
+                Err(_) => watching = false,
+            },
+            request = kill_requests.recv() => {
+                // The slot let this child go; nothing is left to answer.
+                let Some(reply) = request else { return };
                 if let Err(e) = child.start_kill() {
                     let _ = reply.send(Err(e.to_string()));
                     continue;
                 }
-                if tokio::time::timeout(KILL_WAIT, child.wait()).await.is_ok() {
-                    let _ = reply.send(Ok(()));
-                    break;
+                match tokio::time::timeout(KILL_WAIT, child.wait()).await {
+                    Ok(Ok(_)) => {
+                        release(pid, &marker);
+                        let _ = reply.send(Ok(()));
+                        return;
+                    }
+                    Ok(Err(e)) => {
+                        watching = false;
+                        let _ = reply.send(Err(format!("끝났는지 확인하지 못했습니다: {e}")));
+                    }
+                    Err(_) => {
+                        let _ = reply.send(Err("5초 안에 끝나지 않았습니다".into()));
+                    }
                 }
-                let _ = reply.send(Err("5초 안에 끝나지 않았습니다".into()));
             }
         }
     }
+    release(pid, &marker);
+}
+
+/// Forgets the core of this start, once it is seen to have ended.
+fn release(pid: u32, marker: &str) {
     let mut slot = started();
     if slot
         .as_ref()
@@ -345,8 +369,13 @@ pub async fn end_own_core(pid: u32) -> Result<(), String> {
     };
     let (reply, answer) = oneshot::channel();
     if kill.send(reply).is_err() {
-        // The holder has stopped: the child ended.
-        return Ok(());
+        // The holder stopped. It lets the slot go only when it saw the child end.
+        return match started().as_ref() {
+            Some(started) if started.pid == pid => {
+                Err("티모 코어를 끝냈는지 확인하지 못했습니다.".into())
+            }
+            _ => Ok(()),
+        };
     }
     match tokio::time::timeout(KILL_WAIT + Duration::from_secs(2), answer).await {
         Ok(Ok(Ok(()))) => Ok(()),
@@ -356,12 +385,23 @@ pub async fn end_own_core(pid: u32) -> Result<(), String> {
     }
 }
 
-/// What the core reported when it was asked to end.
-pub struct Ending {
-    /// The core closed the connection and its process ended within the wait.
-    pub ended: bool,
-    /// What ran under the shell when the core began to end (its `ShuttingDown`).
-    pub listed: Vec<ProgramInfo>,
+/// How asking the core to end went.
+pub enum Ending {
+    /// The core closed the connection and its process ended within the wait. What ran under
+    /// the shell when it began to end (its `ShuttingDown`; unknown if it did not say).
+    Ended(Programs),
+    /// Something runs that the person did not agree to end: nothing was ended, and the
+    /// connection is still open.
+    Changed(Programs),
+    /// The core did not end within the wait. What it listed, as for `Ended`.
+    NotEnded(Programs),
+}
+
+fn unknown() -> Programs {
+    Programs {
+        known: false,
+        programs: Vec::new(),
+    }
 }
 
 impl Core {
@@ -386,38 +426,70 @@ impl Core {
         answer.unwrap_or_else(|_| Err(io::Error::other("the core did not answer")))
     }
 
-    /// Asks the core to end the terminal and itself, and waits up to `wait` for the
-    /// connection to close and for `process`, the core's process, to be gone.
-    pub async fn shutdown(mut self, wait: Duration, process: &ProgramInfo) -> Ending {
-        let mut listed = Vec::new();
-        let ended = tokio::time::timeout(wait, async {
-            if self.send(Control::Shutdown).await.is_ok() {
-                // The core answers `ShuttingDown` and then closes the connection.
-                while let Some(Ok(frame)) = self.conn.next().await {
-                    if let Frame::Control(Control::ShuttingDown { programs }) = frame {
-                        listed = programs;
-                    }
-                }
+    /// Asks the core to end the terminal and itself if what runs is what the person agreed
+    /// to end, and waits up to `wait` for the connection to close and for `process`, the
+    /// core's process, to be gone.
+    pub async fn shutdown(
+        &mut self,
+        agreed: &Agreed,
+        wait: Duration,
+        process: &ProgramInfo,
+    ) -> Ending {
+        let mut listed = None;
+        let outcome = tokio::time::timeout(wait, async {
+            if let Some(changed) = self.ask_to_end(agreed, &mut listed).await {
+                return Some(changed);
             }
             // The core closes this connection first and then exits. A process that cannot
             // be read counts as running until the wait is over.
             while core_procs::liveness(process) != core_procs::Liveness::Ended {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-        })
-        .await
-        .is_ok();
-        Ending { ended, listed }
-    }
-
-    /// Asks a core whose process is not known to end, and waits up to `wait` for it to
-    /// close the connection. Whether it ended cannot be checked.
-    pub async fn ask_to_end(mut self, wait: Duration) {
-        let _ = tokio::time::timeout(wait, async {
-            if self.send(Control::Shutdown).await.is_ok() {
-                while let Some(Ok(_)) = self.conn.next().await {}
-            }
+            None
         })
         .await;
+        match outcome {
+            Ok(Some(changed)) => Ending::Changed(changed),
+            Ok(None) => Ending::Ended(listed.unwrap_or_else(unknown)),
+            Err(_) => Ending::NotEnded(listed.unwrap_or_else(unknown)),
+        }
+    }
+
+    /// Asks a core whose process is not known to end, as `shutdown` does, and waits up to
+    /// `wait` for it to close the connection. Whether it ended cannot be checked. Returns
+    /// what runs if the core did not end because of it.
+    pub async fn ask_to_end_unchecked(
+        &mut self,
+        agreed: &Agreed,
+        wait: Duration,
+    ) -> Option<Programs> {
+        let mut listed = None;
+        tokio::time::timeout(wait, self.ask_to_end(agreed, &mut listed))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Sends `Shutdown` and reads the answers until the core closes the connection. Returns
+    /// what runs if the core answered `ProgramsChanged`; `listed` gets its `ShuttingDown`.
+    async fn ask_to_end(
+        &mut self,
+        agreed: &Agreed,
+        listed: &mut Option<Programs>,
+    ) -> Option<Programs> {
+        let shutdown = Control::Shutdown {
+            agreed: agreed.clone(),
+        };
+        if self.send(shutdown).await.is_err() {
+            return None;
+        }
+        while let Some(Ok(frame)) = self.conn.next().await {
+            match frame {
+                Frame::Control(Control::ShuttingDown(programs)) => *listed = Some(programs),
+                Frame::Control(Control::ProgramsChanged(programs)) => return Some(programs),
+                _ => {}
+            }
+        }
+        None
     }
 }

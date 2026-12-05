@@ -3,12 +3,14 @@
 //! 1. Wait for a core that is being started, and start none until this flow ends.
 //! 2. Ask the core which programs run in the terminal besides the shell. If any, or if that
 //!    cannot be found out, ask before going on.
-//! 3. Read the processes under the core, close the window, ask the core to end the terminal
-//!    and itself, and wait for its process to end.
-//! 4. If it has not ended within five seconds, offer 「강제로 끝내기」, only for a core this
-//!    window started (see `core_client`).
-//! 5. Name what still runs: the core, and the processes read in step 3 or listed by the core.
-//!    A process the OS does not describe is named as not checked, never as ended.
+//! 3. Read the processes under the core, close the window, and ask the core to end the
+//!    terminal and itself, naming what the person agreed to end. If something else runs by
+//!    then, the core ends nothing and says what runs: ask again with that, and repeat.
+//! 4. Wait for the core's process to end. If it has not ended within five seconds, offer
+//!    「강제로 끝내기」, only for a core this window started (see `core_client`).
+//! 5. Name what still runs: the processes read in step 3, those the person was shown, and
+//!    those the core listed. A process the OS does not describe is named as not checked,
+//!    never as ended; a list that could not be read is said to be incomplete.
 //! 6. End the app, which removes the tray icon.
 //!
 //! A core that takes the connection but never answers is stuck: 「강제로 끝내기」 is offered
@@ -23,9 +25,9 @@ use std::time::Duration;
 use tauri::AppHandle;
 use tauri::async_runtime::block_on;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-use timo_ipc::{ConnectError, ProgramInfo, Programs};
+use timo_ipc::{Agreed, ConnectError, ProgramInfo, Programs};
 
-use crate::core_client::{self, Core, OwnCore, ReachError};
+use crate::core_client::{self, Core, Ending, OwnCore, ReachError};
 use crate::procs::{self, Left};
 use crate::window;
 
@@ -70,28 +72,33 @@ fn run(app: &AppHandle) -> bool {
     };
     let core_process = core.pid.and_then(procs::core_process);
 
-    let programs = block_on(core.programs());
-    if let Some(text) = question(programs.as_ref().ok())
-        && !confirm(app, &text, "종료")
-    {
+    let programs = block_on(core.programs()).ok();
+    let mut shown = Vec::new();
+    let Some(mut agreed) = ask(app, programs.as_ref(), false, &mut shown) else {
         return false;
-    }
+    };
 
     let Some(core_process) = core_process else {
-        return unidentified(app, core);
+        return unidentified(app, core, agreed, &mut shown);
     };
     // Read now: a core that does not end cannot say, and a process whose parent ends is
     // moved under another and would not be found under the core afterwards.
     let under = procs::under_core(&core_process);
     window::close(app);
-    let ending = block_on(core.shutdown(CORE_EXIT_WAIT, &core_process));
-    if ending.ended {
-        let mut watch = under.clone().unwrap_or_default();
-        watch.extend(ending.listed);
-        let left = block_on(still_running_after(&watch));
-        report(app, &left, under.is_none());
-        return true;
-    }
+    let listed = loop {
+        match block_on(core.shutdown(&agreed, CORE_EXIT_WAIT, &core_process)) {
+            Ending::Changed(programs) => match ask(app, Some(&programs), true, &mut shown) {
+                Some(again) => agreed = again,
+                None => return false,
+            },
+            Ending::Ended(listed) => {
+                let left = block_on(still_running_after(&watched(&under, &listed, &shown)));
+                report(app, &left, incomplete(&under, Some(&listed)));
+                return true;
+            }
+            Ending::NotEnded(listed) => break listed,
+        }
+    };
     let Some(own) = core_client::own_core(Some(core_process.pid)) else {
         let text = "티모 코어가 5초 안에 끝나지 않았습니다.\n\
                     이 창이 띄운 코어가 아니어서 강제로 끝내지 않습니다. \
@@ -103,14 +110,24 @@ fn run(app: &AppHandle) -> bool {
     if !confirm(app, text, "강제로 끝내기") {
         return false;
     }
-    force_end(app, &own, under, ending.listed)
+    force_end(app, &own, &under, Some(&listed), &shown)
 }
 
 /// The OS did not report the process behind the channel, or it is not `timo-core`: the
 /// core can be asked to end, and whether it did cannot be checked.
-fn unidentified(app: &AppHandle, core: Core) -> bool {
+fn unidentified(
+    app: &AppHandle,
+    mut core: Core,
+    mut agreed: Agreed,
+    shown: &mut Vec<ProgramInfo>,
+) -> bool {
     window::close(app);
-    block_on(core.ask_to_end(CORE_EXIT_WAIT));
+    while let Some(programs) = block_on(core.ask_to_end_unchecked(&agreed, CORE_EXIT_WAIT)) {
+        match ask(app, Some(&programs), true, shown) {
+            Some(again) => agreed = again,
+            None => return false,
+        }
+    }
     let text = "티모 코어에 끝내라고 요청했지만, 그 프로세스를 확인하지 못해 끝났는지 알 수 없습니다.\n\
                 트레이 아이콘은 남겨 둡니다. 다시 「완전히 종료」를 누르면 확인합니다.";
     inform(app, text);
@@ -143,28 +160,58 @@ fn stuck(app: &AppHandle, reason: &str, core: &OwnCore) -> bool {
     }
     let under = core.process.as_ref().and_then(procs::under_core);
     window::close(app);
-    force_end(app, core, under, Vec::new())
+    force_end(app, core, &under, None, &[])
 }
 
-/// Ends the core this window started, then names what still runs a moment later: the
-/// processes read under it before, and those it listed. The core itself has ended when
-/// `end_own_core` says so: the window saw its child process end. Returns whether the app
-/// should end: not if the core could not be ended.
+/// Ends the core this window started, then names what still runs a moment later (see
+/// `watched`). The core itself has ended when `end_own_core` says so: the window saw its
+/// child process end. `listed` is what the core listed, None if it was not asked. Returns
+/// whether the app should end: not if the core could not be ended.
 fn force_end(
     app: &AppHandle,
     core: &OwnCore,
-    under: Option<Vec<ProgramInfo>>,
-    listed: Vec<ProgramInfo>,
+    under: &Option<Vec<ProgramInfo>>,
+    listed: Option<&Programs>,
+    shown: &[ProgramInfo],
 ) -> bool {
     if let Err(why) = block_on(core_client::end_own_core(core.pid)) {
         inform(app, &format!("{why}\n트레이 아이콘은 남겨 둡니다."));
         return false;
     }
-    let mut watch = under.clone().unwrap_or_default();
-    watch.extend(listed);
-    let left = block_on(still_running_after(&watch));
-    report(app, &left, under.is_none());
+    let empty = Programs {
+        known: true,
+        programs: Vec::new(),
+    };
+    let left = block_on(still_running_after(&watched(
+        under,
+        listed.unwrap_or(&empty),
+        shown,
+    )));
+    report(app, &left, incomplete(under, listed));
     true
+}
+
+/// The programs to check after the core ended: those read under the core before, those the
+/// core listed when it began to end, and those the person was shown, each once.
+fn watched(
+    under: &Option<Vec<ProgramInfo>>,
+    listed: &Programs,
+    shown: &[ProgramInfo],
+) -> Vec<ProgramInfo> {
+    let mut watch: Vec<ProgramInfo> = Vec::new();
+    let all = under.iter().flatten().chain(&listed.programs).chain(shown);
+    for program in all {
+        if !watch.contains(program) {
+            watch.push(program.clone());
+        }
+    }
+    watch
+}
+
+/// Whether what still runs may be more than the programs checked: the processes under the
+/// core could not be read, or the core could not list what ran when it began to end.
+fn incomplete(under: &Option<Vec<ProgramInfo>>, listed: Option<&Programs>) -> bool {
+    under.is_none() || listed.is_some_and(|listed| !listed.known)
 }
 
 /// Tells what still runs after the core ended, and whether that list may be short.
@@ -206,6 +253,40 @@ async fn still_running_after(programs: &[ProgramInfo]) -> Left {
             return left;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Asks before quitting if something runs, or if that cannot be found out. Returns what the
+/// person agreed to end, or None if they did not agree. `again`: the core found something
+/// else running after they last agreed. The programs they were shown are added to `shown`.
+fn ask(
+    app: &AppHandle,
+    programs: Option<&Programs>,
+    again: bool,
+    shown: &mut Vec<ProgramInfo>,
+) -> Option<Agreed> {
+    let agreed = agreed_to(programs);
+    let Some(mut text) = question(programs) else {
+        return Some(agreed);
+    };
+    if again {
+        text = format!("종료를 확인한 뒤 터미널에서 실행 중인 것이 바뀌었습니다.\n{text}");
+    }
+    if !confirm(app, &text, "종료") {
+        return None;
+    }
+    if let Agreed::Only(list) = &agreed {
+        shown.extend(list.iter().cloned());
+    }
+    Some(agreed)
+}
+
+/// What agreeing to the question about `programs` means: these programs, or anything if what
+/// runs could not be found out (the question says so).
+fn agreed_to(programs: Option<&Programs>) -> Agreed {
+    match programs {
+        Some(programs) if programs.known => Agreed::Only(programs.programs.clone()),
+        _ => Agreed::Anything,
     }
 }
 
@@ -337,6 +418,52 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("돌고 있습니다"), "{text}");
+    }
+
+    #[test]
+    fn agreeing_names_the_programs_shown_or_anything_when_unknown() {
+        let shown = Programs {
+            known: true,
+            programs: vec![program("ping")],
+        };
+        assert_eq!(agreed_to(Some(&shown)), Agreed::Only(vec![program("ping")]));
+        // Nothing ran: not asked, and only nothing is agreed.
+        let idle = Programs {
+            known: true,
+            programs: vec![],
+        };
+        assert_eq!(agreed_to(Some(&idle)), Agreed::Only(vec![]));
+        let unknown = Programs {
+            known: false,
+            programs: vec![],
+        };
+        assert_eq!(agreed_to(Some(&unknown)), Agreed::Anything);
+        assert_eq!(agreed_to(None), Agreed::Anything);
+    }
+
+    #[test]
+    fn what_was_shown_or_listed_is_checked_and_an_unknown_list_is_said() {
+        let p = |pid: u32| ProgramInfo {
+            pid,
+            name: format!("p{pid}"),
+            start_time: 1,
+        };
+        let listed = Programs {
+            known: true,
+            programs: vec![p(2), p(3)],
+        };
+        let watch = watched(&Some(vec![p(1), p(2)]), &listed, &[p(4), p(1)]);
+        let pids: Vec<u32> = watch.iter().map(|w| w.pid).collect();
+        assert_eq!(pids, vec![1, 2, 3, 4]);
+
+        assert!(!incomplete(&Some(vec![]), Some(&listed)));
+        assert!(!incomplete(&Some(vec![]), None));
+        assert!(incomplete(&None, Some(&listed)));
+        let unknown = Programs {
+            known: false,
+            programs: vec![],
+        };
+        assert!(incomplete(&Some(vec![]), Some(&unknown)));
     }
 
     #[test]

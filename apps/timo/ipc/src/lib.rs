@@ -19,4 +19,4 @@ mod windows;
 pub use endpoint::{
     BindError, BoxConn, ConnectError, Endpoint, Listener, connect, connect_with_pid,
 };
-pub use proto::{Control, Frame, FrameCodec, PROTOCOL_VERSION, ProgramInfo, Programs};
+pub use proto::{Agreed, Control, Frame, FrameCodec, PROTOCOL_VERSION, ProgramInfo, Programs};

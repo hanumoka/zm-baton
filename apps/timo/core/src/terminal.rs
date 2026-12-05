@@ -4,10 +4,13 @@
 //! - input: writes keyboard bytes to the PTY, so a full PTY never blocks the core;
 //! - output: reads the PTY, rewrites C1 controls (`stream::SevenBit`), passes the bytes to
 //!   the clients and the record at once, and lets the screen parser read what is finished;
-//! - wait: waits for the shell to end and tells the clients.
+//! - wait: waits for the shell to end, lets the output thread read what the shell wrote last,
+//!   and then tells the clients.
 //!
 //! A client that attaches gets the record (`restore::Record`) and then the live output, both
-//! from one locked moment, so nothing is lost or sent twice.
+//! from one locked moment, so nothing is lost or sent twice. Size changes reach every client
+//! the same way, between the output they came between (`Event::Resized`): a window changes its
+//! size only when the core tells it, so it reads every byte at the size the record has for it.
 //!
 //! The core answers the terminal queries it knows itself, attached window or not (see
 //! `replies`); the window leaves those to the core. So an answer never depends on a window
@@ -19,7 +22,7 @@
 
 use std::io::{self, Read, Write};
 use std::num::NonZeroU16;
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,10 +30,10 @@ use bytes::Bytes;
 #[cfg(windows)]
 use portable_pty::ChildKiller;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
-use timo_ipc::{ProgramInfo, Programs};
+use timo_ipc::{Agreed, ProgramInfo, Programs};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::procs::{self, Liveness};
+use crate::procs::{self, Found, Liveness};
 use crate::replies::Replies;
 use crate::restore::{Record, Screens};
 use crate::stream::{CANCEL, Held, SevenBit};
@@ -38,9 +41,19 @@ use crate::stream::{CANCEL, Held, SevenBit};
 /// Lines kept above the screen. The window keeps the same number.
 pub const SCROLLBACK_LINES: usize = 2000;
 
+/// How long the news that the shell ended waits for the output the shell wrote before it.
+/// The PTY can stay open longer when a program the shell left in the background holds it.
+const DRAIN_WAIT: Duration = Duration::from_secs(1);
+
 #[derive(Debug, Clone)]
 pub enum Event {
     Output(Bytes),
+    /// The terminal has this size from here on.
+    Resized {
+        rows: u16,
+        cols: u16,
+    },
+    /// The shell ended, with its exit code if known; its output has all been sent.
     ShellExited(Option<u32>),
     /// A new shell runs after a restart; the terminal was reset just before.
     ShellStarted,
@@ -51,7 +64,8 @@ pub struct Attachment {
     /// The record of the output; send it before any event.
     pub record: Record,
     pub events: UnboundedReceiver<Event>,
-    pub shell_running: bool,
+    /// Set if the shell has ended: its exit code, if known. Send it after the record.
+    pub ended: Option<Option<u32>>,
 }
 
 pub type ShellCommand = Arc<dyn Fn() -> CommandBuilder + Send + Sync>;
@@ -70,6 +84,8 @@ struct Inner {
     cols: u16,
     subscribers: Vec<UnboundedSender<Event>>,
     session: Option<Session>,
+    /// The exit of the last shell, once its output has been sent; None while one runs.
+    ended: Option<Option<u32>>,
     generation: u64,
 }
 
@@ -104,12 +120,14 @@ impl Inner {
         self.screens.parser.callbacks_mut().take()
     }
 
-    /// Forgets everything shown so far: the terminal starts again empty.
+    /// Forgets everything shown so far: the terminal starts again empty, with a shell
+    /// running.
     fn reset(&mut self) {
         self.seven_bit = SevenBit::default();
         self.held = Held::default();
         self.screens = new_screens(self.rows, self.cols);
         self.record = Record::new(self.rows, self.cols);
+        self.ended = None;
     }
 }
 
@@ -175,10 +193,33 @@ impl Reaper {
     }
 }
 
-fn lock(shared: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
     shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Set when the output thread of one shell has read its PTY to the end.
+#[derive(Default)]
+struct Drained {
+    done: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Drained {
+    fn set(&self) {
+        *lock(&self.done) = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits until it is set, or for `limit`.
+    fn wait(&self, limit: Duration) {
+        let done = lock(&self.done);
+        let _ = self
+            .changed
+            .wait_timeout_while(done, limit, |done| !*done)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
 }
 
 fn other(error: impl std::fmt::Display) -> io::Error {
@@ -217,9 +258,26 @@ fn spawn_session(
     let pair = native_pty_system()
         .openpty(pty_size(rows, cols))
         .map_err(other)?;
-    let mut child = pair.slave.spawn_command(command).map_err(other)?;
+    let child = pair.slave.spawn_command(command).map_err(other)?;
     // Keep no slave handle here, so the PTY ends when the shell's side closes.
     drop(pair.slave);
+    // If what follows fails, the shell is ended. The wait thread starts last, so until then
+    // the shell has not been collected and its pid is its own.
+    let mut on_error = child.clone_killer();
+    let started = serve_session(shared, generation, pair.master, child);
+    if started.is_err() {
+        let _ = on_error.kill();
+    }
+    started
+}
+
+/// Starts the threads of one shell (see the module comment).
+fn serve_session(
+    shared: &Arc<Mutex<Inner>>,
+    generation: u64,
+    master: Box<dyn MasterPty + Send>,
+    mut child: Box<dyn portable_pty::Child + Send + Sync>,
+) -> io::Result<Session> {
     let shell = child.process_id().and_then(procs::lookup);
     #[cfg(windows)]
     let killer = child.clone_killer();
@@ -228,8 +286,9 @@ fn spawn_session(
         pid: child.process_id().and_then(|pid| i32::try_from(pid).ok()),
         collected: Mutex::new(false),
     });
-    let mut reader = pair.master.try_clone_reader().map_err(other)?;
-    let mut writer = pair.master.take_writer().map_err(other)?;
+    let mut reader = master.try_clone_reader().map_err(other)?;
+    let mut writer = master.take_writer().map_err(other)?;
+    let drained = Arc::new(Drained::default());
 
     let (input, input_rx) = mpsc::channel::<Vec<u8>>();
     thread::Builder::new()
@@ -247,6 +306,7 @@ fn spawn_session(
         })?;
 
     let output_shared = Arc::clone(shared);
+    let output_drained = Arc::clone(&drained);
     thread::Builder::new()
         .name("timo-pty-output".into())
         .spawn(move || {
@@ -267,6 +327,7 @@ fn spawn_session(
                     let _ = session.input.send(replies);
                 }
             }
+            output_drained.set();
         })?;
 
     let exit_shared = Arc::clone(shared);
@@ -293,15 +354,21 @@ fn spawn_session(
                 if inner.generation != generation {
                     return;
                 }
-                inner.broadcast(Event::ShellExited(code));
                 inner.session.take()
             };
             // Close the PTY outside the lock: the output thread needs the lock to finish.
             drop(ended);
+            // What the shell wrote last goes out before the news that it ended.
+            drained.wait(DRAIN_WAIT);
+            let mut inner = lock(&exit_shared);
+            if inner.generation == generation {
+                inner.ended = Some(code);
+                inner.broadcast(Event::ShellExited(code));
+            }
         })?;
 
     Ok(Session {
-        master: pair.master,
+        master,
         input,
         #[cfg(windows)]
         killer,
@@ -323,6 +390,7 @@ impl Terminal {
             cols,
             subscribers: Vec::new(),
             session: None,
+            ended: None,
             generation: 0,
         }));
         {
@@ -341,10 +409,11 @@ impl Terminal {
         Attachment {
             record,
             events,
-            shell_running: inner.session.is_some(),
+            ended: inner.ended,
         }
     }
 
+    /// Changes the size, and tells every client at this place in the output.
     pub fn resize(&self, rows: u16, cols: u16) {
         let mut inner = lock(&self.shared);
         let (rows, cols) = (rows.max(1), cols.max(1));
@@ -355,6 +424,7 @@ impl Terminal {
         inner.cols = cols;
         inner.screens.set_size(non_zero(rows), non_zero(cols));
         inner.record.push_resize(rows, cols);
+        inner.broadcast(Event::Resized { rows, cols });
         if let Some(session) = &inner.session {
             let _ = session.master.resize(pty_size(rows, cols));
         }
@@ -368,20 +438,17 @@ impl Terminal {
 
     /// Starts a new shell if the last one ended. Attached clients get a reset and then
     /// `ShellStarted`. Returns false if a shell was already running: then nothing is sent.
+    /// If no shell can be started, nothing changes: the record and the screen stay.
     pub fn restart(&self) -> io::Result<bool> {
         let mut inner = lock(&self.shared);
         if inner.session.is_some() {
             return Ok(false);
         }
-        inner.generation += 1;
+        // The new shell's threads wait for this lock, so they start with the new generation.
+        let next = inner.generation + 1;
+        let session = spawn_session(&self.shared, next, inner.rows, inner.cols, (self.command)())?;
+        inner.generation = next;
         inner.reset();
-        let session = spawn_session(
-            &self.shared,
-            inner.generation,
-            inner.rows,
-            inner.cols,
-            (self.command)(),
-        )?;
         inner.session = Some(session);
         // Clients that stay attached reset their terminal; the new record starts empty,
         // which a client that attaches later reads as a reset terminal.
@@ -391,34 +458,48 @@ impl Terminal {
     }
 
     /// Programs running besides the shell (zm-docs DEC-0290 2): every process under it.
-    /// Unknown if the shell's process or a process that may be under it cannot be read.
+    /// Unknown if the shell's process, the process list or a process that may be under the
+    /// shell cannot be read.
     pub fn running_programs(&self) -> Programs {
+        programs(self.walk(&[]))
+    }
+
+    /// What ending the terminal would end now. Ok if the person agreed to end all of it:
+    /// each program is one they agreed to or runs under one. Err if anything else runs, or
+    /// if what runs cannot be found out while they agreed to a list.
+    pub fn programs_to_end(&self, agreed: &Agreed) -> Result<Programs, Programs> {
+        let (anything, list) = match agreed {
+            Agreed::Anything => (true, &[][..]),
+            Agreed::Only(list) => (false, list.as_slice()),
+        };
+        let found = self.walk(list);
+        let all_agreed = anything
+            || found
+                .as_ref()
+                .is_some_and(|found| found.iter().all(|f| f.agreed));
+        let programs = programs(found);
+        if all_agreed {
+            Ok(programs)
+        } else {
+            Err(programs)
+        }
+    }
+
+    fn walk(&self, agreed: &[ProgramInfo]) -> Option<Vec<Found>> {
         let shell = lock(&self.shared)
             .session
             .as_ref()
             .map(|session| session.shell.clone());
-        let unknown = Programs {
-            known: false,
-            programs: Vec::new(),
-        };
         match shell {
-            None => Programs {
-                known: true,
-                programs: Vec::new(),
-            },
-            Some(None) => unknown,
-            Some(Some(shell)) => match procs::descendants(&shell) {
-                Some(programs) => Programs {
-                    known: true,
-                    programs,
-                },
-                None => unknown,
-            },
+            // No shell runs.
+            None => Some(Vec::new()),
+            Some(None) => None,
+            Some(Some(shell)) => procs::walk(&shell, agreed),
         }
     }
 
     /// Ends the shell and, on Windows, the given programs under it. Blocks for up to about
-    /// two seconds.
+    /// two seconds. Call it only for what the person agreed to end (`programs_to_end`).
     ///
     /// 1. Windows: end the shell through its process handle. Unix: hang up the shell
     ///    (SIGHUP), as a terminal that closes does; a shell passes it on to its jobs and
@@ -482,5 +563,18 @@ impl Terminal {
         }
         #[cfg(unix)]
         reaper.signal(libc::SIGKILL);
+    }
+}
+
+fn programs(found: Option<Vec<Found>>) -> Programs {
+    match found {
+        Some(found) => Programs {
+            known: true,
+            programs: found.into_iter().map(|f| f.program).collect(),
+        },
+        None => Programs {
+            known: false,
+            programs: Vec::new(),
+        },
     }
 }
