@@ -1,0 +1,26 @@
+[package]
+name = "timo"
+description = "The Timo window: one terminal, a tray icon, and the core behind them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "timo"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+timo-ipc.workspace = true
+timo-core.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+sysinfo.workspace = true
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+tokio.workspace = true
+tokio-util.workspace = true

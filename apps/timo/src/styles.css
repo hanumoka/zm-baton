@@ -1,0 +1,54 @@
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background: #1b1d21;
+  color: #e6e6e6;
+  font-family: system-ui, -apple-system, 'Segoe UI', 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif;
+}
+
+.app {
+  position: relative;
+  height: 100%;
+}
+
+.terminal {
+  position: absolute;
+  inset: 8px;
+}
+
+.problem {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  padding: 32px;
+  background: rgb(27 29 33 / 92%);
+  text-align: center;
+}
+
+.problem p {
+  max-width: 60ch;
+  margin: 0;
+  line-height: 1.6;
+  white-space: pre-wrap;
+}
+
+.problem button {
+  padding: 8px 20px;
+  border: 1px solid #5a6270;
+  border-radius: 4px;
+  background: #2a2e35;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.problem button:focus-visible {
+  outline: 2px solid #7aa2f7;
+  outline-offset: 2px;
+}
