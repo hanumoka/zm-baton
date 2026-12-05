@@ -268,6 +268,21 @@ mod platform {
         })
     }
 
+    /// How long a read that failed waits to see whether the process was ending.
+    const ENDING_WAIT_MS: u32 = 200;
+
+    /// After a read through the handle failed: Ended if the handle says the process has
+    /// ended within a short wait (a process that is ending fails some reads before its
+    /// handle is signalled), otherwise Unknown. Only the OS's answer makes it Ended.
+    fn failed(process: &Process) -> Read {
+        // SAFETY: valid handle opened with SYNCHRONIZE.
+        if unsafe { WaitForSingleObject(process.0, ENDING_WAIT_MS) } == WAIT_OBJECT_0 {
+            Read::Ended
+        } else {
+            Read::Unknown
+        }
+    }
+
     /// Everything read through one handle, so it all belongs to the process it names.
     fn snapshot(process: &Process) -> Read {
         // SAFETY: valid handle opened with SYNCHRONIZE.
@@ -283,7 +298,7 @@ mod platform {
         if unsafe { GetProcessTimes(process.0, &mut created, &mut exited, &mut kernel, &mut user) }
             == 0
         {
-            return Read::Unknown;
+            return failed(process);
         }
         let start_time =
             (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
@@ -302,7 +317,7 @@ mod platform {
             )
         };
         if status < 0 {
-            return Read::Unknown;
+            return failed(process);
         }
         let parent = u32::try_from(basic.parent).ok();
 
@@ -318,7 +333,7 @@ mod platform {
             )
         };
         if named == 0 {
-            return Read::Unknown;
+            return failed(process);
         }
         let path = String::from_utf16_lossy(&path[..length as usize]);
         let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
