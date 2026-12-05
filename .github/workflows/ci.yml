@@ -39,20 +39,24 @@ jobs:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -euo pipefail
-          if files=$(git diff --name-only "$BASE" HEAD 2>/dev/null); then
-            echo "changed files:"
-            echo "$files"
-          else
-            echo "cannot read the diff from '$BASE'; running every check"
-            files=".github/"
-          fi
-          # Here-strings, not pipes: with pipefail, grep -q closing the pipe early fails the pipe.
-          for part in server agent web desktop timo; do
-            if grep -qE '^(\.github/|\.gitattributes$)' <<< "$files" || grep -q "^apps/$part/" <<< "$files"; then
+          parts="server agent web desktop timo"
+          if ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            echo "cannot read the base commit '$BASE'; running every check"
+            for part in $parts; do
               echo "$part=true" | tee -a "$GITHUB_OUTPUT"
-            else
-              echo "$part=false" | tee -a "$GITHUB_OUTPUT"
-            fi
+            done
+            exit 0
+          fi
+          echo "changed files, a moved file as a deletion and an addition:"
+          git -c core.quotePath=false diff --no-renames --name-status "$BASE" HEAD
+          # Git compares the paths itself (pathspecs), so no file name is read as text here.
+          # --no-renames: a file moved out of an app's folder counts as a change in it.
+          for part in $parts; do
+            status=0
+            git diff --no-renames --quiet "$BASE" HEAD -- "apps/$part/" .github/ .gitattributes || status=$?
+            # 0: nothing changed there. 1: something did. Anything else: the diff failed; run.
+            if [ "$status" -eq 0 ]; then run=false; else run=true; fi
+            echo "$part=$run" | tee -a "$GITHUB_OUTPUT"
           done
 
   server:

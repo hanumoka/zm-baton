@@ -8,6 +8,7 @@ mod replies;
 pub mod restore;
 mod server;
 pub mod shell;
+mod stream;
 pub mod terminal;
 
 use std::fmt;
@@ -19,10 +20,18 @@ use tokio::sync::Notify;
 
 pub use terminal::{ShellCommand, Terminal};
 
-/// The argument the window starts the core with. The window ends a core by force only if
-/// the core's command line carries it (zm-baton AGENTS.md 6-3), so a core started by hand is
-/// never ended by a window.
-pub const STARTED_BY_WINDOW: &str = "--started-by-timo-window";
+/// The argument the window starts the core with, followed by a value new for each start.
+/// The window ends a core by force only if it started that core itself and the core's
+/// command line carries that exact argument (zm-baton AGENTS.md 6-3).
+pub const STARTED_BY_WINDOW: &str = "--started-by-timo-window=";
+
+/// Whether `argument` is the window's marker: the prefix and a value of hex digits.
+pub fn is_window_marker(argument: &std::ffi::OsStr) -> bool {
+    argument
+        .to_str()
+        .and_then(|argument| argument.strip_prefix(STARTED_BY_WINDOW))
+        .is_some_and(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_hexdigit()))
+}
 
 /// Size of the terminal until the first window attaches with its own size.
 pub const START_ROWS: u16 = 24;

@@ -3843,12 +3843,14 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "libc",
  "portable-pty",
  "sysinfo",
  "timo-ipc",
  "tokio",
  "tokio-util",
  "vt100",
+ "vte",
  "windows-sys 0.61.2",
 ]
 
@@ -3892,6 +3894,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

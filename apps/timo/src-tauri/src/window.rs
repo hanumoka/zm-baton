@@ -2,10 +2,16 @@
 
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
+use crate::quit;
+
 pub const MAIN: &str = "main";
 
-/// Brings the window forward, creating it if it was closed.
+/// Brings the window forward, creating it if it was closed. Does nothing while the app
+/// quits: the quit flow has closed the window or is about to.
 pub fn open(app: &AppHandle) {
+    if quit::is_quitting() {
+        return;
+    }
     if let Some(window) = app.get_webview_window(MAIN) {
         let _ = window.unminimize();
         let _ = window.show();

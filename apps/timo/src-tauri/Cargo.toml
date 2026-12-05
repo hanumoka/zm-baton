@@ -22,5 +22,6 @@ sysinfo.workspace = true
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
-tokio.workspace = true
+# `process`: the window holds the core it started (src/core_client.rs).
+tokio = { workspace = true, features = ["process"] }
 tokio-util.workspace = true

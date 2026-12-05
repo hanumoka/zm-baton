@@ -1,9 +1,10 @@
-//! Answers to terminal queries while no window is attached.
+//! Answers to terminal queries, from the core's own screen state.
 //!
 //! Programs ask the terminal questions and some wait for the answer: on Windows, ConPTY asks
 //! for the cursor position (`ESC [ 6 n`) as soon as the shell starts and shows nothing until
-//! it gets one. A window's xterm.js answers when it is attached. When none is, the core
-//! answers from its own screen state, so the shell never waits for a window.
+//! it gets one. The core answers the four queries below whether a window is attached or not,
+//! and the window's xterm.js leaves them unanswered (`src/terminal.ts`). One side answers, so
+//! a query is answered exactly once, also when the window closes right after it.
 
 /// Collects the answers to queries seen while parsing output.
 #[derive(Debug, Default)]

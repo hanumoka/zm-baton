@@ -266,7 +266,8 @@ mod tests {
     use crate::endpoint::Endpoint as PublicEndpoint;
     use crate::endpoint::Listener as PublicListener;
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertStringSidToSidW,
+        GetSecurityInfo, SE_KERNEL_OBJECT,
     };
     use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
 
@@ -312,6 +313,31 @@ mod tests {
         }
     }
 
+    /// Whether the SID written as `text` in SDDL, as a number or as an alias such as `LA`,
+    /// is this user's. Windows writes a well-known account by its alias.
+    fn is_this_user(text: &str) -> bool {
+        let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+        let mut sid: PSID = ptr::null_mut();
+        // SAFETY: a NUL-terminated string; `sid` receives a SID allocated by Windows.
+        if unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) } == 0 {
+            return false;
+        }
+        let me = current_user().unwrap();
+        // SAFETY: both point to valid SIDs.
+        let same = unsafe { EqualSid(sid, me.sid()) } != 0;
+        // SAFETY: allocated by ConvertStringSidToSidW, freed once.
+        unsafe { LocalFree(sid) };
+        same
+    }
+
+    #[test]
+    fn a_sid_is_compared_by_value_not_by_how_it_is_written() {
+        let endpoint = PublicEndpoint::for_test("sid").unwrap();
+        assert!(is_this_user(&endpoint.inner.sid));
+        assert!(!is_this_user("WD"), "Everyone");
+        assert!(!is_this_user("not a sid"));
+    }
+
     #[tokio::test]
     async fn the_pipe_lets_in_only_this_user() {
         let endpoint = PublicEndpoint::for_test(&format!("dacl-{}", std::process::id())).unwrap();
@@ -320,19 +346,25 @@ mod tests {
 
         let client = ClientOptions::new().open(&endpoint.inner.name).unwrap();
         let sddl = dacl_of(client.as_raw_handle());
-        let sid = &endpoint.inner.sid;
         assert!(
             sddl.starts_with("D:P("),
             "the access list must be protected: {sddl}"
         );
-        assert_eq!(
-            sddl.matches("(A;").count(),
-            1,
-            "exactly one allow entry: {sddl}"
-        );
-        assert_eq!(sddl.matches('(').count(), 1, "no other entries: {sddl}");
+        // Each entry is (type;flags;rights;object type;inherited object type;SID).
+        let entries: Vec<&str> = sddl["D:P".len()..]
+            .split(['(', ')'])
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        assert_eq!(entries.len(), 1, "exactly one entry: {sddl}");
+        let fields: Vec<&str> = entries[0].split(';').collect();
+        assert_eq!(fields.len(), 6, "one well-formed entry: {sddl}");
+        assert_eq!(fields[0], "A", "an allow entry: {sddl}");
         assert!(
-            sddl.contains(sid.as_str()),
+            matches!(fields[2], "FA" | "GA"),
+            "all access to the pipe: {sddl}"
+        );
+        assert!(
+            is_this_user(fields[5]),
             "the entry must name this user: {sddl}"
         );
 

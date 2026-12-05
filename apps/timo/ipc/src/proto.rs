@@ -39,7 +39,8 @@ pub enum Frame {
 pub struct ProgramInfo {
     pub pid: u32,
     pub name: String,
-    /// Start time in seconds since the epoch, to tell the process from a later one with the same pid.
+    /// When the process started, as the OS records it (Windows: 100 ns steps since 1601,
+    /// macOS: microseconds since 1970), to tell it from a later process with the same pid.
     pub start_time: u64,
 }
 
@@ -76,8 +77,11 @@ pub enum Control {
         cols: u16,
         rows: u16,
     },
-    /// Client to core: start a new shell after the last one ended.
+    /// Client to core: start a new shell after the last one ended. The core answers
+    /// `ShellStarted`, or `Error` if no shell could be started.
     Restart,
+    /// Core to client: a new shell runs; output from it follows.
+    ShellStarted,
     /// Core to client: the shell ended.
     ShellExited {
         code: Option<u32>,
@@ -200,6 +204,7 @@ mod tests {
                 }],
             })),
             Frame::Control(Control::ShellExited { code: None }),
+            Frame::Control(Control::ShellStarted),
             Frame::Input(Bytes::from_static("한글 입력\r".as_bytes())),
             Frame::Output(Bytes::from_static(b"\x1b[31mred\x1b[m")),
         ];

@@ -69,7 +69,10 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
                         Ok(())
                     }
                     Frame::Control(Control::Restart) => match terminal.restart() {
-                        Ok(()) => Ok(()),
+                        // Attached clients, this one too, get `ShellStarted` with the output.
+                        Ok(true) => Ok(()),
+                        // Already running: this client missed that it started.
+                        Ok(false) => send(&mut conn, Control::ShellStarted).await,
                         Err(e) => {
                             send(&mut conn, Control::Error { message: format!("cannot start the shell: {e}") }).await
                         }
@@ -97,6 +100,7 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
                 let result = match event {
                     Some(Event::Output(bytes)) => send_output(&mut conn, &bytes).await,
                     Some(Event::ShellExited(code)) => send(&mut conn, Control::ShellExited { code }).await,
+                    Some(Event::ShellStarted) => send(&mut conn, Control::ShellStarted).await,
                     None => {
                         events = None;
                         Ok(())

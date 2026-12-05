@@ -11,6 +11,16 @@ fn endpoint(name: &str) -> Endpoint {
     Endpoint::for_test(&format!("{name}-{}", std::process::id())).unwrap()
 }
 
+/// Unix: removes the socket and lock files a test core leaves, as a core that ends does.
+/// Windows: a pipe goes away with its last handle.
+fn remove_files(endpoint: &Endpoint) {
+    if cfg!(unix) {
+        let socket = std::path::PathBuf::from(endpoint.describe());
+        let _ = std::fs::remove_file(socket.with_extension("lock"));
+        let _ = std::fs::remove_file(socket);
+    }
+}
+
 #[tokio::test]
 async fn a_client_and_the_core_exchange_frames() {
     let endpoint = endpoint("exchange");
@@ -58,23 +68,28 @@ async fn a_client_and_the_core_exchange_frames() {
         Frame::Output("안녕".as_bytes().to_vec().into())
     );
     server.await.unwrap();
+    remove_files(&endpoint);
 }
 
 #[tokio::test]
 async fn a_second_core_for_the_same_endpoint_is_refused() {
     let endpoint = endpoint("second");
-    let mut first = Listener::bind(&endpoint).await.unwrap();
-    // The second bind connects to the first to find out who holds the name.
-    let accept = tokio::spawn(async move {
-        let _ = first.accept().await;
-        first
-    });
-    match Listener::bind(&endpoint).await {
+    let first = Listener::bind(&endpoint).await.unwrap();
+    // Unix: the first core's lock refuses the second. Windows: the second opens the first's
+    // pipe as a client to find out who holds the name; no accept is needed for that.
+    let second = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        Listener::bind(&endpoint),
+    )
+    .await
+    .expect("the second bind must not wait");
+    match second {
         Err(BindError::AlreadyRunning) => {}
         Err(e) => panic!("expected AlreadyRunning, got {e}"),
         Ok(_) => panic!("expected AlreadyRunning, got a second listener"),
     }
-    drop(accept.await.unwrap());
+    drop(first);
+    remove_files(&endpoint);
 }
 
 #[tokio::test]
@@ -96,6 +111,7 @@ async fn a_stale_socket_file_is_replaced() {
         // Dropping a tokio UnixListener leaves the file behind, like a core that crashed.
     }
     assert!(path.exists());
-    let _listener = Listener::bind(&endpoint).await.unwrap();
-    std::fs::remove_file(path).unwrap();
+    let listener = Listener::bind(&endpoint).await.unwrap();
+    drop(listener);
+    remove_files(&endpoint);
 }

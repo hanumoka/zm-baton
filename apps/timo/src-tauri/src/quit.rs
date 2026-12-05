@@ -1,14 +1,18 @@
 //! 「완전히 종료」 (zm-docs DEC-0290 2).
 //!
-//! 1. Ask the core which programs run in the terminal besides the shell.
-//! 2. If any, or if that cannot be found out, ask before going on. Otherwise go on.
-//! 3. Close the window, ask the core to end the terminal and itself, and wait for it.
-//! 4. If the core has not ended within five seconds, offer 「강제로 끝내기」. After a forced
-//!    end, name the programs that still run.
-//! 5. End the app, which removes the tray icon.
+//! 1. Wait for a core that is being started, and start none until this flow ends.
+//! 2. Ask the core which programs run in the terminal besides the shell. If any, or if that
+//!    cannot be found out, ask before going on.
+//! 3. Read the processes under the core, close the window, ask the core to end the terminal
+//!    and itself, and wait for its process to end.
+//! 4. If it has not ended within five seconds, offer 「강제로 끝내기」, only for a core this
+//!    window started (see `core_client`).
+//! 5. Name what still runs: the core, and the processes read in step 3 or listed by the core.
+//! 6. End the app, which removes the tray icon.
 //!
 //! A core that takes the connection but never answers is stuck: 「강제로 끝내기」 is offered
-//! for it at once, since it could not answer step 1 either.
+//! for it at once, since it could not answer step 2 either. So is a core this window started
+//! that never opened the channel.
 //!
 //! Runs on its own thread: native dialogs block and must not run on the main thread.
 
@@ -16,14 +20,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tauri::AppHandle;
+use tauri::async_runtime::block_on;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use timo_ipc::{ConnectError, ProgramInfo, Programs};
 
-use crate::core_client::{self, ReachError};
+use crate::core_client::{self, Core, ReachError};
 use crate::{procs, window};
 
 static QUITTING: AtomicBool = AtomicBool::new(false);
 const CORE_EXIT_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether the quit flow runs. While it does, no window opens and no core starts.
+pub fn is_quitting() -> bool {
+    QUITTING.load(Ordering::SeqCst)
+}
 
 pub fn start(app: &AppHandle) {
     if QUITTING.swap(true, Ordering::SeqCst) {
@@ -31,39 +41,59 @@ pub fn start(app: &AppHandle) {
     }
     let app = app.clone();
     std::thread::spawn(move || {
-        if run(&app) {
-            app.exit(0);
-        } else {
+        let no_start = core_client::STARTING.blocking_lock();
+        let end = run(&app);
+        if !end {
+            // Before a start waiting for the lock can see the flag.
             QUITTING.store(false, Ordering::SeqCst);
+        }
+        drop(no_start);
+        if end {
+            app.exit(0);
         }
     });
 }
 
 /// Returns whether the app should end.
 fn run(app: &AppHandle) -> bool {
-    let mut core = match tauri::async_runtime::block_on(core_client::connect_running()) {
+    let mut core = match block_on(core_client::connect_running()) {
         Ok(core) => core,
-        Err(ReachError::Connect(ConnectError::NotRunning)) => return true,
+        Err(ReachError::Connect(ConnectError::NotRunning)) => {
+            return match core_client::started_core() {
+                Some(core) => stuck(app, "티모 창이 띄운 코어가 통로를 열지 않았습니다.", &core),
+                None => true,
+            };
+        }
         Err(error) => return unreachable_core(app, error),
     };
-    // Kept now, so a forced end later can check it is still this process.
-    let core_process = procs::core_process(core.pid);
+    let core_process = core.pid.and_then(procs::core_process);
 
-    let programs = tauri::async_runtime::block_on(core.programs());
+    let programs = block_on(core.programs());
     if let Some(text) = question(programs.as_ref().ok())
         && !confirm(app, &text, "종료")
     {
         return false;
     }
 
+    let Some(core_process) = core_process else {
+        return unidentified(app, core);
+    };
+    // Read now: a core that does not end cannot say, and a process whose parent ends is
+    // moved under another and would not be found under the core afterwards.
+    let under = procs::under_core(&core_process);
     window::close(app);
-    let ended = core.shutdown(CORE_EXIT_WAIT, core_process.as_ref());
-    if tauri::async_runtime::block_on(ended) {
+    let ending = block_on(core.shutdown(CORE_EXIT_WAIT, &core_process));
+    if ending.ended {
+        let mut watch = under.clone().unwrap_or_default();
+        watch.extend(ending.listed);
+        let left = block_on(still_running_after(&watch));
+        report(app, &left, under.is_none());
         return true;
     }
-    let Some(core_process) = core_process else {
+    let own = core_client::own_core(Some(core_process.pid)).filter(|own| *own == core_process);
+    let Some(own) = own else {
         let text = "티모 코어가 5초 안에 끝나지 않았습니다.\n\
-                    티모 창이 띄운 코어인지 확인하지 못해 강제로 끝낼 수 없습니다. \
+                    이 창이 띄운 코어가 아니어서 강제로 끝내지 않습니다. \
                     트레이 아이콘은 남겨 둡니다.";
         inform(app, text);
         return false;
@@ -72,28 +102,29 @@ fn run(app: &AppHandle) -> bool {
     if !confirm(app, text, "강제로 끝내기") {
         return false;
     }
-    force_end(app, &core_process)
+    force_end(app, &own, under, ending.listed)
 }
 
-/// The core could not be reached. A core that took the connection but does not answer is
-/// stuck, and ending it is offered at once, as when it does not end in time (DEC-0290 2).
-/// Otherwise only the window and the tray icon can be closed. Returns whether to end the app.
+/// The OS did not report the process behind the channel, or it is not `timo-core`: the
+/// core can be asked to end, and whether it did cannot be checked.
+fn unidentified(app: &AppHandle, core: Core) -> bool {
+    window::close(app);
+    block_on(core.ask_to_end(CORE_EXIT_WAIT));
+    let text = "티모 코어에 끝내라고 요청했지만, 그 프로세스를 확인하지 못해 끝났는지 알 수 없습니다.\n\
+                트레이 아이콘은 남겨 둡니다. 다시 「완전히 종료」를 누르면 확인합니다.";
+    inform(app, text);
+    false
+}
+
+/// The core could not be reached. A core this window started that took the connection but
+/// does not answer is stuck, and ending it is offered at once (DEC-0290 2). Otherwise only
+/// the window and the tray icon can be closed. Returns whether to end the app.
 fn unreachable_core(app: &AppHandle, error: ReachError) -> bool {
     let reason = core_client::describe(&error);
-    if let ReachError::NoAnswer {
-        core_pid: Some(pid),
-        ..
-    } = error
-        && let Some(core_process) = procs::core_process(pid)
+    if let ReachError::NoAnswer { core_pid } = error
+        && let Some(own) = core_client::own_core(core_pid)
     {
-        let text = format!(
-            "{reason}\n강제로 끝낼까요? 터미널에서 돌던 것도 함께 끝나고 되살릴 수 없습니다."
-        );
-        if !confirm(app, &text, "강제로 끝내기") {
-            return false;
-        }
-        window::close(app);
-        return force_end(app, &core_process);
+        return stuck(app, &reason, &own);
     }
     let text = format!(
         "티모 코어에 붙지 못해, 터미널에서 실행 중인 프로그램이 있는지 알아내지 못했습니다.\n\
@@ -102,21 +133,60 @@ fn unreachable_core(app: &AppHandle, error: ReachError) -> bool {
     confirm(app, &text, "닫기")
 }
 
-/// Ends a stuck core and names the programs that still run a moment later.
-/// Returns whether the app should end, which is always.
-fn force_end(app: &AppHandle, core_process: &ProgramInfo) -> bool {
-    // Read what runs under the core before ending it: a stuck core cannot say.
-    let under_core = procs::under_core(core_process);
-    procs::kill_core(core_process);
-    let left = tauri::async_runtime::block_on(still_running_after(&under_core));
-    if !left.is_empty() {
-        let text = format!(
-            "강제로 끝낸 뒤에도 다음 프로그램이 돌고 있습니다.\n{}",
-            names(&left)
-        );
+/// Offers to end a core this window started that cannot be asked to end.
+fn stuck(app: &AppHandle, reason: &str, core: &ProgramInfo) -> bool {
+    let text =
+        format!("{reason}\n강제로 끝낼까요? 터미널에서 돌던 것도 함께 끝나고 되살릴 수 없습니다.");
+    if !confirm(app, &text, "강제로 끝내기") {
+        return false;
+    }
+    let under = procs::under_core(core);
+    window::close(app);
+    force_end(app, core, under, Vec::new())
+}
+
+/// Ends the core this window started, then names what still runs a moment later: the core
+/// itself, the processes read under it before, and those it listed. Returns whether the app
+/// should end: not if the core could not be ended.
+fn force_end(
+    app: &AppHandle,
+    core: &ProgramInfo,
+    under: Option<Vec<ProgramInfo>>,
+    listed: Vec<ProgramInfo>,
+) -> bool {
+    if let Err(why) = block_on(core_client::end_own_core(core)) {
+        inform(app, &format!("{why}\n트레이 아이콘은 남겨 둡니다."));
+        return false;
+    }
+    let mut watch = vec![core.clone()];
+    watch.extend(under.clone().unwrap_or_default());
+    watch.extend(listed);
+    let left = block_on(still_running_after(&watch));
+    report(app, &left, under.is_none());
+    true
+}
+
+/// Tells what still runs after the core ended, and whether that list may be short.
+fn report(app: &AppHandle, left: &[ProgramInfo], not_read: bool) {
+    if let Some(text) = left_text(left, not_read) {
         inform(app, &text);
     }
-    true
+}
+
+fn left_text(left: &[ProgramInfo], not_read: bool) -> Option<String> {
+    let mut lines = Vec::new();
+    if !left.is_empty() {
+        lines.push(format!(
+            "종료한 뒤에도 다음 프로그램이 돌고 있습니다.\n{}",
+            names(left)
+        ));
+    }
+    if not_read {
+        lines.push(
+            "코어 아래의 프로그램을 미리 읽지 못해, 모두 끝났는지는 확인하지 못했습니다.".into(),
+        );
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// Ending the core closes the terminal, and the programs in it usually end within a moment.
@@ -233,6 +303,15 @@ mod tests {
             }))
             .is_some()
         );
+    }
+
+    #[test]
+    fn what_still_runs_is_named_and_an_unread_list_is_said() {
+        assert_eq!(left_text(&[], false), None);
+        let text = left_text(&[program("timo-core.exe"), program("ping")], false).unwrap();
+        assert!(text.contains("「timo-core.exe」, 「ping」"), "{text}");
+        let text = left_text(&[], true).unwrap();
+        assert!(text.contains("확인하지 못했습니다"), "{text}");
     }
 
     #[test]

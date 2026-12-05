@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use timo_core::{STARTED_BY_WINDOW, ServeError, default_shell, serve};
+use timo_core::{ServeError, default_shell, is_window_marker, serve};
 use timo_ipc::{BindError, Endpoint};
 
 fn main() -> ExitCode {
@@ -10,7 +10,7 @@ fn main() -> ExitCode {
     // The window's marker is the only argument; it changes nothing in the core.
     if let Some(argument) = std::env::args_os()
         .skip(1)
-        .find(|argument| argument != STARTED_BY_WINDOW)
+        .find(|argument| !is_window_marker(argument))
     {
         eprintln!("timo-core: unknown argument {argument:?}");
         return ExitCode::FAILURE;

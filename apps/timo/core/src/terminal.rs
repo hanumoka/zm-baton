@@ -5,7 +5,12 @@
 //! - output: reads the PTY, updates the screen state and passes the bytes to clients;
 //! - wait: waits for the shell to end and tells the clients.
 //!
-//! While no client is attached, the core answers terminal queries itself (see `replies`).
+//! The core answers the terminal queries it knows itself, attached window or not (see
+//! `replies`); the window leaves those to the core. So an answer never depends on a window
+//! that may close before it answers.
+//!
+//! A read can end inside a character or a control sequence; that tail is held back until it
+//! is finished (see `stream`), so the screen state is never taken in the middle of one.
 //!
 //! Restarting the shell bumps a generation number; threads of an older shell then stop
 //! touching the shared state. The output thread keeps reading until the PTY closes, because
@@ -18,12 +23,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+#[cfg(windows)]
+use portable_pty::ChildKiller;
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use timo_ipc::{ProgramInfo, Programs};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use crate::procs;
 use crate::replies::Replies;
-use crate::{procs, restore};
+use crate::restore::Screens;
+use crate::stream::Held;
 
 /// Lines kept above the screen. The window keeps the same number.
 pub const SCROLLBACK_LINES: usize = 2000;
@@ -32,6 +41,8 @@ pub const SCROLLBACK_LINES: usize = 2000;
 pub enum Event {
     Output(Bytes),
     ShellExited(Option<u32>),
+    /// A new shell runs after a restart; the screen was reset just before.
+    ShellStarted,
 }
 
 /// What a client gets when it attaches.
@@ -50,7 +61,8 @@ pub struct Terminal {
 }
 
 struct Inner {
-    parser: vt100::Parser<Replies>,
+    screens: Screens<Replies>,
+    held: Held,
     rows: u16,
     cols: u16,
     subscribers: Vec<UnboundedSender<Event>>,
@@ -68,8 +80,12 @@ impl Inner {
 struct Session {
     master: Box<dyn MasterPty + Send>,
     input: mpsc::Sender<Vec<u8>>,
+    /// Ends the shell through its process handle. Unix has no such handle: there the core
+    /// closes the PTY, then ends the shell like the programs under it (`Terminal::end`).
+    #[cfg(windows)]
     killer: Box<dyn ChildKiller + Send + Sync>,
-    pid: Option<u32>,
+    /// The shell's process, if it could be read when it started.
+    shell: Option<ProgramInfo>,
 }
 
 fn lock(shared: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
@@ -86,13 +102,13 @@ fn non_zero(n: u16) -> NonZeroU16 {
     NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
 }
 
-fn new_parser(rows: u16, cols: u16) -> vt100::Parser<Replies> {
-    vt100::Parser::new_with_callbacks(
+fn new_screens(rows: u16, cols: u16) -> Screens<Replies> {
+    Screens::new(vt100::Parser::new_with_callbacks(
         non_zero(rows),
         non_zero(cols),
         SCROLLBACK_LINES,
         Replies::default(),
-    )
+    ))
 }
 
 fn pty_size(rows: u16, cols: u16) -> PtySize {
@@ -117,7 +133,8 @@ fn spawn_session(
     let mut child = pair.slave.spawn_command(command).map_err(other)?;
     // Keep no slave handle here, so the PTY ends when the shell's side closes.
     drop(pair.slave);
-    let pid = child.process_id();
+    let shell = child.process_id().and_then(procs::lookup);
+    #[cfg(windows)]
     let killer = child.clone_killer();
     let mut reader = pair.master.try_clone_reader().map_err(other)?;
     let mut writer = pair.master.take_writer().map_err(other)?;
@@ -151,12 +168,14 @@ fn spawn_session(
                 if inner.generation != generation {
                     continue;
                 }
-                inner.parser.process(&buf[..n]);
-                let replies = inner.parser.callbacks_mut().take();
-                // Sending drops clients that have gone, so an empty list means none is attached.
-                inner.broadcast(Event::Output(Bytes::copy_from_slice(&buf[..n])));
+                let ready = inner.held.pass(&buf[..n]);
+                if ready.is_empty() {
+                    continue;
+                }
+                inner.screens.process(&ready);
+                let replies = inner.screens.parser.callbacks_mut().take();
+                inner.broadcast(Event::Output(Bytes::from(ready)));
                 if !replies.is_empty()
-                    && inner.subscribers.is_empty()
                     && let Some(session) = &inner.session
                 {
                     let _ = session.input.send(replies);
@@ -184,8 +203,9 @@ fn spawn_session(
     Ok(Session {
         master: pair.master,
         input,
+        #[cfg(windows)]
         killer,
-        pid,
+        shell,
     })
 }
 
@@ -196,7 +216,7 @@ fn resize_locked(inner: &mut Inner, rows: u16, cols: u16) {
     }
     inner.rows = rows;
     inner.cols = cols;
-    inner.parser.set_size(non_zero(rows), non_zero(cols));
+    inner.screens.set_size(non_zero(rows), non_zero(cols));
     if let Some(session) = &inner.session {
         let _ = session.master.resize(pty_size(rows, cols));
     }
@@ -206,7 +226,8 @@ impl Terminal {
     pub fn start(rows: u16, cols: u16, command: ShellCommand) -> io::Result<Self> {
         let (rows, cols) = (rows.max(1), cols.max(1));
         let shared = Arc::new(Mutex::new(Inner {
-            parser: new_parser(rows, cols),
+            screens: new_screens(rows, cols),
+            held: Held::default(),
             rows,
             cols,
             subscribers: Vec::new(),
@@ -225,7 +246,7 @@ impl Terminal {
     pub fn attach(&self, rows: u16, cols: u16) -> Attachment {
         let mut inner = lock(&self.shared);
         resize_locked(&mut inner, rows, cols);
-        let screen = restore::restore_bytes(&mut inner.parser);
+        let screen = inner.screens.restore_bytes();
         let (sender, events) = unbounded_channel();
         inner.subscribers.push(sender);
         Attachment {
@@ -245,14 +266,16 @@ impl Terminal {
         }
     }
 
-    /// Starts a new shell if the last one ended. Clients get a reset first.
-    pub fn restart(&self) -> io::Result<()> {
+    /// Starts a new shell if the last one ended. Attached clients get a reset and then
+    /// `ShellStarted`. Returns false if a shell was already running: then nothing is sent.
+    pub fn restart(&self) -> io::Result<bool> {
         let mut inner = lock(&self.shared);
         if inner.session.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         inner.generation += 1;
-        inner.parser = new_parser(inner.rows, inner.cols);
+        inner.screens = new_screens(inner.rows, inner.cols);
+        inner.held = Held::default();
         let session = spawn_session(
             &self.shared,
             inner.generation,
@@ -262,30 +285,33 @@ impl Terminal {
         )?;
         inner.session = Some(session);
         inner.broadcast(Event::Output(Bytes::from_static(b"\x1bc")));
-        Ok(())
+        inner.broadcast(Event::ShellStarted);
+        Ok(true)
     }
 
-    /// Programs running besides the shell (zm-docs DEC-0290 2).
-    /// Windows: every process under the shell. Unix: the terminal's foreground job, if it is
-    /// not the shell itself, so background helpers of the shell do not count.
+    /// Programs running besides the shell (zm-docs DEC-0290 2): every process under it, the
+    /// same set `end` ends. Unknown if the shell's process or the process list cannot be read.
     pub fn running_programs(&self) -> Programs {
-        let (shell, foreground) = {
-            let inner = lock(&self.shared);
-            match &inner.session {
-                None => {
-                    return Programs {
-                        known: true,
-                        programs: Vec::new(),
-                    };
-                }
-                Some(session) => (session.pid, foreground_group(session)),
-            }
+        let shell = lock(&self.shared)
+            .session
+            .as_ref()
+            .map(|session| session.shell.clone());
+        let unknown = Programs {
+            known: false,
+            programs: Vec::new(),
         };
         match shell {
-            Some(shell) => platform_running(shell, foreground),
             None => Programs {
-                known: false,
+                known: true,
                 programs: Vec::new(),
+            },
+            Some(None) => unknown,
+            Some(Some(shell)) => match procs::descendants(&shell) {
+                Some(programs) => Programs {
+                    known: true,
+                    programs,
+                },
+                None => unknown,
             },
         }
     }
@@ -295,8 +321,10 @@ impl Terminal {
         let shell = lock(&self.shared)
             .session
             .as_ref()
-            .and_then(|session| session.pid);
-        shell.and_then(procs::descendants).unwrap_or_default()
+            .and_then(|session| session.shell.clone());
+        shell
+            .and_then(|shell| procs::descendants(&shell))
+            .unwrap_or_default()
     }
 
     /// Ends the shell and the given programs under it. Blocks for up to about two seconds.
@@ -306,68 +334,31 @@ impl Terminal {
             inner.generation += 1;
             inner.session.take()
         };
-        let Some(mut session) = session else {
+        let Some(session) = session else {
             return;
         };
-        let _ = session.killer.kill();
-        // Closing the PTY hangs up the shell's programs (Unix) or closes their console (Windows).
-        drop(session);
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut to_end = programs.to_vec();
+        // Windows: end the shell through its process handle. Unix: closing the PTY below hangs
+        // up the shell and its jobs, and a shell that stays is ended with the programs, by
+        // pid and start time.
+        #[cfg(windows)]
+        {
+            let mut session = session;
+            let _ = session.killer.kill();
+            drop(session);
+        }
+        #[cfg(not(windows))]
+        {
+            to_end.extend(session.shell.clone());
+            drop(session);
+        }
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && programs.iter().any(procs::is_running) {
+        while Instant::now() < deadline && to_end.iter().any(procs::is_running) {
             thread::sleep(Duration::from_millis(100));
         }
-        for program in programs {
+        for program in &to_end {
             procs::kill(program);
-        }
-    }
-}
-
-#[cfg(windows)]
-fn foreground_group(_session: &Session) -> Option<i32> {
-    None
-}
-
-#[cfg(unix)]
-fn foreground_group(session: &Session) -> Option<i32> {
-    session.master.process_group_leader()
-}
-
-#[cfg(windows)]
-fn platform_running(shell: u32, _foreground: Option<i32>) -> Programs {
-    match procs::descendants(shell) {
-        Some(programs) => Programs {
-            known: true,
-            programs,
-        },
-        None => Programs {
-            known: false,
-            programs: Vec::new(),
-        },
-    }
-}
-
-#[cfg(unix)]
-fn platform_running(shell: u32, foreground: Option<i32>) -> Programs {
-    match foreground {
-        None => Programs {
-            known: false,
-            programs: Vec::new(),
-        },
-        Some(group) if u32::try_from(group) == Ok(shell) => Programs {
-            known: true,
-            programs: Vec::new(),
-        },
-        Some(group) => {
-            let pid = u32::try_from(group).unwrap_or_default();
-            let program = procs::lookup(pid).unwrap_or(ProgramInfo {
-                pid,
-                name: format!("process group {group}"),
-                start_time: 0,
-            });
-            Programs {
-                known: true,
-                programs: vec![program],
-            }
         }
     }
 }
