@@ -8,6 +8,7 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_util::codec::Framed;
 
+use crate::restore::Step;
 use crate::terminal::{Event, Terminal};
 
 /// Output is sent in pieces this large or smaller.
@@ -52,17 +53,11 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
                         terminal.input(&bytes);
                         Ok(())
                     }
-                    Frame::Control(Control::Attach { cols, rows }) => {
-                        let attachment = terminal.attach(rows, cols);
+                    Frame::Control(Control::Attach {}) => {
+                        let attachment = terminal.attach();
+                        let (record, shell_running) = (attachment.record, attachment.shell_running);
                         events = Some(attachment.events);
-                        let mut result = send(&mut conn, Control::Attached).await;
-                        if result.is_ok() {
-                            result = send_output(&mut conn, &attachment.screen).await;
-                        }
-                        if result.is_ok() && !attachment.shell_running {
-                            result = send(&mut conn, Control::ShellExited { code: None }).await;
-                        }
-                        result
+                        send_record(&mut conn, record, shell_running).await
                     }
                     Frame::Control(Control::Resize { cols, rows }) => {
                         terminal.resize(rows, cols);
@@ -114,6 +109,35 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
     }
 }
 
+/// The answer to `Attach`: the record, then `Live`, then whether the shell has ended.
+/// Events that came meanwhile wait in the client's queue and follow.
+async fn send_record(
+    conn: &mut Conn,
+    record: crate::restore::Record,
+    shell_running: bool,
+) -> std::io::Result<()> {
+    send(
+        conn,
+        Control::Attached {
+            cols: record.cols,
+            rows: record.rows,
+        },
+    )
+    .await?;
+    send_output(conn, &record.base).await?;
+    for step in record.steps {
+        match step {
+            Step::Output(bytes) => send_output(conn, &bytes).await?,
+            Step::Resize { rows, cols } => send(conn, Control::Resized { cols, rows }).await?,
+        }
+    }
+    send(conn, Control::Live).await?;
+    if !shell_running {
+        send(conn, Control::ShellExited { code: None }).await?;
+    }
+    Ok(())
+}
+
 async fn handshake(conn: &mut Conn) -> std::io::Result<()> {
     let refuse = || std::io::Error::other("no hello");
     match conn.next().await {
@@ -143,7 +167,7 @@ async fn handshake(conn: &mut Conn) -> std::io::Result<()> {
 /// Tells the client what is running, then ends the shell and those programs.
 async fn shutdown(conn: &mut Conn, terminal: &Arc<Terminal>) {
     let list = Arc::clone(terminal);
-    let programs = tokio::task::spawn_blocking(move || list.programs_under_shell())
+    let programs = tokio::task::spawn_blocking(move || list.running_programs().programs)
         .await
         .unwrap_or_default();
     let _ = send(

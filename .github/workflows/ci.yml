@@ -54,8 +54,16 @@ jobs:
           for part in $parts; do
             status=0
             git diff --no-renames --quiet "$BASE" HEAD -- "apps/$part/" .github/ .gitattributes || status=$?
-            # 0: nothing changed there. 1: something did. Anything else: the diff failed; run.
-            if [ "$status" -eq 0 ]; then run=false; else run=true; fi
+            # 0: nothing changed there. 1: something did. Anything else: the diff failed, and
+            # this job fails, which runs every check (see `if:` below).
+            case "$status" in
+              0) run=false ;;
+              1) run=true ;;
+              *)
+                echo "git diff failed for apps/$part/ (exit $status); every check runs" >&2
+                exit "$status"
+                ;;
+            esac
             echo "$part=$run" | tee -a "$GITHUB_OUTPUT"
           done
 

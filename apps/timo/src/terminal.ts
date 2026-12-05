@@ -12,13 +12,8 @@ import {
   inputAction,
   textBytes,
 } from './input';
-
-/** Events from src-tauri/src/commands.rs `TermEvent`. */
-type CoreEvent =
-  | { type: 'shell_exited'; code: number | null }
-  | { type: 'shell_started' }
-  | { type: 'disconnected' }
-  | { type: 'core_error'; message: string };
+import { type CoreEvent, readMessage } from './messages';
+import { endRecord, resizeInRecord, startRecord } from './replay';
 
 interface Hooks {
   /** Shows a problem with a retry button, or hides it with null. */
@@ -29,17 +24,31 @@ interface Hooks {
 const SCROLLBACK_LINES = 2000;
 
 /**
- * The terminal in the window. xterm.js draws; the core holds the shell. Attaching asks the
- * core for its screen, then streams the live output. The core answers the terminal queries
- * it knows, so xterm.js leaves those unanswered (`coreAnswers`).
+ * The terminal in the window. xterm.js draws; the core holds the shell.
+ *
+ * Attaching reads the core's record of the output into this terminal the way a window that
+ * stayed attached read it (core/src/restore.rs):
+ * 1. `attached`: reset, and take the size the record began with;
+ * 2. output and `resized`, in order;
+ * 3. `live`: fit the window again and tell the core this size.
+ *
+ * Until `live` the terminal belongs to the record: keys are not sent, the window's size is
+ * not applied, and the answers xterm.js gives to queries in the record are dropped. Each step
+ * happens between the bytes it came between (`replay`).
+ *
+ * The core answers the terminal queries it knows, so xterm.js leaves those unanswered
+ * (`coreAnswers`).
  */
 export class TerminalView {
   private readonly term: Terminal;
   private readonly fit = new FitAddon();
   private readonly observer: ResizeObserver;
-  private attached = false;
+  /** The record has been read and the connection is open: keys and sizes go to the core. */
+  private live = false;
+  /** From an attach until its record has been read: the record decides the size. */
+  private replaying = false;
   private shell: ShellState = 'running';
-  /** Counts attach attempts, so only the newest one's result is shown. */
+  /** Counts attach attempts, so only the newest one's messages and result count. */
   private attempt = 0;
 
   constructor(
@@ -69,32 +78,37 @@ export class TerminalView {
     this.term.onData((data) => this.input(data, textBytes));
     this.term.onBinary((data) => this.input(data, binaryBytes));
     this.term.onResize(({ cols, rows }) => {
-      if (this.attached) void invoke('resize', { cols, rows }).catch(() => {});
+      if (this.live) this.sendSize(cols, rows);
     });
-    this.observer = new ResizeObserver(() => this.fit.fit());
+    this.observer = new ResizeObserver(() => {
+      if (!this.replaying) this.fit.fit();
+    });
     this.observer.observe(host);
   }
 
   async attach(): Promise<void> {
     const attempt = ++this.attempt;
-    this.attached = false;
+    this.live = false;
+    this.replaying = true;
     this.shell = 'running';
-    this.term.reset();
-    this.fit.fit();
 
-    const onOutput = new Channel<ArrayBuffer>();
-    onOutput.onmessage = (bytes) => this.term.write(new Uint8Array(bytes));
-    const onEvent = new Channel<CoreEvent>();
-    onEvent.onmessage = (event) => this.onCoreEvent(event);
+    const channel = new Channel<ArrayBuffer>();
+    channel.onmessage = (message) => {
+      if (attempt !== this.attempt) return;
+      const read = readMessage(new Uint8Array(message));
+      if (read.kind === 'output') this.term.write(read.bytes);
+      else this.onCoreEvent(read.event);
+    };
 
     try {
-      await invoke('attach', { cols: this.term.cols, rows: this.term.rows, onOutput, onEvent });
+      await invoke('attach', { onMessage: channel });
       if (attempt !== this.attempt) return;
-      this.attached = true;
       this.hooks.onProblem(null);
       this.term.focus();
     } catch (error) {
       if (attempt !== this.attempt) return;
+      this.replaying = false;
+      this.fit.fit();
       this.hooks.onProblem(String(error));
     }
   }
@@ -104,8 +118,12 @@ export class TerminalView {
     this.term.dispose();
   }
 
+  private sendSize(cols: number, rows: number): void {
+    void invoke('resize', { cols, rows }).catch(() => {});
+  }
+
   private input(data: string, toBytes: (data: string) => number[]): void {
-    if (!this.attached) return;
+    if (!this.live) return;
     switch (inputAction(this.shell, data)) {
       case 'send':
         void invoke('send_input', { data: toBytes(data) }).catch(() => {});
@@ -122,6 +140,21 @@ export class TerminalView {
 
   private onCoreEvent(event: CoreEvent): void {
     switch (event.type) {
+      case 'attached':
+        startRecord(this.term, event.cols, event.rows);
+        break;
+      case 'resized':
+        resizeInRecord(this.term, event.cols, event.rows);
+        break;
+      case 'live':
+        endRecord(this.term, () => {
+          this.replaying = false;
+          this.fit.fit();
+          this.live = true;
+          // Always, even if the size did not change here: the core may have another one.
+          this.sendSize(this.term.cols, this.term.rows);
+        });
+        break;
       case 'shell_exited': {
         this.shell = 'ended';
         const code = event.code === null ? '' : ` (종료 코드 ${event.code})`;
@@ -129,7 +162,8 @@ export class TerminalView {
         break;
       }
       case 'disconnected':
-        this.attached = false;
+        this.live = false;
+        this.replaying = false;
         this.hooks.onProblem('티모 코어와 연결이 끊겼습니다. 코어가 끝났을 수 있습니다.');
         break;
       case 'shell_started':

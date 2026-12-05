@@ -1,16 +1,17 @@
-//! The terminal: one shell in a PTY, its screen state, and the clients watching it.
+//! The terminal: one shell in a PTY, the record of its output, and the clients watching it.
 //!
 //! Three threads serve each shell:
 //! - input: writes keyboard bytes to the PTY, so a full PTY never blocks the core;
-//! - output: reads the PTY, updates the screen state and passes the bytes to clients;
+//! - output: reads the PTY, rewrites C1 controls (`stream::SevenBit`), passes the bytes to
+//!   the clients and the record at once, and lets the screen parser read what is finished;
 //! - wait: waits for the shell to end and tells the clients.
+//!
+//! A client that attaches gets the record (`restore::Record`) and then the live output, both
+//! from one locked moment, so nothing is lost or sent twice.
 //!
 //! The core answers the terminal queries it knows itself, attached window or not (see
 //! `replies`); the window leaves those to the core. So an answer never depends on a window
 //! that may close before it answers.
-//!
-//! A read can end inside a character or a control sequence; that tail is held back until it
-//! is finished (see `stream`), so the screen state is never taken in the middle of one.
 //!
 //! Restarting the shell bumps a generation number; threads of an older shell then stop
 //! touching the shared state. The output thread keeps reading until the PTY closes, because
@@ -29,10 +30,10 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use timo_ipc::{ProgramInfo, Programs};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::procs;
+use crate::procs::{self, Liveness};
 use crate::replies::Replies;
-use crate::restore::Screens;
-use crate::stream::Held;
+use crate::restore::{Record, Screens};
+use crate::stream::{CANCEL, Held, SevenBit};
 
 /// Lines kept above the screen. The window keeps the same number.
 pub const SCROLLBACK_LINES: usize = 2000;
@@ -41,14 +42,14 @@ pub const SCROLLBACK_LINES: usize = 2000;
 pub enum Event {
     Output(Bytes),
     ShellExited(Option<u32>),
-    /// A new shell runs after a restart; the screen was reset just before.
+    /// A new shell runs after a restart; the terminal was reset just before.
     ShellStarted,
 }
 
 /// What a client gets when it attaches.
 pub struct Attachment {
-    /// Redraws the current screen; send it before any event.
-    pub screen: Vec<u8>,
+    /// The record of the output; send it before any event.
+    pub record: Record,
     pub events: UnboundedReceiver<Event>,
     pub shell_running: bool,
 }
@@ -61,8 +62,10 @@ pub struct Terminal {
 }
 
 struct Inner {
-    screens: Screens<Replies>,
+    seven_bit: SevenBit,
     held: Held,
+    screens: Screens<Replies>,
+    record: Record,
     rows: u16,
     cols: u16,
     subscribers: Vec<UnboundedSender<Event>>,
@@ -75,17 +78,101 @@ impl Inner {
         self.subscribers
             .retain(|subscriber| subscriber.send(event.clone()).is_ok());
     }
+
+    /// Takes one read of the PTY. Returns the answers to the queries in it.
+    fn output(&mut self, read: &[u8]) -> Vec<u8> {
+        let mut sent = self.seven_bit.convert(read);
+        if sent.is_empty() {
+            return Vec::new();
+        }
+        let (ready, cancelled) = self.held.pass(&sent);
+        if cancelled {
+            // The screen parser drops the unfinished sequence; so do the clients.
+            sent.extend_from_slice(CANCEL);
+        }
+        self.record.push_output(&sent);
+        self.broadcast(Event::Output(Bytes::from(sent)));
+        if !ready.is_empty() {
+            self.screens.process(&ready);
+        }
+        if self.record.is_full() {
+            let base = self.screens.restore_bytes();
+            let (rows, cols) = (self.rows, self.cols);
+            let unread = self.held.tail().to_vec();
+            self.record.restart_from(rows, cols, base, &unread);
+        }
+        self.screens.parser.callbacks_mut().take()
+    }
+
+    /// Forgets everything shown so far: the terminal starts again empty.
+    fn reset(&mut self) {
+        self.seven_bit = SevenBit::default();
+        self.held = Held::default();
+        self.screens = new_screens(self.rows, self.cols);
+        self.record = Record::new(self.rows, self.cols);
+    }
 }
 
 struct Session {
     master: Box<dyn MasterPty + Send>,
     input: mpsc::Sender<Vec<u8>>,
-    /// Ends the shell through its process handle. Unix has no such handle: there the core
-    /// closes the PTY, then ends the shell like the programs under it (`Terminal::end`).
+    /// Ends the shell through its process handle.
     #[cfg(windows)]
     killer: Box<dyn ChildKiller + Send + Sync>,
+    /// Ends the shell while it has not been collected, so its pid is still its own.
+    #[cfg(unix)]
+    reaper: Arc<Reaper>,
     /// The shell's process, if it could be read when it started.
     shell: Option<ProgramInfo>,
+}
+
+/// The shell's pid, and whether the wait thread has collected the shell. Collecting frees
+/// the pid for other processes; it happens only while `collected` is locked, so a signal
+/// sent while it is locked and false reaches the shell and nothing else.
+#[cfg(unix)]
+struct Reaper {
+    pid: Option<i32>,
+    collected: Mutex<bool>,
+}
+
+#[cfg(unix)]
+impl Reaper {
+    /// Waits until the shell has ended, without collecting it.
+    fn wait_for_end(&self) {
+        let Some(pid) = self.pid else {
+            return;
+        };
+        loop {
+            // SAFETY: siginfo_t is plain data; zero is a valid value.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: waits for this child of the core; WNOWAIT leaves it uncollected.
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if result == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return;
+            }
+        }
+    }
+
+    /// Sends `signal` to the shell if it has not been collected.
+    fn signal(&self, signal: libc::c_int) {
+        let collected = self
+            .collected
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pid) = self.pid
+            && !*collected
+        {
+            // SAFETY: the shell is not collected, so `pid` is still the shell's.
+            unsafe { libc::kill(pid, signal) };
+        }
+    }
 }
 
 fn lock(shared: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
@@ -136,6 +223,11 @@ fn spawn_session(
     let shell = child.process_id().and_then(procs::lookup);
     #[cfg(windows)]
     let killer = child.clone_killer();
+    #[cfg(unix)]
+    let reaper = Arc::new(Reaper {
+        pid: child.process_id().and_then(|pid| i32::try_from(pid).ok()),
+        collected: Mutex::new(false),
+    });
     let mut reader = pair.master.try_clone_reader().map_err(other)?;
     let mut writer = pair.master.take_writer().map_err(other)?;
 
@@ -168,13 +260,7 @@ fn spawn_session(
                 if inner.generation != generation {
                     continue;
                 }
-                let ready = inner.held.pass(&buf[..n]);
-                if ready.is_empty() {
-                    continue;
-                }
-                inner.screens.process(&ready);
-                let replies = inner.screens.parser.callbacks_mut().take();
-                inner.broadcast(Event::Output(Bytes::from(ready)));
+                let replies = inner.output(&buf[..n]);
                 if !replies.is_empty()
                     && let Some(session) = &inner.session
                 {
@@ -184,9 +270,23 @@ fn spawn_session(
         })?;
 
     let exit_shared = Arc::clone(shared);
+    #[cfg(unix)]
+    let wait_reaper = Arc::clone(&reaper);
     thread::Builder::new()
         .name("timo-shell-wait".into())
         .spawn(move || {
+            #[cfg(unix)]
+            let code = {
+                wait_reaper.wait_for_end();
+                let mut collected = wait_reaper
+                    .collected
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let code = child.wait().ok().map(|status| status.exit_code());
+                *collected = true;
+                code
+            };
+            #[cfg(windows)]
             let code = child.wait().ok().map(|status| status.exit_code());
             let ended = {
                 let mut inner = lock(&exit_shared);
@@ -205,29 +305,20 @@ fn spawn_session(
         input,
         #[cfg(windows)]
         killer,
+        #[cfg(unix)]
+        reaper,
         shell,
     })
-}
-
-fn resize_locked(inner: &mut Inner, rows: u16, cols: u16) {
-    let (rows, cols) = (rows.max(1), cols.max(1));
-    if (rows, cols) == (inner.rows, inner.cols) {
-        return;
-    }
-    inner.rows = rows;
-    inner.cols = cols;
-    inner.screens.set_size(non_zero(rows), non_zero(cols));
-    if let Some(session) = &inner.session {
-        let _ = session.master.resize(pty_size(rows, cols));
-    }
 }
 
 impl Terminal {
     pub fn start(rows: u16, cols: u16, command: ShellCommand) -> io::Result<Self> {
         let (rows, cols) = (rows.max(1), cols.max(1));
         let shared = Arc::new(Mutex::new(Inner {
-            screens: new_screens(rows, cols),
+            seven_bit: SevenBit::default(),
             held: Held::default(),
+            screens: new_screens(rows, cols),
+            record: Record::new(rows, cols),
             rows,
             cols,
             subscribers: Vec::new(),
@@ -241,23 +332,32 @@ impl Terminal {
         Ok(Self { shared, command })
     }
 
-    /// Sizes the terminal to the client, then hands it the screen and the live output.
-    /// Both come from one locked moment, so no output is lost or sent twice.
-    pub fn attach(&self, rows: u16, cols: u16) -> Attachment {
+    /// Hands the client the record and the live output after it. Does not change the size.
+    pub fn attach(&self) -> Attachment {
         let mut inner = lock(&self.shared);
-        resize_locked(&mut inner, rows, cols);
-        let screen = inner.screens.restore_bytes();
+        let record = inner.record.clone();
         let (sender, events) = unbounded_channel();
         inner.subscribers.push(sender);
         Attachment {
-            screen,
+            record,
             events,
             shell_running: inner.session.is_some(),
         }
     }
 
     pub fn resize(&self, rows: u16, cols: u16) {
-        resize_locked(&mut lock(&self.shared), rows, cols);
+        let mut inner = lock(&self.shared);
+        let (rows, cols) = (rows.max(1), cols.max(1));
+        if (rows, cols) == (inner.rows, inner.cols) {
+            return;
+        }
+        inner.rows = rows;
+        inner.cols = cols;
+        inner.screens.set_size(non_zero(rows), non_zero(cols));
+        inner.record.push_resize(rows, cols);
+        if let Some(session) = &inner.session {
+            let _ = session.master.resize(pty_size(rows, cols));
+        }
     }
 
     pub fn input(&self, bytes: &[u8]) {
@@ -274,8 +374,7 @@ impl Terminal {
             return Ok(false);
         }
         inner.generation += 1;
-        inner.screens = new_screens(inner.rows, inner.cols);
-        inner.held = Held::default();
+        inner.reset();
         let session = spawn_session(
             &self.shared,
             inner.generation,
@@ -284,13 +383,15 @@ impl Terminal {
             (self.command)(),
         )?;
         inner.session = Some(session);
+        // Clients that stay attached reset their terminal; the new record starts empty,
+        // which a client that attaches later reads as a reset terminal.
         inner.broadcast(Event::Output(Bytes::from_static(b"\x1bc")));
         inner.broadcast(Event::ShellStarted);
         Ok(true)
     }
 
-    /// Programs running besides the shell (zm-docs DEC-0290 2): every process under it, the
-    /// same set `end` ends. Unknown if the shell's process or the process list cannot be read.
+    /// Programs running besides the shell (zm-docs DEC-0290 2): every process under it.
+    /// Unknown if the shell's process or a process that may be under it cannot be read.
     pub fn running_programs(&self) -> Programs {
         let shell = lock(&self.shared)
             .session
@@ -316,18 +417,22 @@ impl Terminal {
         }
     }
 
-    /// Every process under the shell, for the shutdown report.
-    pub fn programs_under_shell(&self) -> Vec<ProgramInfo> {
-        let shell = lock(&self.shared)
-            .session
-            .as_ref()
-            .and_then(|session| session.shell.clone());
-        shell
-            .and_then(|shell| procs::descendants(&shell))
-            .unwrap_or_default()
-    }
-
-    /// Ends the shell and the given programs under it. Blocks for up to about two seconds.
+    /// Ends the shell and, on Windows, the given programs under it. Blocks for up to about
+    /// two seconds.
+    ///
+    /// 1. Windows: end the shell through its process handle. Unix: hang up the shell
+    ///    (SIGHUP), as a terminal that closes does; a shell passes it on to its jobs and
+    ///    ends. Closing the PTY here does not do that on Unix: the output thread still holds
+    ///    a copy of it until the shell's side closes.
+    /// 2. Close the core's side of the PTY.
+    /// 3. Wait up to two seconds for them to end.
+    /// 4. Windows: end those still running, each through a handle its start time was
+    ///    checked on. Unix: end the shell (SIGKILL) if it has not ended; when it ends, the
+    ///    OS hangs up the programs in the foreground of its terminal. The other programs
+    ///    are not the core's children, so the core cannot end them by pid safely; what is
+    ///    left is reported by the window (`src-tauri/src/quit.rs`).
+    ///
+    /// Both signals go only to the shell while it is not collected (`Reaper`).
     pub fn end(&self, programs: &[ProgramInfo]) {
         let session = {
             let mut inner = lock(&self.shared);
@@ -337,28 +442,45 @@ impl Terminal {
         let Some(session) = session else {
             return;
         };
-        #[cfg_attr(windows, allow(unused_mut))]
-        let mut to_end = programs.to_vec();
-        // Windows: end the shell through its process handle. Unix: closing the PTY below hangs
-        // up the shell and its jobs, and a shell that stays is ended with the programs, by
-        // pid and start time.
         #[cfg(windows)]
-        {
-            let mut session = session;
-            let _ = session.killer.kill();
-            drop(session);
-        }
-        #[cfg(not(windows))]
-        {
-            to_end.extend(session.shell.clone());
-            drop(session);
-        }
+        let Session {
+            master,
+            input,
+            mut killer,
+            ..
+        } = session;
+        #[cfg(windows)]
+        let _ = killer.kill();
+        #[cfg(unix)]
+        let Session {
+            master,
+            input,
+            reaper,
+            shell,
+            ..
+        } = session;
+        #[cfg(unix)]
+        reaper.signal(libc::SIGHUP);
+        drop(input);
+        drop(master);
+
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut watched = programs.to_vec();
+        #[cfg(unix)]
+        watched.extend(shell);
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && to_end.iter().any(procs::is_running) {
+        while Instant::now() < deadline
+            && watched
+                .iter()
+                .any(|program| procs::liveness(program) != Liveness::Ended)
+        {
             thread::sleep(Duration::from_millis(100));
         }
-        for program in &to_end {
+        #[cfg(windows)]
+        for program in programs {
             procs::kill(program);
         }
+        #[cfg(unix)]
+        reaper.signal(libc::SIGKILL);
     }
 }

@@ -11,16 +11,6 @@ fn endpoint(name: &str) -> Endpoint {
     Endpoint::for_test(&format!("{name}-{}", std::process::id())).unwrap()
 }
 
-/// Unix: removes the socket and lock files a test core leaves, as a core that ends does.
-/// Windows: a pipe goes away with its last handle.
-fn remove_files(endpoint: &Endpoint) {
-    if cfg!(unix) {
-        let socket = std::path::PathBuf::from(endpoint.describe());
-        let _ = std::fs::remove_file(socket.with_extension("lock"));
-        let _ = std::fs::remove_file(socket);
-    }
-}
-
 #[tokio::test]
 async fn a_client_and_the_core_exchange_frames() {
     let endpoint = endpoint("exchange");
@@ -68,7 +58,7 @@ async fn a_client_and_the_core_exchange_frames() {
         Frame::Output("안녕".as_bytes().to_vec().into())
     );
     server.await.unwrap();
-    remove_files(&endpoint);
+    endpoint.remove_test_folder();
 }
 
 #[tokio::test]
@@ -89,16 +79,18 @@ async fn a_second_core_for_the_same_endpoint_is_refused() {
         Ok(_) => panic!("expected AlreadyRunning, got a second listener"),
     }
     drop(first);
-    remove_files(&endpoint);
+    endpoint.remove_test_folder();
 }
 
 #[tokio::test]
 async fn connecting_with_no_core_says_not_running() {
-    match connect(&endpoint("nobody")).await {
+    let endpoint = endpoint("nobody");
+    match connect(&endpoint).await {
         Err(ConnectError::NotRunning) => {}
         Err(e) => panic!("expected NotRunning, got {e}"),
         Ok(_) => panic!("expected NotRunning, got a connection"),
     }
+    endpoint.remove_test_folder();
 }
 
 #[cfg(unix)]
@@ -113,5 +105,5 @@ async fn a_stale_socket_file_is_replaced() {
     assert!(path.exists());
     let listener = Listener::bind(&endpoint).await.unwrap();
     drop(listener);
-    remove_files(&endpoint);
+    endpoint.remove_test_folder();
 }

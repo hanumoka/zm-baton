@@ -1,8 +1,10 @@
 //! Commands the web page calls. The page draws the terminal; this side holds the connection.
 //!
-//! `attach` connects to the core (starting it if needed), asks for the screen and then
-//! streams the output to the page over a Tauri channel as raw bytes. Input, resize and
-//! restart go back over the same connection.
+//! `attach` connects to the core (starting it if needed), asks for the record of the output
+//! and then streams everything to the page over one Tauri channel, in the order the core sent
+//! it. A Tauri channel keeps the order of its own messages only, so output and events share
+//! one: each message is a kind byte and then its body (`OUTPUT`: the bytes as they came;
+//! `EVENT`: a `TermEvent` as JSON). Input, resize and restart go back over the connection.
 //!
 //! Each attach and each closing of the window gets a new number. An attach keeps its
 //! connection only if no newer one came while it connected, so a slow attach from a window
@@ -19,6 +21,10 @@ use timo_ipc::{Control, Frame};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::core_client;
+
+/// The first byte of a message to the page (src/terminal.ts reads the same values).
+const OUTPUT: u8 = 0;
+const EVENT: u8 = 1;
 
 /// The window's connection to the core, if attached.
 #[derive(Default)]
@@ -71,23 +77,60 @@ impl Session {
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TermEvent {
-    ShellExited { code: Option<u32> },
+    /// Reset the terminal and size it to this: the record of the output follows.
+    Attached {
+        cols: u16,
+        rows: u16,
+    },
+    /// Within the record: the terminal had this size from here on.
+    Resized {
+        cols: u16,
+        rows: u16,
+    },
+    /// The record has been sent; what follows is live.
+    Live,
+    ShellExited {
+        code: Option<u32>,
+    },
     ShellStarted,
     Disconnected,
-    CoreError { message: String },
+    CoreError {
+        message: String,
+    },
+}
+
+fn message(kind: u8, body: &[u8]) -> Response {
+    let mut bytes = Vec::with_capacity(body.len() + 1);
+    bytes.push(kind);
+    bytes.extend_from_slice(body);
+    Response::new(bytes)
+}
+
+fn event(event: &TermEvent) -> Response {
+    message(EVENT, &serde_json::to_vec(event).unwrap_or_default())
+}
+
+/// The event for a message from the core, if the page needs one.
+fn event_for(control: Control) -> Option<TermEvent> {
+    Some(match control {
+        Control::Attached { cols, rows } => TermEvent::Attached { cols, rows },
+        Control::Resized { cols, rows } => TermEvent::Resized { cols, rows },
+        Control::Live => TermEvent::Live,
+        Control::ShellExited { code } => TermEvent::ShellExited { code },
+        Control::ShellStarted => TermEvent::ShellStarted,
+        Control::Error { message } => TermEvent::CoreError { message },
+        _ => return None,
+    })
 }
 
 #[tauri::command]
 pub async fn attach(
     session: State<'_, Session>,
-    cols: u16,
-    rows: u16,
-    on_output: Channel<Response>,
-    on_event: Channel<TermEvent>,
+    on_message: Channel<Response>,
 ) -> Result<(), String> {
     let generation = session.stop();
     let mut core = core_client::connect_or_start().await?;
-    core.send(Control::Attach { cols, rows })
+    core.send(Control::Attach {})
         .await
         .map_err(|e| format!("티모 코어에 붙지 못했습니다. ({e})"))?;
 
@@ -104,33 +147,29 @@ pub async fn attach(
                 frame = queue.recv() => match frame {
                     Some(frame) => {
                         if conn.send(frame).await.is_err() {
-                            let _ = on_event.send(TermEvent::Disconnected);
+                            let _ = on_message.send(event(&TermEvent::Disconnected));
                             return;
                         }
                     }
                     None => return,
                 },
-                incoming = conn.next() => match incoming {
-                    Some(Ok(Frame::Output(bytes))) => {
-                        if on_output.send(Response::new(bytes.to_vec())).is_err() {
+                incoming = conn.next() => {
+                    let sent = match incoming {
+                        Some(Ok(Frame::Output(bytes))) => on_message.send(message(OUTPUT, &bytes)),
+                        Some(Ok(Frame::Control(control))) => match event_for(control) {
+                            Some(term_event) => on_message.send(event(&term_event)),
+                            None => Ok(()),
+                        },
+                        Some(Ok(_)) => Ok(()),
+                        None | Some(Err(_)) => {
+                            let _ = on_message.send(event(&TermEvent::Disconnected));
                             return;
                         }
-                    }
-                    Some(Ok(Frame::Control(Control::ShellExited { code }))) => {
-                        let _ = on_event.send(TermEvent::ShellExited { code });
-                    }
-                    Some(Ok(Frame::Control(Control::ShellStarted))) => {
-                        let _ = on_event.send(TermEvent::ShellStarted);
-                    }
-                    Some(Ok(Frame::Control(Control::Error { message }))) => {
-                        let _ = on_event.send(TermEvent::CoreError { message });
-                    }
-                    Some(Ok(_)) => {}
-                    None | Some(Err(_)) => {
-                        let _ = on_event.send(TermEvent::Disconnected);
+                    };
+                    if sent.is_err() {
                         return;
                     }
-                },
+                }
             }
         }
     });
@@ -151,4 +190,18 @@ pub fn resize(session: State<'_, Session>, cols: u16, rows: u16) -> Result<(), S
 #[tauri::command]
 pub fn restart_shell(session: State<'_, Session>) -> Result<(), String> {
     session.send(Frame::Control(Control::Restart))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_are_json_after_their_kind_byte() {
+        let json = serde_json::to_string(&TermEvent::Attached { cols: 80, rows: 24 }).unwrap();
+        assert_eq!(json, r#"{"type":"attached","cols":80,"rows":24}"#);
+        let json = serde_json::to_string(&TermEvent::Live).unwrap();
+        assert_eq!(json, r#"{"type":"live"}"#);
+        assert!(event_for(Control::QueryPrograms).is_none());
+    }
 }

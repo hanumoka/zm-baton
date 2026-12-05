@@ -8,6 +8,7 @@
 //! 4. If it has not ended within five seconds, offer 「강제로 끝내기」, only for a core this
 //!    window started (see `core_client`).
 //! 5. Name what still runs: the core, and the processes read in step 3 or listed by the core.
+//!    A process the OS does not describe is named as not checked, never as ended.
 //! 6. End the app, which removes the tray icon.
 //!
 //! A core that takes the connection but never answers is stuck: 「강제로 끝내기」 is offered
@@ -24,8 +25,9 @@ use tauri::async_runtime::block_on;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use timo_ipc::{ConnectError, ProgramInfo, Programs};
 
-use crate::core_client::{self, Core, ReachError};
-use crate::{procs, window};
+use crate::core_client::{self, Core, OwnCore, ReachError};
+use crate::procs::{self, Left};
+use crate::window;
 
 static QUITTING: AtomicBool = AtomicBool::new(false);
 const CORE_EXIT_WAIT: Duration = Duration::from_secs(5);
@@ -90,8 +92,7 @@ fn run(app: &AppHandle) -> bool {
         report(app, &left, under.is_none());
         return true;
     }
-    let own = core_client::own_core(Some(core_process.pid)).filter(|own| *own == core_process);
-    let Some(own) = own else {
+    let Some(own) = core_client::own_core(Some(core_process.pid)) else {
         let text = "티모 코어가 5초 안에 끝나지 않았습니다.\n\
                     이 창이 띄운 코어가 아니어서 강제로 끝내지 않습니다. \
                     트레이 아이콘은 남겨 둡니다.";
@@ -134,32 +135,32 @@ fn unreachable_core(app: &AppHandle, error: ReachError) -> bool {
 }
 
 /// Offers to end a core this window started that cannot be asked to end.
-fn stuck(app: &AppHandle, reason: &str, core: &ProgramInfo) -> bool {
+fn stuck(app: &AppHandle, reason: &str, core: &OwnCore) -> bool {
     let text =
         format!("{reason}\n강제로 끝낼까요? 터미널에서 돌던 것도 함께 끝나고 되살릴 수 없습니다.");
     if !confirm(app, &text, "강제로 끝내기") {
         return false;
     }
-    let under = procs::under_core(core);
+    let under = core.process.as_ref().and_then(procs::under_core);
     window::close(app);
     force_end(app, core, under, Vec::new())
 }
 
-/// Ends the core this window started, then names what still runs a moment later: the core
-/// itself, the processes read under it before, and those it listed. Returns whether the app
+/// Ends the core this window started, then names what still runs a moment later: the
+/// processes read under it before, and those it listed. The core itself has ended when
+/// `end_own_core` says so: the window saw its child process end. Returns whether the app
 /// should end: not if the core could not be ended.
 fn force_end(
     app: &AppHandle,
-    core: &ProgramInfo,
+    core: &OwnCore,
     under: Option<Vec<ProgramInfo>>,
     listed: Vec<ProgramInfo>,
 ) -> bool {
-    if let Err(why) = block_on(core_client::end_own_core(core)) {
+    if let Err(why) = block_on(core_client::end_own_core(core.pid)) {
         inform(app, &format!("{why}\n트레이 아이콘은 남겨 둡니다."));
         return false;
     }
-    let mut watch = vec![core.clone()];
-    watch.extend(under.clone().unwrap_or_default());
+    let mut watch = under.clone().unwrap_or_default();
     watch.extend(listed);
     let left = block_on(still_running_after(&watch));
     report(app, &left, under.is_none());
@@ -167,18 +168,24 @@ fn force_end(
 }
 
 /// Tells what still runs after the core ended, and whether that list may be short.
-fn report(app: &AppHandle, left: &[ProgramInfo], not_read: bool) {
+fn report(app: &AppHandle, left: &Left, not_read: bool) {
     if let Some(text) = left_text(left, not_read) {
         inform(app, &text);
     }
 }
 
-fn left_text(left: &[ProgramInfo], not_read: bool) -> Option<String> {
+fn left_text(left: &Left, not_read: bool) -> Option<String> {
     let mut lines = Vec::new();
-    if !left.is_empty() {
+    if !left.running.is_empty() {
         lines.push(format!(
             "종료한 뒤에도 다음 프로그램이 돌고 있습니다.\n{}",
-            names(left)
+            names(&left.running)
+        ));
+    }
+    if !left.unknown.is_empty() {
+        lines.push(format!(
+            "다음 프로그램은 끝났는지 확인하지 못했습니다.\n{}",
+            names(&left.unknown)
         ));
     }
     if not_read {
@@ -190,8 +197,8 @@ fn left_text(left: &[ProgramInfo], not_read: bool) -> Option<String> {
 }
 
 /// Ending the core closes the terminal, and the programs in it usually end within a moment.
-/// Waits up to two seconds for that, then returns those still running.
-async fn still_running_after(programs: &[ProgramInfo]) -> Vec<ProgramInfo> {
+/// Waits up to two seconds for that, then returns those still running or not described.
+async fn still_running_after(programs: &[ProgramInfo]) -> Left {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         let left = procs::still_running(programs);
@@ -307,11 +314,29 @@ mod tests {
 
     #[test]
     fn what_still_runs_is_named_and_an_unread_list_is_said() {
-        assert_eq!(left_text(&[], false), None);
-        let text = left_text(&[program("timo-core.exe"), program("ping")], false).unwrap();
+        assert_eq!(left_text(&Left::default(), false), None);
+        let left = Left {
+            running: vec![program("timo-core.exe"), program("ping")],
+            unknown: Vec::new(),
+        };
+        let text = left_text(&left, false).unwrap();
         assert!(text.contains("「timo-core.exe」, 「ping」"), "{text}");
-        let text = left_text(&[], true).unwrap();
+        let text = left_text(&Left::default(), true).unwrap();
         assert!(text.contains("확인하지 못했습니다"), "{text}");
+    }
+
+    #[test]
+    fn a_program_not_described_is_named_as_not_checked() {
+        let left = Left {
+            running: Vec::new(),
+            unknown: vec![program("node")],
+        };
+        let text = left_text(&left, false).unwrap();
+        assert!(
+            text.contains("끝났는지 확인하지 못했습니다.\n「node」"),
+            "{text}"
+        );
+        assert!(!text.contains("돌고 있습니다"), "{text}");
     }
 
     #[test]

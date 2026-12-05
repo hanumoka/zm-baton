@@ -16,7 +16,11 @@ use serde::{Deserialize, Serialize};
 use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 
 /// Version of this protocol. A peer that sends another version is refused.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// 2: the core sends its record of the output on attach (`Attached`, `Resized`, `Live`) instead
+/// of a redrawn screen, `Attach` no longer sizes the terminal, and `ShellStarted` follows every
+/// restart. A version 1 core is refused, so a window never waits for a message it cannot send.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Largest frame either side accepts. Output is sent in chunks well below this.
 pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
@@ -65,13 +69,22 @@ pub enum Control {
         protocol: u32,
         core_pid: u32,
     },
-    /// Client to core: send the screen, then the live output, sized to this terminal.
-    Attach {
+    /// Client to core: send the record of the output, then the live output. Does not change
+    /// the terminal's size; the client sends `Resize` once the record has been read.
+    Attach {},
+    /// Core to client, answer to `Attach`: reset the terminal and size it to this. The record
+    /// follows as output frames and `Resized`, then `Live`.
+    Attached {
         cols: u16,
         rows: u16,
     },
-    /// Core to client: the screen follows as output frames, then the live output.
-    Attached,
+    /// Core to client, within the record: the terminal had this size from here on.
+    Resized {
+        cols: u16,
+        rows: u16,
+    },
+    /// Core to client: the record has been sent; what follows is live.
+    Live,
     /// Client to core: the client terminal changed size.
     Resize {
         cols: u16,
@@ -205,6 +218,13 @@ mod tests {
             })),
             Frame::Control(Control::ShellExited { code: None }),
             Frame::Control(Control::ShellStarted),
+            Frame::Control(Control::Attach {}),
+            Frame::Control(Control::Attached { cols: 80, rows: 24 }),
+            Frame::Control(Control::Resized {
+                cols: 120,
+                rows: 40,
+            }),
+            Frame::Control(Control::Live),
             Frame::Input(Bytes::from_static("한글 입력\r".as_bytes())),
             Frame::Output(Bytes::from_static(b"\x1b[31mred\x1b[m")),
         ];
@@ -234,7 +254,7 @@ mod tests {
         );
         assert_eq!(
             codec.decode(&mut buf).unwrap(),
-            Some(Frame::Control(Control::Attach { cols: 80, rows: 24 }))
+            Some(Frame::Control(Control::Attach {}))
         );
     }
 

@@ -18,6 +18,7 @@ timo-ipc.workspace = true
 timo-core.workspace = true
 futures-util.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sysinfo.workspace = true
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"

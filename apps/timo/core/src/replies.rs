@@ -23,10 +23,14 @@ impl vt100::Callbacks for Replies {
         &mut self,
         screen: &mut vt100::Screen,
         i1: Option<u8>,
-        _i2: Option<u8>,
+        i2: Option<u8>,
         params: &[&[u16]],
         c: char,
     ) {
+        // A second intermediate makes it another sequence (`CSI > 0 $ c` is not DA2).
+        if i2.is_some() {
+            return;
+        }
         let first = params
             .first()
             .and_then(|param| param.first())
@@ -86,6 +90,10 @@ mod tests {
     fn other_sequences_get_no_answer() {
         let mut parser = parser();
         parser.process(b"hello\x1b[31m\x1b[2J\x1b[?25l");
+        assert!(parser.callbacks_mut().take().is_empty());
+        // With another intermediate after the first, or a private marker, they are other
+        // sequences: xterm.js leaves them too.
+        parser.process(b"\x1b[>0$c\x1b[?6n\x1b[>6n\x1b[=c\x1b[6$n");
         assert!(parser.callbacks_mut().take().is_empty());
     }
 }

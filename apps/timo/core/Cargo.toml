@@ -26,4 +26,5 @@ vte = { version = "0.15", default-features = false }
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
+# Wdk_System_Threading: a process's parent, read through the same handle as its start time.
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader", "Wdk_System_Threading"] }

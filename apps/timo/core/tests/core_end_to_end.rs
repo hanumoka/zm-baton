@@ -1,6 +1,6 @@
 //! The core end to end, with this OS's real default shell, over the real channel:
-//! attach and see output, find a running program, attach again and see the screen,
-//! then shut down and check the program is gone (zm-docs DEC-0289 2, DEC-0290 1·2).
+//! attach and see output, find a running program, attach again and read the record of the
+//! output, then shut down and check the program is gone (zm-docs DEC-0289 2, DEC-0290 1·2).
 
 use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
@@ -53,19 +53,19 @@ async fn open(endpoint: &Endpoint) -> Conn {
     }
 }
 
+fn size(n: u16) -> NonZeroU16 {
+    NonZeroU16::new(n).unwrap()
+}
+
 /// A client-side screen, to read what the core sent.
 struct Screen {
     parser: vt100::Parser,
 }
 
 impl Screen {
-    fn new() -> Self {
+    fn new(rows: u16, cols: u16) -> Self {
         Self {
-            parser: vt100::Parser::new(
-                NonZeroU16::new(ROWS).unwrap(),
-                NonZeroU16::new(COLS).unwrap(),
-                2000,
-            ),
+            parser: vt100::Parser::new(size(rows), size(cols), 2000),
         }
     }
 
@@ -74,22 +74,13 @@ impl Screen {
     }
 }
 
-/// Reads output into `screen` until `done` says the text is there.
+/// Reads output into `screen` until `done` says the text is there. The core answers the
+/// terminal's queries itself, as the window expects, so this client answers none.
 async fn read_until(conn: &mut Conn, screen: &mut Screen, done: impl Fn(&str) -> bool) {
     let result = timeout(WAIT, async {
         while !done(&screen.text()) {
             match conn.next().await {
-                Some(Ok(Frame::Output(bytes))) => {
-                    screen.parser.process(&bytes);
-                    // Answer the cursor position query as a real terminal (xterm.js) would.
-                    if bytes.windows(4).any(|w| w == b"[6n") {
-                        let (row, col) = screen.parser.screen().cursor_position();
-                        let reply = format!("[{};{}R", row + 1, col + 1);
-                        conn.send(Frame::Input(reply.into_bytes().into()))
-                            .await
-                            .unwrap();
-                    }
-                }
+                Some(Ok(Frame::Output(bytes))) => screen.parser.process(&bytes),
                 Some(Ok(_)) => {}
                 other => panic!("connection ended: {other:?}"),
             }
@@ -99,20 +90,37 @@ async fn read_until(conn: &mut Conn, screen: &mut Screen, done: impl Fn(&str) ->
     assert!(result.is_ok(), "timed out; screen:\n{}", screen.text());
 }
 
-async fn attach(conn: &mut Conn) {
-    conn.send(Frame::Control(Control::Attach {
+/// Attaches as the window does: reads the record into a screen of the size it began with,
+/// changing the size where it says, then sizes the terminal to this client.
+async fn attach(conn: &mut Conn) -> Screen {
+    conn.send(Frame::Control(Control::Attach {})).await.unwrap();
+    let mut screen = loop {
+        match conn.next().await {
+            Some(Ok(Frame::Control(Control::Attached { rows, cols }))) => {
+                break Screen::new(rows, cols);
+            }
+            Some(Ok(_)) => {}
+            other => panic!("expected Attached, got {other:?}"),
+        }
+    };
+    loop {
+        match conn.next().await {
+            Some(Ok(Frame::Output(bytes))) => screen.parser.process(&bytes),
+            Some(Ok(Frame::Control(Control::Resized { rows, cols }))) => {
+                screen.parser.set_size(size(rows), size(cols));
+            }
+            Some(Ok(Frame::Control(Control::Live))) => break,
+            other => panic!("expected the record, got {other:?}"),
+        }
+    }
+    screen.parser.set_size(size(ROWS), size(COLS));
+    conn.send(Frame::Control(Control::Resize {
         cols: COLS,
         rows: ROWS,
     }))
     .await
     .unwrap();
-    loop {
-        match conn.next().await {
-            Some(Ok(Frame::Control(Control::Attached))) => return,
-            Some(Ok(_)) => {}
-            other => panic!("expected Attached, got {other:?}"),
-        }
-    }
+    screen
 }
 
 async fn query_programs(endpoint: &Endpoint) -> timo_ipc::Programs {
@@ -148,8 +156,7 @@ async fn the_terminal_survives_detach_and_ends_on_shutdown() {
 
     // 1. Attach and run a command.
     let mut first = open(&endpoint).await;
-    attach(&mut first).await;
-    let mut screen = Screen::new();
+    let mut screen = attach(&mut first).await;
     first
         .send(Frame::Input("echo timo-marker-1\r".into()))
         .await
@@ -190,14 +197,15 @@ async fn the_terminal_survives_detach_and_ends_on_shutdown() {
     };
     drop(first);
 
-    // 4. Attach again: the earlier output is on the redrawn screen, and the shell still runs.
+    // 4. Attach again: the record alone puts the earlier output on the screen, and the
+    //    shell still runs.
     let mut second = open(&endpoint).await;
-    attach(&mut second).await;
-    let mut screen = Screen::new();
-    read_until(&mut second, &mut screen, |text| {
-        text.contains("timo-marker-1")
-    })
-    .await;
+    let screen = attach(&mut second).await;
+    assert!(
+        screen.text().contains("timo-marker-1"),
+        "the record should show the earlier output:\n{}",
+        screen.text()
+    );
     assert!(
         is_running(running.pid),
         "{LONG_PROGRAM} should still run after the client left"
@@ -236,4 +244,5 @@ async fn the_terminal_survives_detach_and_ends_on_shutdown() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    endpoint.remove_test_folder();
 }

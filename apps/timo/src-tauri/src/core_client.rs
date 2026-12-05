@@ -27,10 +27,10 @@ use timo_ipc::{
     BoxConn, ConnectError, Control, Endpoint, Frame, FrameCodec, PROTOCOL_VERSION, ProgramInfo,
     Programs,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::Framed;
 
-use crate::{procs, quit};
+use crate::quit;
 
 pub type Conn = Framed<BoxConn, FrameCodec>;
 
@@ -188,15 +188,23 @@ fn core_path() -> io::Result<PathBuf> {
     }
 }
 
-/// The core this window process started, while it runs.
+/// The core this window process started, from its start until the window sees it end.
+///
+/// The window holds the child process (Windows: its handle; Unix: it is not collected), so
+/// the pid stays the core's for as long as this is kept. The core is identified by that pid
+/// and the marker on its command line; its start time is not needed, so a core whose start
+/// time could not be read is still kept and can still be ended.
 struct Started {
-    process: ProgramInfo,
+    pid: u32,
     marker: String,
-    /// Asks the task that holds the child process to end it; it answers whether it could.
-    end: oneshot::Sender<oneshot::Sender<io::Result<()>>>,
+    /// Asks the task that holds the child to end it; it answers whether the child ended.
+    kill: mpsc::UnboundedSender<oneshot::Sender<Result<(), String>>>,
 }
 
 static STARTED: Mutex<Option<Started>> = Mutex::new(None);
+
+/// How long the holder waits for the child after asking it to end.
+const KILL_WAIT: Duration = Duration::from_secs(5);
 
 fn started() -> MutexGuard<'static, Option<Started>> {
     STARTED
@@ -241,80 +249,110 @@ fn start(path: &Path) -> io::Result<()> {
     }
     #[cfg(unix)]
     command.process_group(0);
-    let mut child = command.spawn()?;
-    // The window holds the child (Windows: its handle; Unix: it is not collected yet), so
-    // its pid stays its own until the task below sees it end.
-    let process = child
-        .id()
-        .and_then(core_procs::lookup)
-        .ok_or_else(|| io::Error::other("the core ended right after it started"))?;
-    let (end, end_requests) = oneshot::channel::<oneshot::Sender<io::Result<()>>>();
+    let child = command.spawn()?;
+    let Some(pid) = child.id() else {
+        // Already ended and collected: there is nothing to hold.
+        return Err(io::Error::other("the core ended right after it started"));
+    };
+    let (kill, kill_requests) = mpsc::unbounded_channel();
     *started() = Some(Started {
-        process: process.clone(),
-        marker,
-        end,
+        pid,
+        marker: marker.clone(),
+        kill,
     });
-    tauri::async_runtime::spawn(async move {
-        tokio::select! {
-            _ = child.wait() => {}
-            Ok(reply) = end_requests => {
-                let result = child.start_kill();
-                let _ = child.wait().await;
-                let _ = reply.send(result);
-            }
-        }
-        let mut slot = started();
-        if slot.as_ref().is_some_and(|s| s.process == process) {
-            *slot = None;
-        }
-    });
+    tauri::async_runtime::spawn(hold(child, kill_requests, pid, marker));
     Ok(())
 }
 
-/// The core this window started, if it still runs.
-pub fn started_core() -> Option<ProgramInfo> {
-    started()
+/// Holds the child until it ends, and ends it when asked. A request is answered when the
+/// child has ended, or when it could not be asked to end or did not end within five seconds;
+/// then the child is still held and can be asked again.
+async fn hold(
+    mut child: tokio::process::Child,
+    mut kill_requests: mpsc::UnboundedReceiver<oneshot::Sender<Result<(), String>>>,
+    pid: u32,
+    marker: String,
+) {
+    loop {
+        tokio::select! {
+            _ = child.wait() => break,
+            Some(reply) = kill_requests.recv() => {
+                if let Err(e) = child.start_kill() {
+                    let _ = reply.send(Err(e.to_string()));
+                    continue;
+                }
+                if tokio::time::timeout(KILL_WAIT, child.wait()).await.is_ok() {
+                    let _ = reply.send(Ok(()));
+                    break;
+                }
+                let _ = reply.send(Err("5초 안에 끝나지 않았습니다".into()));
+            }
+        }
+    }
+    let mut slot = started();
+    if slot
         .as_ref()
-        .map(|s| s.process.clone())
-        .filter(core_procs::is_running)
+        .is_some_and(|s| s.pid == pid && s.marker == marker)
+    {
+        *slot = None;
+    }
 }
 
-/// The core this window started, if `pid` (the process behind the channel) is it: the same
-/// pid and start time, and its command line still carries the marker of that start.
-pub fn own_core(pid: Option<u32>) -> Option<ProgramInfo> {
+/// The core this window started, while the window holds it.
+pub struct OwnCore {
+    pub pid: u32,
+    /// The process as the OS describes it now, with its start time; None if it could not
+    /// be read.
+    pub process: Option<ProgramInfo>,
+}
+
+/// The core this window started, while the window holds it. Whether it is still running
+/// or could be read does not matter: until the holder sees it end it is this window's to
+/// report and to end, so it is never forgotten while it may run.
+pub fn started_core() -> Option<OwnCore> {
     let slot = started();
     let started = slot.as_ref()?;
-    (Some(started.process.pid) == pid
-        && core_procs::has_argument(&started.process, &started.marker))
-    .then(|| started.process.clone())
+    Some(OwnCore {
+        pid: started.pid,
+        process: core_procs::lookup(started.pid),
+    })
 }
 
-/// Ends `core` by force, through the child process this window holds, if it is still the
-/// core this window started and still carries its marker. The error is for the window.
-pub async fn end_own_core(core: &ProgramInfo) -> Result<(), String> {
-    let request = {
-        let mut slot = started();
-        match slot.take() {
+/// The core this window started, if `pid` (the process behind the channel) is it.
+pub fn own_core(pid: Option<u32>) -> Option<OwnCore> {
+    started_core().filter(|own| Some(own.pid) == pid)
+}
+
+/// Ends the core this window started, through the child process the window holds, if it
+/// still carries the marker of that start. Ok when the core has ended. The error is for
+/// the window.
+pub async fn end_own_core(pid: u32) -> Result<(), String> {
+    let kill = {
+        let slot = started();
+        match slot.as_ref() {
             Some(started)
-                if started.process == *core
-                    && core_procs::has_argument(&started.process, &started.marker) =>
+                if started.pid == pid
+                    && core_procs::command_line_has(started.pid, &started.marker) =>
             {
-                started.end
+                started.kill.clone()
             }
-            other => {
-                *slot = other;
-                return Err("티모 창이 띄운 그 코어가 아니어서 끝내지 않았습니다.".into());
+            Some(_) => {
+                return Err("티모 창이 띄운 그 코어인지 확인하지 못해 끝내지 않았습니다.".into());
             }
+            // The holder saw it end.
+            None => return Ok(()),
         }
     };
     let (reply, answer) = oneshot::channel();
-    if request.send(reply).is_err() {
-        return Err("티모 코어가 이미 끝났습니다.".into());
+    if kill.send(reply).is_err() {
+        // The holder has stopped: the child ended.
+        return Ok(());
     }
-    match answer.await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(format!("티모 코어를 끝내지 못했습니다. ({e})")),
-        Err(_) => Err("티모 코어가 이미 끝났습니다.".into()),
+    match tokio::time::timeout(KILL_WAIT + Duration::from_secs(2), answer).await {
+        Ok(Ok(Ok(()))) => Ok(()),
+        Ok(Ok(Err(why))) => Err(format!("티모 코어를 끝내지 못했습니다. ({why})")),
+        Ok(Err(_)) => Err("티모 코어를 끝냈는지 확인하지 못했습니다.".into()),
+        Err(_) => Err("티모 코어를 끝내라고 한 뒤 응답이 없습니다.".into()),
     }
 }
 
@@ -361,8 +399,9 @@ impl Core {
                     }
                 }
             }
-            // The core closes this connection first and then exits.
-            while !procs::still_running(std::slice::from_ref(process)).is_empty() {
+            // The core closes this connection first and then exits. A process that cannot
+            // be read counts as running until the wait is over.
+            while core_procs::liveness(process) != core_procs::Liveness::Ended {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         })

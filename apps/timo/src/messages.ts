@@ -1,0 +1,36 @@
+/**
+ * Messages from the window's Rust side (src-tauri/src/commands.rs): one channel carries the
+ * output and the events in the order the core sent them. Each message is a kind byte, then
+ * the output bytes (0) or an event as JSON (1).
+ */
+
+/** Events from src-tauri/src/commands.rs `TermEvent`. */
+export type CoreEvent =
+  | { type: 'attached'; cols: number; rows: number }
+  | { type: 'resized'; cols: number; rows: number }
+  | { type: 'live' }
+  | { type: 'shell_exited'; code: number | null }
+  | { type: 'shell_started' }
+  | { type: 'disconnected' }
+  | { type: 'core_error'; message: string };
+
+export type Message = { kind: 'output'; bytes: Uint8Array } | { kind: 'event'; event: CoreEvent };
+
+const OUTPUT = 0;
+const EVENT = 1;
+const decoder = new TextDecoder();
+
+export function readMessage(message: Uint8Array): Message {
+  const body = message.subarray(1);
+  switch (message[0]) {
+    case OUTPUT:
+      return { kind: 'output', bytes: body };
+    case EVENT:
+      return { kind: 'event', event: JSON.parse(decoder.decode(body)) as CoreEvent };
+    default:
+      return {
+        kind: 'event',
+        event: { type: 'core_error', message: `알 수 없는 메시지 종류 ${message[0]}` },
+      };
+  }
+}

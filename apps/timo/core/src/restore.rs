@@ -1,22 +1,36 @@
-//! The core's screen state, and the bytes that redraw it in a client that has just attached.
+//! What a window that has just attached gets: the core's record of the output.
 //!
-//! The core keeps the terminal's screen state itself (zm-docs DEC-0289 2-4) instead of
-//! replaying the output it received. On attach it sends, in order:
-//! 1. a full reset, so the client starts clean;
-//! 2. the scrollback lines, oldest first, scrolled up into the client's scrollback;
-//! 3. the normal screen with colors and the cursor position;
-//! 4. if a full-screen program (vim, less, claude) shows the alternate screen: the switch to
-//!    it and its contents, so the normal screen comes back when the program ends;
-//! 5. the input modes (bracketed paste, application cursor keys, mouse reporting).
+//! The core does not redraw its own idea of the screen. The window's terminal (xterm.js) and
+//! the core's screen parser (vt100) do not read every sequence the same way (1047, scroll
+//! regions, and more), so a screen redrawn by vt100 can differ from what a window that stayed
+//! attached shows. Instead the core keeps the output itself, with the size changes between
+//! it, and a window that attaches reads it again in its own terminal:
+//! 1. reset the terminal and size it as the record began;
+//! 2. read the output, changing the size where the record says;
+//! 3. then the live output.
 //!
-//! The screen parser (vt100) does not show the normal screen while the alternate one is in
-//! use, so `Screens` copies the normal screen just before each switch to the alternate one.
+//! A window that stayed attached read the same bytes at the same sizes, so both end up the
+//! same.
+//!
+//! The record is cut when it passes 16 MiB of output, so it does not grow for ever. Then the
+//! screen parser's state, redrawn (`Screens::restore_bytes`), starts the new record; what
+//! vt100 reads differently from xterm.js is lost at that place (known limit, README).
+//!
+//! The screen parser also answers the terminal queries (`replies`). It reads the output only
+//! up to the last place where nothing is unfinished (`stream::Held`), so a cut is never made
+//! inside a sequence.
 
 use std::num::NonZeroU16;
 
 use crate::stream;
 
+/// The record is cut when it holds more output than this.
+pub const MAX_RECORD: usize = 16 * 1024 * 1024;
+/// Output is kept in pieces up to this size.
+const PIECE: usize = 64 * 1024;
+
 /// The screen parser and a copy of the normal screen taken when the alternate one came up.
+/// vt100 does not show the normal screen while the alternate one is in use.
 pub struct Screens<CB: vt100::Callbacks> {
     pub parser: vt100::Parser<CB>,
     normal: Option<vt100::Screen>,
@@ -30,10 +44,12 @@ impl<CB: vt100::Callbacks> Screens<CB> {
         }
     }
 
-    /// Reads output that holds only finished sequences (`stream::Held`).
+    /// Reads output that starts and ends with nothing unfinished (`stream::Held`).
     pub fn process(&mut self, bytes: &[u8]) {
         let mut from = 0;
-        for at in stream::alternate_entries(bytes) {
+        for at in stream::alternate_switches(bytes) {
+            // Up to the final byte of the switch: the parser holds the sequence but has not
+            // switched yet.
             self.parser.process(&bytes[from..at]);
             if !self.parser.screen().alternate_screen() {
                 self.normal = Some(self.parser.screen().clone());
@@ -53,7 +69,9 @@ impl<CB: vt100::Callbacks> Screens<CB> {
         }
     }
 
-    /// Builds the redraw for the current screens. Leaves the parser as it was.
+    /// Bytes that draw the parser's screens on a reset terminal of the same size: the
+    /// scrollback, the normal screen, the alternate screen if one is up (so the normal one
+    /// comes back when the program ends), and the input modes. Leaves the parser as it was.
     pub fn restore_bytes(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         let screen = self.parser.screen_mut();
@@ -109,6 +127,76 @@ fn scrollback_lines(screen: &mut vt100::Screen, rows: u16, cols: u16) -> Vec<Str
     lines
 }
 
+/// One step of the record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    Output(Vec<u8>),
+    Resize { rows: u16, cols: u16 },
+}
+
+/// The output since the record began, with the size changes between it, in order.
+#[derive(Debug, Clone)]
+pub struct Record {
+    /// The size when the record began.
+    pub rows: u16,
+    pub cols: u16,
+    /// Bytes that draw what was on the terminal when the record began; empty for a terminal
+    /// that had just started.
+    pub base: Vec<u8>,
+    pub steps: Vec<Step>,
+    output: usize,
+    max: usize,
+}
+
+impl Record {
+    pub fn new(rows: u16, cols: u16) -> Self {
+        Self::with_limit(rows, cols, MAX_RECORD)
+    }
+
+    pub(crate) fn with_limit(rows: u16, cols: u16, max: usize) -> Self {
+        Self {
+            rows,
+            cols,
+            base: Vec::new(),
+            steps: Vec::new(),
+            output: 0,
+            max,
+        }
+    }
+
+    pub fn push_output(&mut self, bytes: &[u8]) {
+        self.output += bytes.len();
+        if let Some(Step::Output(last)) = self.steps.last_mut()
+            && last.len() + bytes.len() <= PIECE
+        {
+            last.extend_from_slice(bytes);
+            return;
+        }
+        self.steps.push(Step::Output(bytes.to_vec()));
+    }
+
+    pub fn push_resize(&mut self, rows: u16, cols: u16) {
+        self.steps.push(Step::Resize { rows, cols });
+    }
+
+    /// Whether the record holds more output than its limit.
+    pub fn is_full(&self) -> bool {
+        self.output > self.max
+    }
+
+    /// Starts the record again from a drawn state: `base` draws the screen parser's state at
+    /// `rows`×`cols`, and `unread` is the output sent since, which that state has not read.
+    pub fn restart_from(&mut self, rows: u16, cols: u16, base: Vec<u8>, unread: &[u8]) {
+        *self = Self {
+            base,
+            ..Self::with_limit(rows, cols, self.max)
+        };
+        if !unread.is_empty() {
+            self.push_output(unread);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +212,13 @@ mod tests {
 
     fn screens(rows: u16, cols: u16) -> Screens<()> {
         Screens::new(parser(rows, cols))
+    }
+
+    fn size(parser: &mut vt100::Parser, rows: u16, cols: u16) {
+        parser.set_size(
+            NonZeroU16::new(rows).unwrap(),
+            NonZeroU16::new(cols).unwrap(),
+        );
     }
 
     fn scrollback_text(parser: &mut vt100::Parser) -> Vec<String> {
@@ -142,80 +237,188 @@ mod tests {
         lines
     }
 
-    fn restored(core: &mut Screens<()>) -> vt100::Parser {
+    fn redrawn(core: &mut Screens<()>) -> vt100::Parser {
         let (rows, cols) = core.parser.screen().size();
         let mut client = parser(rows.get(), cols.get());
         client.process(&core.restore_bytes());
         client
     }
 
-    fn same_screen(client: &vt100::Parser, core: &Screens<()>, context: &str) {
-        let (client, core) = (client.screen(), core.parser.screen());
-        assert_eq!(client.contents(), core.contents(), "{context}");
+    fn same(a: &vt100::Parser, b: &vt100::Parser, context: &str) {
+        let (a, b) = (a.screen(), b.screen());
+        assert_eq!(a.contents_formatted(), b.contents_formatted(), "{context}");
+        assert_eq!(a.cursor_position(), b.cursor_position(), "{context}");
+        assert_eq!(a.alternate_screen(), b.alternate_screen(), "{context}");
         assert_eq!(
-            client.contents_formatted(),
-            core.contents_formatted(),
-            "{context}"
-        );
-        assert_eq!(
-            client.alternate_screen(),
-            core.alternate_screen(),
+            a.input_mode_formatted(),
+            b.input_mode_formatted(),
             "{context}"
         );
     }
 
+    /// Reads a record the way the window does (src/replay.ts), into a terminal.
+    fn replay(record: &Record) -> vt100::Parser {
+        let mut client = parser(record.rows, record.cols);
+        client.process(&record.base);
+        for step in &record.steps {
+            match step {
+                Step::Output(bytes) => client.process(bytes),
+                Step::Resize { rows, cols } => size(&mut client, *rows, *cols),
+            }
+        }
+        client
+    }
+
+    /// What the core does with each read and resize: record it, and let the screen parser
+    /// read what is finished. `live` is a window that stayed attached all along.
+    struct Core {
+        record: Record,
+        screens: Screens<()>,
+        held: Held,
+        live: vt100::Parser,
+    }
+
+    impl Core {
+        fn new(rows: u16, cols: u16, limit: usize) -> Self {
+            Self {
+                record: Record::with_limit(rows, cols, limit),
+                screens: screens(rows, cols),
+                held: Held::default(),
+                live: parser(rows, cols),
+            }
+        }
+
+        fn output(&mut self, bytes: &[u8]) {
+            self.record.push_output(bytes);
+            self.live.process(bytes);
+            let (ready, _) = self.held.pass(bytes);
+            self.screens.process(&ready);
+            if self.record.is_full() {
+                let (rows, cols) = self.screens.parser.screen().size();
+                let base = self.screens.restore_bytes();
+                self.record
+                    .restart_from(rows.get(), cols.get(), base, self.held.tail());
+            }
+        }
+
+        fn resize(&mut self, rows: u16, cols: u16) {
+            self.record.push_resize(rows, cols);
+            size(&mut self.live, rows, cols);
+            self.screens.set_size(
+                NonZeroU16::new(rows).unwrap(),
+                NonZeroU16::new(cols).unwrap(),
+            );
+        }
+    }
+
+    const SESSION: [&[u8]; 8] = [
+        "한글 prompt> ".as_bytes(),
+        b"\x1b[31mred\x1b[m\r\nline\r\nline\r\n",
+        b"\x1b]0;\xed\x95\x9c title\x07",
+        b"\x1b[?1049h\x1b[2;3rA\r\nB\r\nC\r\nD",
+        b"\x1b[?2004h\x1b[?1h",
+        b"\x1b[r\x1b[?1049l",
+        b"after \x1b[1;2H\x1b[K",
+        b"end\r\n",
+    ];
+
     #[test]
-    fn the_screen_scrollback_and_cursor_come_back() {
+    fn a_window_reading_the_record_at_any_moment_matches_one_that_stayed() {
+        let whole: Vec<u8> = SESSION.concat();
+        for split in 0..=whole.len() {
+            let mut core = Core::new(5, 20, MAX_RECORD);
+            core.output(&whole[..split]);
+            core.resize(6, 24);
+            let mut client = replay(&core.record);
+            same(&client, &core.live, &format!("at {split}"));
+            core.output(&whole[split..]);
+            client.process(&whole[split..]);
+            same(
+                &client,
+                &core.live,
+                &format!("after the rest, split at {split}"),
+            );
+            assert_eq!(
+                scrollback_text(&mut client),
+                scrollback_text(&mut core.live)
+            );
+        }
+    }
+
+    #[test]
+    fn sizes_are_replayed_between_the_output_they_came_between() {
+        let mut core = Core::new(4, 10, MAX_RECORD);
+        core.output(b"0123456789abc\r\n");
+        core.resize(4, 5);
+        core.output(b"xyz\r\n0123456");
+        core.resize(3, 12);
+        core.output(b"\r\nlast");
+        assert_eq!(
+            core.record
+                .steps
+                .iter()
+                .filter(|s| matches!(s, Step::Resize { .. }))
+                .count(),
+            2
+        );
+        let client = replay(&core.record);
+        same(&client, &core.live, "after two resizes");
+    }
+
+    #[test]
+    fn a_full_record_starts_again_from_the_drawn_screen_and_the_unread_tail() {
+        let mut core = Core::new(5, 20, 64);
+        for i in 0..20 {
+            core.output(format!("line {i}\r\n").as_bytes());
+        }
+        assert!(!core.record.base.is_empty(), "the record was cut");
+        // A read that fills the record again and ends inside a title: the new record holds
+        // only that unfinished title.
+        let mut read = vec![b'x'; 64];
+        read.extend_from_slice(b"\x1b]0;unfinished");
+        core.output(&read);
+        assert_eq!(
+            core.record.steps,
+            vec![Step::Output(b"\x1b]0;unfinished".to_vec())]
+        );
+        core.output(b"\x07done");
+        let client = replay(&core.record);
+        same(&client, &core.live, "after the cut");
+    }
+
+    #[test]
+    fn output_is_kept_in_pieces() {
+        let mut record = Record::new(5, 20);
+        record.push_output(&vec![b'a'; PIECE - 1]);
+        record.push_output(b"b");
+        record.push_output(b"c");
+        assert_eq!(record.steps.len(), 2);
+        assert!(!record.is_full());
+    }
+
+    #[test]
+    fn the_screen_scrollback_and_cursor_are_redrawn() {
         let mut core = screens(5, 30);
         for i in 0..12 {
             core.process(format!("line {i}\r\n").as_bytes());
         }
         core.process("\x1b[31m한글 red\x1b[m prompt> ".as_bytes());
-        let mut client = restored(&mut core);
-
-        same_screen(&client, &core, "after restore");
-        assert_eq!(
-            client.screen().cursor_position(),
-            core.parser.screen().cursor_position()
-        );
+        let mut client = redrawn(&mut core);
+        same(&client, &core.parser, "after redraw");
         assert_eq!(
             scrollback_text(&mut client),
             scrollback_text(&mut core.parser)
         );
         assert_eq!(scrollback_text(&mut core.parser).len(), 8);
-        let (row, _) = core.parser.screen().cursor_position();
-        assert_eq!(
-            client.screen().cell(row, 0).unwrap().fgcolor(),
-            vt100::Color::Idx(1),
-            "colors survive"
-        );
     }
 
     #[test]
-    fn a_short_screen_has_no_scrollback_to_send() {
-        let mut core = screens(10, 40);
-        core.process(b"PS C:\\> ");
-        let mut client = restored(&mut core);
-        same_screen(&client, &core, "after restore");
-        assert!(scrollback_text(&mut client).is_empty());
-    }
-
-    #[test]
-    fn the_alternate_screen_and_input_modes_come_back() {
-        let mut core = screens(6, 30);
-        core.process(b"before\r\n\x1b[?1049h\x1b[Hfull screen app\x1b[?2004h\x1b[?1h");
-        let client = restored(&mut core);
-        assert!(client.screen().alternate_screen());
-        same_screen(&client, &core, "after restore");
-        assert!(client.screen().bracketed_paste());
-        assert!(client.screen().application_cursor());
-    }
-
-    #[test]
-    fn the_normal_screen_comes_back_when_the_full_screen_program_ends() {
+    fn the_normal_screen_comes_back_after_a_redraw_on_the_alternate_one() {
         for (enter, leave) in [
             (&b"\x1b[?1049h"[..], &b"\x1b[?1049l"[..]),
             (b"\x1b[?47h", b"\x1b[?47l"),
+            (b"\x1b[?01049h", b"\x1b[?1049l"),
+            (b"\x1b[?25;1049h", b"\x1b[?1049l"),
         ] {
             let mut core = screens(6, 30);
             for i in 0..9 {
@@ -224,39 +427,17 @@ mod tests {
             core.process(b"NORMAL $ ");
             core.process(enter);
             core.process(b"\x1b[H\x1b[2Jfull screen");
-            let mut client = restored(&mut core);
-            same_screen(&client, &core, "on the alternate screen");
+            let mut client = redrawn(&mut core);
+            same(&client, &core.parser, "on the alternate screen");
 
             core.process(leave);
             client.process(leave);
-            same_screen(&client, &core, "back on the normal screen");
-            assert!(client.screen().contents().contains("NORMAL $"));
+            same(&client, &core.parser, "back on the normal screen");
+            assert!(client.screen().contents().contains("NORMAL $"), "{enter:?}");
             assert_eq!(
                 scrollback_text(&mut client),
                 scrollback_text(&mut core.parser)
             );
-        }
-    }
-
-    #[test]
-    fn a_window_attaching_between_any_two_reads_sees_the_same_screen() {
-        let samples: [&[u8]; 4] = [
-            "한글 prompt> 끝".as_bytes(),
-            b"a\x1b[31mX\x1b[m b",
-            b"t\x1b]0;title\x07after",
-            b"x\x1b[?1049h\x1b[Hfull\x1b[?1049ly",
-        ];
-        for bytes in samples {
-            for split in 0..=bytes.len() {
-                let mut held = Held::default();
-                let mut core = screens(5, 20);
-                core.process(&held.pass(&bytes[..split]));
-                let mut client = restored(&mut core);
-                let rest = held.pass(&bytes[split..]);
-                core.process(&rest);
-                client.process(&rest);
-                same_screen(&client, &core, &format!("{bytes:?} split at {split}"));
-            }
         }
     }
 
