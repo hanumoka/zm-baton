@@ -138,6 +138,8 @@ fn core_path() -> io::Result<PathBuf> {
 /// Starts the core detached from this process, so it keeps running when the window ends.
 fn start(path: &Path) -> io::Result<()> {
     let mut command = Command::new(path);
+    // Lets a window later check this is a core a window started (zm-baton AGENTS.md 6-3).
+    command.arg(timo_core::STARTED_BY_WINDOW);
     // Not the window's current folder: the core should not start inside some project.
     if let Some(folder) = path.parent() {
         command.current_dir(folder);

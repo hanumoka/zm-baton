@@ -63,7 +63,7 @@ fn run(app: &AppHandle) -> bool {
     }
     let Some(core_process) = core_process else {
         let text = "티모 코어가 5초 안에 끝나지 않았습니다.\n\
-                    코어 프로세스를 확인하지 못해 강제로 끝낼 수 없습니다. \
+                    티모 창이 띄운 코어인지 확인하지 못해 강제로 끝낼 수 없습니다. \
                     트레이 아이콘은 남겨 둡니다.";
         inform(app, text);
         return false;

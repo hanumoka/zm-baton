@@ -2,11 +2,19 @@
 
 use std::process::ExitCode;
 
-use timo_core::{ServeError, default_shell, serve};
+use timo_core::{STARTED_BY_WINDOW, ServeError, default_shell, serve};
 use timo_ipc::{BindError, Endpoint};
 
 fn main() -> ExitCode {
     load_dlls_only_from_trusted_folders();
+    // The window's marker is the only argument; it changes nothing in the core.
+    if let Some(argument) = std::env::args_os()
+        .skip(1)
+        .find(|argument| argument != STARTED_BY_WINDOW)
+    {
+        eprintln!("timo-core: unknown argument {argument:?}");
+        return ExitCode::FAILURE;
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

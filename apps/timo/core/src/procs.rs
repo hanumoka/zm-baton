@@ -5,14 +5,33 @@
 //! is never mistaken for it.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use timo_ipc::ProgramInfo;
 
 fn processes(which: ProcessesToUpdate<'_>) -> Option<System> {
+    processes_with(which, ProcessRefreshKind::nothing())
+}
+
+fn processes_with(which: ProcessesToUpdate<'_>, kind: ProcessRefreshKind) -> Option<System> {
     let mut system = System::new().ok()?;
-    system.refresh_processes_specifics(which, true, ProcessRefreshKind::nothing());
+    system.refresh_processes_specifics(which, true, kind);
     Some(system)
+}
+
+/// This one process with its command line read.
+fn with_command_line(pid: Pid) -> Option<System> {
+    let kind = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
+    processes_with(ProcessesToUpdate::Some(&[pid]), kind)
+}
+
+/// Whether `marker` is one of the arguments after the program path, exactly.
+fn carries(command_line: &[OsString], marker: &str) -> bool {
+    command_line
+        .iter()
+        .skip(1)
+        .any(|argument| argument == marker)
 }
 
 fn info(pid: Pid, process: &sysinfo::Process) -> ProgramInfo {
@@ -66,6 +85,36 @@ pub fn is_running(program: &ProgramInfo) -> bool {
     lookup(program.pid).is_some_and(|now| now.start_time == program.start_time)
 }
 
+/// Whether this exact process (same pid, same start time) has `marker` among its arguments.
+/// False if its command line cannot be read.
+pub fn has_argument(program: &ProgramInfo, marker: &str) -> bool {
+    let pid = Pid::from_u32(program.pid);
+    with_command_line(pid)
+        .and_then(|system| {
+            system.process(pid).map(|process| {
+                process.start_time() == program.start_time && carries(process.cmd(), marker)
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Ends this exact process if it is still running and still has `marker` among its
+/// arguments, checked right before ending it. Returns whether it was asked to end.
+pub fn kill_marked(program: &ProgramInfo, marker: &str) -> bool {
+    let pid = Pid::from_u32(program.pid);
+    let Some(system) = with_command_line(pid) else {
+        return false;
+    };
+    match system.process(pid) {
+        Some(process)
+            if process.start_time() == program.start_time && carries(process.cmd(), marker) =>
+        {
+            process.kill()
+        }
+        _ => false,
+    }
+}
+
 /// Ends this exact process if it is still running. Returns whether it was asked to end.
 pub fn kill(program: &ProgramInfo) -> bool {
     let pid = Pid::from_u32(program.pid);
@@ -75,5 +124,73 @@ pub fn kill(program: &ProgramInfo) -> bool {
     match system.process(pid) {
         Some(process) if process.start_time() == program.start_time => process.kill(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    use super::*;
+
+    const MARKER: &str = "--started-by-timo-window";
+
+    #[test]
+    fn only_an_exact_argument_after_the_program_counts() {
+        let line = |parts: &[&str]| parts.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(carries(&line(&["timo-core", MARKER]), MARKER));
+        assert!(!carries(&line(&[MARKER]), MARKER));
+        assert!(!carries(
+            &line(&["timo-core", "--started-by-timo-window-x"]),
+            MARKER
+        ));
+        assert!(!carries(&line(&["timo-core"]), MARKER));
+    }
+
+    /// Not run by itself: `the_marker_is_read_from_a_running_process` starts this test binary
+    /// running only this, with or without the marker among its arguments.
+    #[test]
+    #[ignore = "started by another test"]
+    fn sleeping_child() {
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    fn start_child(extra: &[&str]) -> Child {
+        // libtest takes the arguments after `--` as name filters; with `--exact` the marker
+        // matches no test, so only `sleeping_child` runs.
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "procs::tests::sleeping_child", "--ignored", "--"])
+            .args(extra)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_marker_is_read_from_a_running_process() {
+        let mut marked = start_child(&[MARKER]);
+        let mut plain = start_child(&[]);
+        let marked_info = lookup(marked.id()).unwrap();
+        let plain_info = lookup(plain.id()).unwrap();
+        let reused_pid = ProgramInfo {
+            start_time: marked_info.start_time + 1,
+            ..marked_info.clone()
+        };
+
+        assert!(has_argument(&marked_info, MARKER));
+        assert!(!has_argument(&plain_info, MARKER));
+        assert!(!has_argument(&reused_pid, MARKER));
+
+        assert!(!kill_marked(&plain_info, MARKER));
+        assert!(!kill_marked(&reused_pid, MARKER));
+        assert!(is_running(&plain_info));
+        assert!(kill_marked(&marked_info, MARKER));
+        marked.wait().unwrap();
+
+        let _ = plain.kill();
+        plain.wait().unwrap();
     }
 }

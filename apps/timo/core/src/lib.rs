@@ -19,6 +19,11 @@ use tokio::sync::Notify;
 
 pub use terminal::{ShellCommand, Terminal};
 
+/// The argument the window starts the core with. The window ends a core by force only if
+/// the core's command line carries it (zm-baton AGENTS.md 6-3), so a core started by hand is
+/// never ended by a window.
+pub const STARTED_BY_WINDOW: &str = "--started-by-timo-window";
+
 /// Size of the terminal until the first window attaches with its own size.
 pub const START_ROWS: u16 = 24;
 pub const START_COLS: u16 = 80;
