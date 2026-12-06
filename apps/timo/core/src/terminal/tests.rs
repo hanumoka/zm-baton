@@ -745,16 +745,28 @@ fn ending_hangs_the_shell_up_and_it_ends_by_itself() {
     use std::process::{Command, Stdio};
 
     let saved = std::env::temp_dir().join(format!("timo-hangup-{}", std::process::id()));
+    let ready = std::env::temp_dir().join(format!("timo-hangup-ready-{}", std::process::id()));
     let _ = std::fs::remove_file(&saved);
+    let _ = std::fs::remove_file(&ready);
+    // The shell says when its trap is set: a hang-up before that ends it the default way.
     let mut shell = Command::new("sh")
         .args([
             "-c",
-            "trap 'echo saved > \"$F\"; exit 0' HUP; while :; do sleep 0.05; done",
+            "trap 'echo saved > \"$F\"; exit 0' HUP; : > \"$R\"; while :; do sleep 0.05; done",
         ])
         .env("F", &saved)
+        .env("R", &ready)
         .stdin(Stdio::null())
         .spawn()
         .unwrap();
+    let set = std::time::Instant::now();
+    while !ready.exists() {
+        assert!(
+            set.elapsed() < Duration::from_secs(10),
+            "the trap was not set"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
     let pid = i32::try_from(shell.id()).unwrap();
     let process = Arc::new(Process {
         reaper: session::Reaper::new(Some(pid)),
@@ -780,7 +792,9 @@ fn ending_hangs_the_shell_up_and_it_ends_by_itself() {
         panic!("the end was not taken");
     };
     ending.finish();
-    assert_eq!(shell.wait().unwrap().code(), Some(0), "it ended by itself");
+    let status = shell.wait().unwrap();
+    assert_eq!(status.code(), Some(0), "it ended by itself: {status:?}");
     assert_eq!(std::fs::read_to_string(&saved).unwrap(), "saved\n");
     let _ = std::fs::remove_file(&saved);
+    let _ = std::fs::remove_file(&ready);
 }
