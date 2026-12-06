@@ -637,6 +637,8 @@ fn a_shell_held_still_starts_nothing_until_it_goes_on() {
     let mut shell = Command::new("sh")
         .args(["-c", "sleep 1; sleep 30; true"])
         .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .unwrap();
     let info = procs::lookup(shell.id()).unwrap();
@@ -675,6 +677,8 @@ fn a_shell_held_still_is_not_taken_for_ended_and_goes_on_at_once() {
     let child = Command::new("sleep")
         .arg("30")
         .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .unwrap();
     let process = Arc::new(Process {
@@ -725,6 +729,8 @@ fn a_shell_that_ended_is_not_taken_as_held_still() {
     let mut shell = Command::new("sh")
         .args(["-c", "exit 3"])
         .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .unwrap();
     let pid = i32::try_from(shell.id()).unwrap();
@@ -749,14 +755,19 @@ fn ending_hangs_the_shell_up_and_it_ends_by_itself() {
     let _ = std::fs::remove_file(&saved);
     let _ = std::fs::remove_file(&ready);
     // The shell says when its trap is set: a hang-up before that ends it the default way.
+    // Left alone it ends by itself after about 30 s, with another code, so a test that fails
+    // before the end leaves nothing running.
     let mut shell = Command::new("sh")
         .args([
             "-c",
-            "trap 'echo saved > \"$F\"; exit 0' HUP; : > \"$R\"; while :; do sleep 0.05; done",
+            "trap 'echo saved > \"$F\"; exit 0' HUP; : > \"$R\"; i=0; \
+             while [ $i -lt 600 ]; do sleep 0.05; i=$((i + 1)); done; exit 7",
         ])
         .env("F", &saved)
         .env("R", &ready)
         .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .unwrap();
     let set = std::time::Instant::now();
