@@ -15,17 +15,26 @@ export interface Writable {
 const RESET = new Uint8Array([0x18, 0x1b, 0x63]);
 const NOTHING = new Uint8Array(0);
 
-/** `attached`: reset, and take the size the record began with. */
-export function startRecord(term: Writable, cols: number, rows: number): void {
-  term.write(RESET, () => term.resize(cols, rows));
+/**
+ * `attached`: reset, and take the size the record began with, if `current()` still says the
+ * connection that sent it is the window's.
+ */
+export function startRecord(term: Writable, cols: number, rows: number, current: () => boolean): void {
+  term.write(RESET, () => {
+    if (current()) term.resize(cols, rows);
+  });
 }
 
 /**
- * `resized`, in the record or live: the terminal has this size from here on. The window
- * changes its size only here, when the core says so, never when it asks the core.
+ * `resized`, in the record or live: the terminal has this size from here on, if `current()`
+ * still says the connection that sent it is the window's. The window changes its size only
+ * here, when the core says so, never when it asks the core. A size from a connection that
+ * ended before xterm.js got here is not applied: the next connection's record sets its own.
  */
-export function resizeAt(term: Writable, cols: number, rows: number): void {
-  term.write(NOTHING, () => term.resize(cols, rows));
+export function resizeAt(term: Writable, cols: number, rows: number, current: () => boolean): void {
+  term.write(NOTHING, () => {
+    if (current()) term.resize(cols, rows);
+  });
 }
 
 /**

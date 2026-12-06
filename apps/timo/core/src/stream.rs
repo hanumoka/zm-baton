@@ -49,6 +49,10 @@ fn seven_bit(c1: u8) -> &'static [u8] {
 
 /// Rewrites C1 controls sent as UTF-8 (0xC2 0x80 to 0xC2 0x9F), and holds back a character
 /// a read ends inside until its next read.
+///
+/// Only bytes that can still become one valid UTF-8 character are held: a lead byte and the
+/// bytes UTF-8 allows after it, fewer than it needs. Any other byte goes on at once, as it is.
+/// When the output ends, `finish` sends what is held as it is, so no byte is lost.
 #[derive(Debug, Default)]
 pub struct SevenBit {
     /// The start of a character the last read ended inside (at most three bytes).
@@ -66,27 +70,51 @@ impl SevenBit {
         self.carry = data.split_off(whole);
         rewrite_c1(&data)
     }
+
+    /// The output has ended: what is still held goes on as it is.
+    pub fn finish(&mut self) -> Vec<u8> {
+        rewrite_c1(&std::mem::take(&mut self.carry))
+    }
 }
 
-/// How many bytes of `bytes` end between characters: all of them, unless they end inside a
-/// UTF-8 character, whose start is then left out. Bytes that are not UTF-8 count as whole.
+/// How many bytes of `bytes` end between characters: all of them, unless they end with the
+/// start of a valid UTF-8 character, which is then left out.
 fn whole_characters(bytes: &[u8]) -> usize {
     let len = bytes.len();
-    for back in 1..=len.min(4) {
+    // An unfinished character has at most three bytes.
+    for back in 1..=len.min(3) {
         let at = len - back;
-        let byte = bytes[at];
-        if is_continuation(byte) {
-            continue;
+        if unfinished_character(&bytes[at..]) {
+            return at;
         }
-        let needed = match byte {
-            0xc0..=0xdf => 2,
-            0xe0..=0xef => 3,
-            0xf0..=0xf7 => 4,
-            _ => 1,
-        };
-        return if back < needed { at } else { len };
+        // No earlier byte can start a character that runs through this one.
+        if !is_continuation(bytes[at]) {
+            break;
+        }
     }
     len
+}
+
+/// Whether `bytes` is the start of a valid UTF-8 character and not all of it: a lead byte,
+/// then only the bytes UTF-8 allows after that lead (RFC 3629 4: no overlong forms, no
+/// surrogates, nothing past U+10FFFF).
+fn unfinished_character(bytes: &[u8]) -> bool {
+    let Some((&lead, rest)) = bytes.split_first() else {
+        return false;
+    };
+    let (needed, second) = match lead {
+        0xc2..=0xdf => (2, 0x80..=0xbf),
+        0xe0 => (3, 0xa0..=0xbf),
+        0xe1..=0xec | 0xee..=0xef => (3, 0x80..=0xbf),
+        0xed => (3, 0x80..=0x9f),
+        0xf0 => (4, 0x90..=0xbf),
+        0xf1..=0xf3 => (4, 0x80..=0xbf),
+        0xf4 => (4, 0x80..=0x8f),
+        _ => return false,
+    };
+    bytes.len() < needed
+        && rest.first().is_none_or(|byte| second.contains(byte))
+        && rest.iter().skip(1).all(|&byte| is_continuation(byte))
 }
 
 /// A byte in the middle of a UTF-8 character: 10xxxxxx.
@@ -351,6 +379,56 @@ mod tests {
         assert_eq!(seven.convert("\u{a0}é".as_bytes()), "\u{a0}é".as_bytes());
         assert_eq!(seven.convert(b"\xc2"), b"");
         assert_eq!(seven.convert(b"\xa9"), "\u{a9}".as_bytes());
+    }
+
+    #[test]
+    fn only_what_can_still_become_a_character_is_held() {
+        let mut seven = SevenBit::default();
+        // Bytes that cannot start a character, or a lead with a byte UTF-8 does not allow
+        // after it, go on at once.
+        for bytes in [
+            &b"a\xf5"[..],
+            b"a\xff",
+            b"a\xc0",
+            b"a\xc1",
+            b"a\xf8",
+            b"a\x80",
+            b"a\xe0\x80",
+            b"a\xed\xa0",
+            b"a\xf0\x80",
+            b"a\xf4\x90",
+            b"a\xe4\x41",
+        ] {
+            assert_eq!(seven.convert(bytes), bytes, "{bytes:x?}");
+            assert_eq!(seven.finish(), b"", "{bytes:x?}");
+        }
+        // The start of a valid character waits for the rest.
+        for bytes in [
+            &b"\xc2"[..],
+            b"\xdf",
+            b"\xe0\xa0",
+            b"\xed\x9f",
+            b"\xe4\xb8",
+            b"\xf0\x90",
+            b"\xf4\x8f\xbf",
+        ] {
+            let read = [b"a", bytes].concat();
+            assert_eq!(seven.convert(&read), b"a", "{bytes:x?}");
+            assert_eq!(seven.finish(), bytes, "{bytes:x?}");
+        }
+    }
+
+    #[test]
+    fn what_is_held_when_the_output_ends_goes_on_as_it_is() {
+        let mut seven = SevenBit::default();
+        assert_eq!(seven.convert(b"ok\xe4\xb8"), b"ok");
+        assert_eq!(seven.convert(b""), b"");
+        assert_eq!(seven.finish(), b"\xe4\xb8");
+        assert_eq!(seven.finish(), b"");
+        // A held byte followed by one that cannot finish it goes on with that byte.
+        assert_eq!(seven.convert(b"\xc2"), b"");
+        assert_eq!(seven.convert(b"z"), b"\xc2z");
+        assert_eq!(seven.finish(), b"");
     }
 
     #[test]

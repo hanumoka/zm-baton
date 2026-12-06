@@ -163,17 +163,19 @@ export class TerminalView {
   }
 
   private onCoreEvent(event: CoreEvent, attempt: number): void {
+    const current = () => attempt === this.attempt;
     switch (event.type) {
       case 'attached':
-        startRecord(this.term, event.cols, event.rows);
+        startRecord(this.term, event.cols, event.rows, current);
         break;
       case 'resized':
-        resizeAt(this.term, event.cols, event.rows);
+        resizeAt(this.term, event.cols, event.rows, current);
         break;
       case 'live':
+        // Once per connection: a second `live` changes nothing.
         endRecord(
           this.term,
-          () => attempt === this.attempt,
+          () => current() && !this.live,
           () => {
             this.replaying = false;
             this.live = true;
@@ -182,6 +184,8 @@ export class TerminalView {
         );
         break;
       case 'shell_exited': {
+        // At its place in the output, live or within the record, so a later size change
+        // wraps the notice the same way for every window.
         this.shell = 'ended';
         const code = event.code === null ? '' : ` (종료 코드 ${event.code})`;
         this.term.write(`\r\n[셸이 끝났습니다${code}. Enter를 누르면 새 셸을 엽니다.]\r\n`);

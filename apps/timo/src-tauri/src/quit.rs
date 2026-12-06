@@ -10,7 +10,8 @@
 //!    「강제로 끝내기」, only for a core this window started (see `core_client`).
 //! 5. Name what still runs: the processes read in step 3, those the person was shown, and
 //!    those the core listed. A process the OS does not describe is named as not checked,
-//!    never as ended; a list that could not be read is said to be incomplete.
+//!    never as ended. Each list that could not be read is named, with when it was read
+//!    (`Gaps`), and the check is said to be incomplete.
 //! 6. End the app, which removes the tray icon.
 //!
 //! A core that takes the connection but never answers is stuck: 「강제로 끝내기」 is offered
@@ -73,7 +74,7 @@ fn run(app: &AppHandle) -> bool {
     let core_process = core.pid.and_then(procs::core_process);
 
     let programs = block_on(core.programs()).ok();
-    let mut shown = Vec::new();
+    let mut shown = Shown::default();
     let Some(mut agreed) = ask(app, programs.as_ref(), false, &mut shown) else {
         return false;
     };
@@ -92,22 +93,37 @@ fn run(app: &AppHandle) -> bool {
                 None => return false,
             },
             Ending::Ended(listed) => {
-                let left = block_on(still_running_after(&watched(&under, &listed, &shown)));
-                report(app, &left, incomplete(&under, Some(&listed)));
+                let watch = watched(&under, &listed, &shown.programs);
+                let left = block_on(still_running_after(&watch));
+                report(app, &left, &gaps(&under, Some(&listed), &shown));
                 return true;
             }
             Ending::NotEnded(listed) => break listed,
         }
     };
+    // The five seconds cover the core's own check of what runs and its end.
+    let late = match &listed {
+        Some(_) => "티모 코어가 끝내기 시작했지만 5초 안에 끝나지 않았습니다.",
+        None => {
+            "티모 코어가 5초 안에 답하지 않았습니다. \
+             무엇이 실행 중인지 다시 확인하던 중이었을 수 있습니다."
+        }
+    };
+    let listed = listed.unwrap_or(Programs {
+        known: false,
+        programs: Vec::new(),
+    });
     let Some(own) = core_client::own_core(Some(core_process.pid)) else {
-        let text = "티모 코어가 5초 안에 끝나지 않았습니다.\n\
-                    이 창이 띄운 코어가 아니어서 강제로 끝내지 않습니다. \
-                    트레이 아이콘은 남겨 둡니다.";
-        inform(app, text);
+        let text = format!(
+            "{late}\n이 창이 띄운 코어가 아니어서 강제로 끝내지 않습니다. \
+             트레이 아이콘은 남겨 둡니다."
+        );
+        inform(app, &text);
         return false;
     };
-    let text = "티모 코어가 5초 안에 끝나지 않았습니다.\n강제로 끝낼까요?";
-    if !confirm(app, text, "강제로 끝내기") {
+    let text =
+        format!("{late}\n강제로 끝낼까요? 터미널에서 돌던 것도 함께 끝나고 되살릴 수 없습니다.");
+    if !confirm(app, &text, "강제로 끝내기") {
         return false;
     }
     force_end(app, &own, &under, Some(&listed), &shown)
@@ -115,12 +131,7 @@ fn run(app: &AppHandle) -> bool {
 
 /// The OS did not report the process behind the channel, or it is not `timo-core`: the
 /// core can be asked to end, and whether it did cannot be checked.
-fn unidentified(
-    app: &AppHandle,
-    mut core: Core,
-    mut agreed: Agreed,
-    shown: &mut Vec<ProgramInfo>,
-) -> bool {
+fn unidentified(app: &AppHandle, mut core: Core, mut agreed: Agreed, shown: &mut Shown) -> bool {
     window::close(app);
     while let Some(programs) = block_on(core.ask_to_end_unchecked(&agreed, CORE_EXIT_WAIT)) {
         match ask(app, Some(&programs), true, shown) {
@@ -160,7 +171,7 @@ fn stuck(app: &AppHandle, reason: &str, core: &OwnCore) -> bool {
     }
     let under = core.process.as_ref().and_then(procs::under_core);
     window::close(app);
-    force_end(app, core, &under, None, &[])
+    force_end(app, core, &under, None, &Shown::default())
 }
 
 /// Ends the core this window started, then names what still runs a moment later (see
@@ -172,7 +183,7 @@ fn force_end(
     core: &OwnCore,
     under: &Option<Vec<ProgramInfo>>,
     listed: Option<&Programs>,
-    shown: &[ProgramInfo],
+    shown: &Shown,
 ) -> bool {
     if let Err(why) = block_on(core_client::end_own_core(core.pid)) {
         inform(app, &format!("{why}\n트레이 아이콘은 남겨 둡니다."));
@@ -185,10 +196,18 @@ fn force_end(
     let left = block_on(still_running_after(&watched(
         under,
         listed.unwrap_or(&empty),
-        shown,
+        &shown.programs,
     )));
-    report(app, &left, incomplete(under, listed));
+    report(app, &left, &gaps(under, listed, shown));
     true
+}
+
+/// What the person was shown, over every question of this flow.
+#[derive(Debug, Default)]
+struct Shown {
+    programs: Vec<ProgramInfo>,
+    /// A question said that what ran could not be found out.
+    unknown: bool,
 }
 
 /// The programs to check after the core ended: those read under the core before, those the
@@ -208,20 +227,34 @@ fn watched(
     watch
 }
 
-/// Whether what still runs may be more than the programs checked: the processes under the
-/// core could not be read, or the core could not list what ran when it began to end.
-fn incomplete(under: &Option<Vec<ProgramInfo>>, listed: Option<&Programs>) -> bool {
-    under.is_none() || listed.is_some_and(|listed| !listed.known)
+/// Which lists of what ran could not be read. Each one means that what still runs may be more
+/// than the programs checked, and the final message names it, with when it was read.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Gaps {
+    /// When the person was asked.
+    asked: bool,
+    /// The processes under the core, read before it was asked to end.
+    under: bool,
+    /// What ran under the shell when the core began to end.
+    listed: bool,
 }
 
-/// Tells what still runs after the core ended, and whether that list may be short.
-fn report(app: &AppHandle, left: &Left, not_read: bool) {
-    if let Some(text) = left_text(left, not_read) {
+fn gaps(under: &Option<Vec<ProgramInfo>>, listed: Option<&Programs>, shown: &Shown) -> Gaps {
+    Gaps {
+        asked: shown.unknown,
+        under: under.is_none(),
+        listed: listed.is_some_and(|listed| !listed.known),
+    }
+}
+
+/// Tells what still runs after the core ended, and which lists could not be read.
+fn report(app: &AppHandle, left: &Left, gaps: &Gaps) {
+    if let Some(text) = left_text(left, gaps) {
         inform(app, &text);
     }
 }
 
-fn left_text(left: &Left, not_read: bool) -> Option<String> {
+fn left_text(left: &Left, gaps: &Gaps) -> Option<String> {
     let mut lines = Vec::new();
     if !left.running.is_empty() {
         lines.push(format!(
@@ -235,10 +268,21 @@ fn left_text(left: &Left, not_read: bool) -> Option<String> {
             names(&left.unknown)
         ));
     }
-    if not_read {
-        lines.push(
-            "코어 아래의 프로그램을 미리 읽지 못해, 모두 끝났는지는 확인하지 못했습니다.".into(),
-        );
+    let mut not_read = Vec::new();
+    if gaps.asked {
+        not_read.push("종료를 물을 때 터미널에서 실행 중인 것을 알아내지 못했습니다.");
+    }
+    if gaps.under {
+        not_read.push("코어에 끝내라고 하기 전에 코어 아래의 프로그램을 읽지 못했습니다.");
+    }
+    if gaps.listed {
+        not_read.push("코어가 끝나기 시작할 때 터미널에서 실행 중인 것을 읽지 못했습니다.");
+    }
+    if !not_read.is_empty() {
+        lines.push(format!(
+            "{}\n그래서 그때 돌던 것이 모두 끝났는지는 확인하지 못했습니다.",
+            not_read.join("\n")
+        ));
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
@@ -258,12 +302,12 @@ async fn still_running_after(programs: &[ProgramInfo]) -> Left {
 
 /// Asks before quitting if something runs, or if that cannot be found out. Returns what the
 /// person agreed to end, or None if they did not agree. `again`: the core found something
-/// else running after they last agreed. The programs they were shown are added to `shown`.
+/// else running after they last agreed. What they were shown is added to `shown`.
 fn ask(
     app: &AppHandle,
     programs: Option<&Programs>,
     again: bool,
-    shown: &mut Vec<ProgramInfo>,
+    shown: &mut Shown,
 ) -> Option<Agreed> {
     let agreed = agreed_to(programs);
     let Some(mut text) = question(programs) else {
@@ -275,8 +319,10 @@ fn ask(
     if !confirm(app, &text, "종료") {
         return None;
     }
-    if let Agreed::Only(list) = &agreed {
-        shown.extend(list.iter().cloned());
+    match &agreed {
+        Agreed::Only(list) => shown.programs.extend(list.iter().cloned()),
+        // Asked because what ran could not be found out (`question`).
+        _ => shown.unknown = true,
     }
     Some(agreed)
 }
@@ -394,16 +440,48 @@ mod tests {
     }
 
     #[test]
-    fn what_still_runs_is_named_and_an_unread_list_is_said() {
-        assert_eq!(left_text(&Left::default(), false), None);
+    fn what_still_runs_is_named_and_each_unread_list_is_said() {
+        let none = Gaps::default();
+        assert_eq!(left_text(&Left::default(), &none), None);
         let left = Left {
             running: vec![program("timo-core.exe"), program("ping")],
             unknown: Vec::new(),
         };
-        let text = left_text(&left, false).unwrap();
+        let text = left_text(&left, &none).unwrap();
         assert!(text.contains("「timo-core.exe」, 「ping」"), "{text}");
-        let text = left_text(&Left::default(), true).unwrap();
-        assert!(text.contains("확인하지 못했습니다"), "{text}");
+        assert!(!text.contains("확인하지 못했습니다"), "{text}");
+
+        let when = [
+            (
+                Gaps {
+                    asked: true,
+                    ..Gaps::default()
+                },
+                "종료를 물을 때",
+            ),
+            (
+                Gaps {
+                    under: true,
+                    ..Gaps::default()
+                },
+                "코어에 끝내라고 하기 전에",
+            ),
+            (
+                Gaps {
+                    listed: true,
+                    ..Gaps::default()
+                },
+                "코어가 끝나기 시작할 때",
+            ),
+        ];
+        for (gaps, said) in when {
+            let text = left_text(&Left::default(), &gaps).unwrap();
+            assert!(text.contains(said), "{text}");
+            assert!(
+                text.ends_with("모두 끝났는지는 확인하지 못했습니다."),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -412,7 +490,7 @@ mod tests {
             running: Vec::new(),
             unknown: vec![program("node")],
         };
-        let text = left_text(&left, false).unwrap();
+        let text = left_text(&left, &Gaps::default()).unwrap();
         assert!(
             text.contains("끝났는지 확인하지 못했습니다.\n「node」"),
             "{text}"
@@ -456,14 +534,22 @@ mod tests {
         let pids: Vec<u32> = watch.iter().map(|w| w.pid).collect();
         assert_eq!(pids, vec![1, 2, 3, 4]);
 
-        assert!(!incomplete(&Some(vec![]), Some(&listed)));
-        assert!(!incomplete(&Some(vec![]), None));
-        assert!(incomplete(&None, Some(&listed)));
+        let shown = Shown::default();
+        assert_eq!(gaps(&Some(vec![]), Some(&listed), &shown), Gaps::default());
+        assert_eq!(gaps(&Some(vec![]), None, &shown), Gaps::default());
+        assert!(gaps(&None, Some(&listed), &shown).under);
         let unknown = Programs {
             known: false,
             programs: vec![],
         };
-        assert!(incomplete(&Some(vec![]), Some(&unknown)));
+        assert!(gaps(&Some(vec![]), Some(&unknown), &shown).listed);
+        // An earlier question that could not say what ran is kept, even when every later
+        // list was read.
+        let asked = Shown {
+            programs: vec![p(5)],
+            unknown: true,
+        };
+        assert!(gaps(&Some(vec![]), Some(&listed), &asked).asked);
     }
 
     #[test]

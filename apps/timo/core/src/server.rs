@@ -56,14 +56,15 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
                     }
                     Frame::Control(Control::Attach {}) => {
                         let attachment = terminal.attach();
-                        let (record, ended) = (attachment.record, attachment.ended);
                         events = Some(attachment.events);
-                        send_record(&mut conn, record, ended).await
+                        send_record(&mut conn, attachment.record, attachment.problems).await
                     }
-                    Frame::Control(Control::Resize { cols, rows }) => {
-                        terminal.resize(rows, cols);
-                        Ok(())
-                    }
+                    Frame::Control(Control::Resize { cols, rows }) => match terminal.resize(rows, cols) {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            send(&mut conn, Control::Error { message: format!("cannot resize the terminal: {e}") }).await
+                        }
+                    },
                     Frame::Control(Control::Restart) => match terminal.restart() {
                         // Attached clients, this one too, get `ShellStarted` with the output.
                         Ok(true) => Ok(()),
@@ -103,6 +104,7 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
                     Some(Event::Resized { rows, cols }) => send(&mut conn, Control::Resized { cols, rows }).await,
                     Some(Event::ShellExited(code)) => send(&mut conn, Control::ShellExited { code }).await,
                     Some(Event::ShellStarted) => send(&mut conn, Control::ShellStarted).await,
+                    Some(Event::Problem(message)) => send(&mut conn, Control::Error { message }).await,
                     None => {
                         events = None;
                         Ok(())
@@ -116,12 +118,13 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
     }
 }
 
-/// The answer to `Attach`: the record, then `Live`, then whether the shell has ended.
-/// Events that came meanwhile wait in the client's queue and follow.
+/// The answer to `Attach`: the record, with the shell's end at its place if it ended, then
+/// `Live`, then what went wrong with the shell. Events that came meanwhile wait in the
+/// client's queue and follow.
 async fn send_record(
     conn: &mut Conn,
     record: crate::restore::Record,
-    ended: Option<Option<u32>>,
+    problems: Vec<String>,
 ) -> std::io::Result<()> {
     send(
         conn,
@@ -136,11 +139,12 @@ async fn send_record(
         match step {
             Step::Output(bytes) => send_output(conn, &bytes).await?,
             Step::Resize { rows, cols } => send(conn, Control::Resized { cols, rows }).await?,
+            Step::Exited(code) => send(conn, Control::ShellExited { code }).await?,
         }
     }
     send(conn, Control::Live).await?;
-    if let Some(code) = ended {
-        send(conn, Control::ShellExited { code }).await?;
+    for message in problems {
+        send(conn, Control::Error { message }).await?;
     }
     Ok(())
 }
@@ -172,7 +176,8 @@ async fn handshake(conn: &mut Conn) -> std::io::Result<()> {
 }
 
 /// Ends the shell, the programs under it and then the core, if the person agreed to end what
-/// runs now (zm-docs DEC-0290 2). Tells the client what runs either way: `ShuttingDown`, or
+/// runs now (zm-docs DEC-0290 2). The check and the shell it ends are one step
+/// (`Terminal::begin_end`). Tells the client what runs either way: `ShuttingDown`, or
 /// `ProgramsChanged` and nothing is ended. Returns whether it ended them.
 async fn shutdown(
     conn: &mut Conn,
@@ -180,7 +185,7 @@ async fn shutdown(
     agreed: Agreed,
 ) -> std::io::Result<bool> {
     let check = Arc::clone(terminal);
-    let checked = tokio::task::spawn_blocking(move || check.programs_to_end(&agreed))
+    let checked = tokio::task::spawn_blocking(move || check.begin_end(&agreed))
         .await
         .unwrap_or_else(|_| {
             Err(Programs {
@@ -188,15 +193,14 @@ async fn shutdown(
                 programs: Vec::new(),
             })
         });
-    let programs = match checked {
-        Ok(programs) => programs,
+    let ending = match checked {
+        Ok(ending) => ending,
         Err(programs) => {
             send(conn, Control::ProgramsChanged(programs)).await?;
             return Ok(false);
         }
     };
-    let _ = send(conn, Control::ShuttingDown(programs.clone())).await;
-    let end = Arc::clone(terminal);
-    let _ = tokio::task::spawn_blocking(move || end.end(&programs.programs)).await;
+    let _ = send(conn, Control::ShuttingDown(ending.programs.clone())).await;
+    let _ = tokio::task::spawn_blocking(move || ending.finish()).await;
     Ok(true)
 }

@@ -393,8 +393,10 @@ pub enum Ending {
     /// Something runs that the person did not agree to end: nothing was ended, and the
     /// connection is still open.
     Changed(Programs),
-    /// The core did not end within the wait. What it listed, as for `Ended`.
-    NotEnded(Programs),
+    /// The core did not end within the wait. What it listed when it began to end
+    /// (`ShuttingDown`); None if it did not answer within the wait, while it may still have
+    /// been checking what runs.
+    NotEnded(Option<Programs>),
 }
 
 fn unknown() -> Programs {
@@ -451,7 +453,7 @@ impl Core {
         match outcome {
             Ok(Some(changed)) => Ending::Changed(changed),
             Ok(None) => Ending::Ended(listed.unwrap_or_else(unknown)),
-            Err(_) => Ending::NotEnded(listed.unwrap_or_else(unknown)),
+            Err(_) => Ending::NotEnded(listed),
         }
     }
 
@@ -491,5 +493,43 @@ impl Core {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A core of another protocol version answers the handshake: the window refuses it and
+    /// sends it nothing more, so it never asks that core to shut down.
+    #[tokio::test]
+    async fn a_core_of_another_version_is_refused_and_asked_nothing() {
+        let (window_side, core_side) = tokio::io::duplex(64 * 1024);
+        let core = tokio::spawn(async move {
+            let mut conn = Framed::new(core_side, FrameCodec::new());
+            let hello = conn.next().await;
+            assert!(
+                matches!(hello, Some(Ok(Frame::Control(Control::Hello { .. })))),
+                "{hello:?}"
+            );
+            let welcome = Control::Welcome {
+                protocol: PROTOCOL_VERSION - 1,
+                core_pid: 1,
+            };
+            conn.send(Frame::Control(welcome)).await.unwrap();
+            let mut after = Vec::new();
+            while let Some(Ok(frame)) = conn.next().await {
+                after.push(frame);
+            }
+            after
+        });
+        let answer = handshake(Box::new(window_side), None).await;
+        assert!(
+            matches!(&answer, Err(ReachError::Refused(why)) if why.contains("protocol")),
+            "the window used a core of another version"
+        );
+        drop(answer);
+        let after = core.await.unwrap();
+        assert!(after.is_empty(), "the window sent more: {after:?}");
     }
 }

@@ -61,7 +61,11 @@ async function apply(term: Terminal, steps: Step[]): Promise<void> {
   }
 }
 
-/** Everything a person could see or a program could ask: both buffers, cells, cursor, modes. */
+/**
+ * What a person could see or a program could ask: the normal buffer always, the alternate one
+ * while it is active (xterm.js clears it when it is left), each line's cells (characters,
+ * width, colours, bold) and wrapping, the cursor, and the modes xterm.js reports.
+ */
 function snapshot(term: Terminal) {
   const buffer = (which: 'normal' | 'alternate') => {
     const b = term.buffer[which];
@@ -92,10 +96,10 @@ async function replayed(steps: Step[]): Promise<Terminal> {
   // A terminal that showed something else, at another size, and stopped inside a title.
   const term = terminal(50, 10);
   await write(term, encoder.encode('old screen\r\n\x1b[?1049h\x1b]0;half'));
-  startRecord(term, START.cols, START.rows);
+  startRecord(term, START.cols, START.rows, () => true);
   for (const step of steps) {
     if ('output' in step) term.write(step.output);
-    else resizeAt(term, step.cols, step.rows);
+    else resizeAt(term, step.cols, step.rows, () => true);
   }
   await new Promise<void>((done) =>
     endRecord(
@@ -139,7 +143,7 @@ describe('the record of the output', () => {
     const output = encoder.encode('\x1b[?1049h\x1b[H\x1b[2J' + 'x'.repeat(5000) + '\x1b[1;12HX');
     const late = terminal(20, 5);
     late.write(output);
-    resizeAt(late, 8, 5);
+    resizeAt(late, 8, 5, () => true);
     await write(late, new Uint8Array());
 
     const inOrder = terminal(20, 5);
@@ -178,6 +182,26 @@ describe('the record of the output', () => {
     );
     await write(term, new Uint8Array());
     expect(live).toBe(true);
+    term.dispose();
+  });
+
+  it('applies a size only for the connection that sent it', async () => {
+    const term = terminal(20, 5);
+    let connection = 1;
+    // A size comes while output is still being read, and the connection then ends.
+    term.write(encoder.encode('line\r\n'.repeat(20000)));
+    const sentBy = connection;
+    resizeAt(term, 9, 5, () => sentBy === connection);
+    startRecord(term, 11, 5, () => sentBy === connection);
+    connection = 2;
+    await write(term, new Uint8Array());
+    expect([term.cols, term.rows]).toEqual([20, 5]);
+
+    // The next connection's sizes apply.
+    startRecord(term, 25, 6, () => connection === 2);
+    resizeAt(term, 30, 7, () => connection === 2);
+    await write(term, new Uint8Array());
+    expect([term.cols, term.rows]).toEqual([30, 7]);
     term.dispose();
   });
 });

@@ -136,7 +136,14 @@ fn scrollback_lines(screen: &mut vt100::Screen, rows: u16, cols: u16) -> Vec<Str
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     Output(Vec<u8>),
-    Resize { rows: u16, cols: u16 },
+    Resize {
+        rows: u16,
+        cols: u16,
+    },
+    /// The shell ended here (`ShellExited`), with its exit code if the OS gave one. A window
+    /// writes its notice at this place, so a later size change wraps it the same way for a
+    /// window that stayed attached and for one that attaches later.
+    Exited(Option<u32>),
 }
 
 /// The output since the record began, with the size changes between it, in order.
@@ -182,6 +189,10 @@ impl Record {
 
     pub fn push_resize(&mut self, rows: u16, cols: u16) {
         self.steps.push(Step::Resize { rows, cols });
+    }
+
+    pub fn push_exit(&mut self, code: Option<u32>) {
+        self.steps.push(Step::Exited(code));
     }
 
     /// Whether the record holds more output than its limit.
@@ -269,6 +280,7 @@ mod tests {
             match step {
                 Step::Output(bytes) => client.process(bytes),
                 Step::Resize { rows, cols } => size(&mut client, *rows, *cols),
+                Step::Exited(_) => {}
             }
         }
         client

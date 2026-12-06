@@ -6,19 +6,20 @@
 //!
 //! What is known about one process is read from the OS in one call (`read`): whether it
 //! runs, its parent, its start time and its name, so the three always belong to the same
-//! process. The process list (`sysinfo`) only says which pids to read; a pid there may belong
+//! process. The process list (Windows: a Toolhelp snapshot of every process; macOS: the
+//! kernel's list of each pid's children) only says which pids to read; a pid there may belong
 //! to another process by the time it is read.
 //!
 //! A read gives one of three answers: running, ended, or unknown (the OS refused or failed).
 //! Unknown is never taken for ended: a list with an unknown process under the shell is
-//! unknown, and a program that cannot be checked is reported as such.
+//! unknown, and a program that cannot be checked is reported as such. So is a list the OS
+//! did not give to its end (`children_from`).
 //!
 //! Ending a process by pid is done only on Windows, where the core opens the process, checks
 //! its start time on that open handle and ends it through the same handle. macOS has no such
 //! handle for a process that is not the core's own child, so there the core ends only its
 //! own shell (`terminal`) and reports what else is left.
 
-#[cfg(not(target_os = "macos"))]
 use std::collections::HashMap;
 use std::ffi::OsString;
 
@@ -145,10 +146,47 @@ fn tree(
     Some(found)
 }
 
+/// One entry of a list of every process, read one at a time.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+enum Listed {
+    Process {
+        pid: u32,
+        parent: u32,
+    },
+    /// The OS said the list has no more entries.
+    End,
+    /// The OS failed to give the next entry.
+    Failed,
+}
+
+/// The children of each pid, from a list of every process read one entry at a time. None if
+/// the list did not end where the OS says it ends (a list cut short by a failure leaves out
+/// what came after), or if it does not have this process: this process runs, so a list
+/// without it was not read.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn children_from(mut next: impl FnMut() -> Listed) -> Option<HashMap<u32, Vec<u32>>> {
+    let me = std::process::id();
+    let mut has_me = false;
+    let mut listed: HashMap<u32, Vec<u32>> = HashMap::new();
+    loop {
+        match next() {
+            Listed::Process { pid, parent } => {
+                has_me |= pid == me;
+                listed.entry(parent).or_default().push(pid);
+            }
+            Listed::End => break,
+            Listed::Failed => return None,
+        }
+    }
+    has_me.then_some(listed)
+}
+
 /// The children of each pid, from one list of every process (sysinfo). None if the list
 /// could not be read: sysinfo then leaves it empty, and an empty list would say that nothing
-/// runs. At least this process runs, so a list without it was not read.
-#[cfg(not(target_os = "macos"))]
+/// runs. At least this process runs, so a list without it was not read. (Not on Windows,
+/// where sysinfo cannot tell a list cut short from a whole one, nor on macOS.)
+#[cfg(all(unix, not(target_os = "macos")))]
 fn listed_children() -> Option<impl FnMut(u32) -> Option<Vec<u32>>> {
     let mut system = System::new().ok()?;
     let updated = system.refresh_processes_specifics(
@@ -219,7 +257,12 @@ mod platform {
     use timo_ipc::ProgramInfo;
     use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE, WAIT_OBJECT_0,
+        CloseHandle, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME, GetLastError, HANDLE,
+        INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -227,10 +270,69 @@ mod platform {
         WaitForSingleObject,
     };
 
-    use super::{Read, Snapshot};
+    use super::{Listed, Read, Snapshot};
 
     pub fn children() -> Option<impl FnMut(u32) -> Option<Vec<u32>>> {
-        super::listed_children()
+        let mut listed = super::children_from(every_process()?)?;
+        Some(move |parent| Some(listed.remove(&parent).unwrap_or_default()))
+    }
+
+    /// A Toolhelp snapshot of every process.
+    struct List(HANDLE);
+
+    impl List {
+        fn handle(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for List {
+        fn drop(&mut self) {
+            // SAFETY: a handle from CreateToolhelp32Snapshot, closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Reads every process from one Toolhelp snapshot, an entry per call. The list ends only
+    /// where the OS says it has no more entries (ERROR_NO_MORE_FILES); any other failure,
+    /// also at the first entry, is a failure (Microsoft's Process32NextW documentation).
+    fn every_process() -> Option<impl FnMut() -> Listed> {
+        // SAFETY: plain call; the result is checked.
+        let list = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if list == INVALID_HANDLE_VALUE || list.is_null() {
+            return None;
+        }
+        let list = List(list);
+        let mut first = true;
+        Some(move || {
+            let mut entry = PROCESSENTRY32W {
+                dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            // The closure owns `list` (a method call takes all of it, not only its field), so
+            // the snapshot stays open while entries are read.
+            let handle = list.handle();
+            // SAFETY: a valid snapshot handle and an entry whose size is set.
+            let read = unsafe {
+                if first {
+                    Process32FirstW(handle, &mut entry)
+                } else {
+                    Process32NextW(handle, &mut entry)
+                }
+            };
+            first = false;
+            if read != 0 {
+                Listed::Process {
+                    pid: entry.th32ProcessID,
+                    parent: entry.th32ParentProcessID,
+                }
+            // SAFETY: plain call, right after the failed one.
+            } else if unsafe { GetLastError() } == ERROR_NO_MORE_FILES {
+                Listed::End
+            } else {
+                Listed::Failed
+            }
+        })
     }
 
     /// `PROCESS_BASIC_INFORMATION` (winternl.h).
@@ -592,6 +694,33 @@ mod tests {
         // The children of 10 are known, those of 11 are not.
         let children = |parent| (parent == 10).then(|| vec![11]);
         assert_eq!(tree(&root, children, table, &[]), None);
+    }
+
+    #[test]
+    fn a_process_list_cut_short_is_unknown() {
+        let me = std::process::id();
+        let list = |entries: Vec<Listed>| {
+            let mut entries = entries.into_iter();
+            move || entries.next().unwrap_or(Listed::End)
+        };
+        let entry = |pid, parent| Listed::Process { pid, parent };
+        let whole = children_from(list(vec![entry(me, 1), entry(9, me), Listed::End]));
+        assert_eq!(whole.unwrap()[&me], [9]);
+        // Cut after this process: what came after may be under the shell.
+        assert!(children_from(list(vec![entry(me, 1), Listed::Failed])).is_none());
+        assert!(children_from(list(vec![Listed::Failed])).is_none());
+        // A list without this process was not read.
+        assert!(children_from(list(vec![entry(9, 1), Listed::End])).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_toolhelp_list_has_this_process_and_its_children() {
+        let mut child = start_child(&[]);
+        let mut children = platform::children().expect("the list was read");
+        assert!(children(std::process::id()).unwrap().contains(&child.id()));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

@@ -1,8 +1,10 @@
 //! The core end to end, with this OS's real default shell, over the real channel:
 //! attach and see output, find a running program, attach again and read the record of the
 //! output, then shut down and check the program is gone (zm-docs DEC-0289 2, DEC-0290 1·2).
-//! Also: the shell's last output comes before the news that it ended, a client that attaches
-//! later gets its exit code, and a shell that cannot be restarted leaves the record.
+//! Also: a window of another protocol version is refused before it can ask for anything, the
+//! shell's last output comes before the news that it ended, a client that attaches later gets
+//! its exit code at the same place in the record, and a shell that cannot be restarted leaves
+//! the record.
 
 use std::num::NonZeroU16;
 use std::sync::Arc;
@@ -112,8 +114,8 @@ async fn attach(conn: &mut Conn) -> Screen {
     screen
 }
 
-/// Reads the record, and returns the screen and the exit code if the core said right after
-/// `Live` that the shell has ended (`None` if it did not say).
+/// Reads the record, and returns the screen and the exit code if the record says the shell
+/// has ended (`None` if it does not).
 async fn attach_and_end(conn: &mut Conn) -> (Screen, Option<Option<u32>>) {
     conn.send(Frame::Control(Control::Attach {})).await.unwrap();
     let mut screen = loop {
@@ -125,26 +127,52 @@ async fn attach_and_end(conn: &mut Conn) -> (Screen, Option<Option<u32>>) {
             other => panic!("expected Attached, got {other:?}"),
         }
     };
+    let mut ended = None;
     loop {
         match conn.next().await {
-            Some(Ok(Frame::Output(bytes))) => screen.parser.process(&bytes),
+            Some(Ok(Frame::Output(bytes))) => {
+                assert!(ended.is_none(), "output after the shell ended");
+                screen.parser.process(&bytes);
+            }
             Some(Ok(Frame::Control(Control::Resized { rows, cols }))) => {
                 screen.parser.set_size(size(rows), size(cols));
             }
+            Some(Ok(Frame::Control(Control::ShellExited { code }))) => ended = Some(code),
             Some(Ok(Frame::Control(Control::Live))) => break,
             other => panic!("expected the record, got {other:?}"),
         }
     }
-    // The core sends what it knows right after `Live`; a short wait tells nothing from it.
-    let ended = match timeout(Duration::from_millis(500), conn.next()).await {
-        Ok(Some(Ok(Frame::Control(Control::ShellExited { code })))) => Some(code),
-        Ok(Some(Ok(Frame::Output(bytes)))) => {
-            screen.parser.process(&bytes);
-            None
-        }
-        _ => None,
-    };
     (screen, ended)
+}
+
+/// A window of another protocol version is refused in the handshake: the core reads nothing
+/// it sends after its `Hello`, so its `Shutdown` ends nothing.
+async fn another_version_is_refused(endpoint: &Endpoint) {
+    let conn = connect(endpoint).await.unwrap();
+    let mut conn = Framed::new(conn, FrameCodec::new());
+    for frame in [
+        Frame::Control(Control::Hello {
+            protocol: PROTOCOL_VERSION - 1,
+            client: "an older window".into(),
+        }),
+        Frame::Control(Control::Shutdown {
+            agreed: Agreed::Anything,
+        }),
+    ] {
+        conn.send(frame).await.unwrap();
+    }
+    let mut answers = Vec::new();
+    timeout(WAIT, async {
+        while let Some(Ok(frame)) = conn.next().await {
+            answers.push(frame);
+        }
+    })
+    .await
+    .expect("the core did not close the connection");
+    assert!(
+        matches!(&answers[..], [Frame::Control(Control::Error { message })] if message.contains("protocol")),
+        "{answers:?}"
+    );
 }
 
 /// Sends `Shutdown` and returns the core's answer.
@@ -325,9 +353,13 @@ async fn the_exit_code_follows_the_last_output_and_a_failed_restart_keeps_the_re
         tokio::spawn(async move { serve(&endpoint, command).await })
     };
 
+    // 0. A window of another protocol version asks to shut down: it is refused, and the
+    //    shell still runs and answers below.
+    let mut first = open(&endpoint).await;
+    another_version_is_refused(&endpoint).await;
+
     // 1. The shell prints a line and ends with code 7. The quotes keep the typed line from
     //    showing the marker: only the output does.
-    let mut first = open(&endpoint).await;
     let mut screen = attach(&mut first).await;
     first
         .send(Frame::Input("echo timo-\"last\"; exit 7\r".into()))

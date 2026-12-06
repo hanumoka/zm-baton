@@ -15,14 +15,19 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 
-/// Version of this protocol. A peer that sends another version is refused.
+/// Version of this protocol. Each side refuses a peer that sends another version, in the
+/// handshake, before anything else is read: a window and a core of different versions never
+/// exchange a request.
 ///
 /// 2: the core sends its record of the output on attach (`Attached`, `Resized`, `Live`) instead
 /// of a redrawn screen, `Attach` no longer sizes the terminal, the core tells every client when
-/// the size changes (`Resized`), `ShellStarted` follows every restart, and `Shutdown` names what
-/// the person agreed to end. A version 1 core is refused, so a window never waits for a message
-/// it cannot send.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// the size changes (`Resized`), and `ShellStarted` follows every restart.
+///
+/// 3: `Shutdown` names what the person agreed to end (a version 2 core read it without that,
+/// and ended whatever ran). `ShellExited` comes only when the OS has said the shell ended and
+/// every byte the terminal gave has been sent, at its place among the output, also within the
+/// record. `Error` also tells of a shell whose output or end can no longer be read.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Largest frame either side accepts. Output is sent in chunks well below this.
 pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
@@ -73,66 +78,50 @@ pub enum Agreed {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Control {
     /// Client to core, first message.
-    Hello {
-        protocol: u32,
-        client: String,
-    },
+    Hello { protocol: u32, client: String },
     /// Core to client, answer to `Hello`.
-    Welcome {
-        protocol: u32,
-        core_pid: u32,
-    },
+    Welcome { protocol: u32, core_pid: u32 },
     /// Client to core: send the record of the output, then the live output. Does not change
     /// the terminal's size; the client sends `Resize` once the record has been read.
     Attach {},
     /// Core to client, answer to `Attach`: reset the terminal and size it to this. The record
     /// follows as output frames and `Resized`, then `Live`.
-    Attached {
-        cols: u16,
-        rows: u16,
-    },
+    Attached { cols: u16, rows: u16 },
     /// Core to client: the terminal has this size from here on. Sent within the record and
     /// live, at the same place in the output for every client, so a window changes its size
     /// only when told and not when it asks.
-    Resized {
-        cols: u16,
-        rows: u16,
-    },
+    Resized { cols: u16, rows: u16 },
     /// Core to client: the record has been sent; what follows is live.
     Live,
     /// Client to core: the client's window has room for this size. The core answers every
     /// client with `Resized` if the size changes.
-    Resize {
-        cols: u16,
-        rows: u16,
-    },
+    Resize { cols: u16, rows: u16 },
     /// Client to core: start a new shell after the last one ended. The core answers
     /// `ShellStarted`, or `Error` if no shell could be started.
     Restart,
     /// Core to client: a new shell runs; output from it follows.
     ShellStarted,
-    /// Core to client: the shell ended. Sent after the last output the core read from it, and
-    /// to a client that attaches after that, right after `Live`.
-    ShellExited {
-        code: Option<u32>,
-    },
+    /// Core to client: the OS said the shell ended, and the terminal has no more output: every
+    /// byte of it has been sent before this. `code` is None if the OS did not give an exit
+    /// code. Sent at its place among the output, live and within the record, so a window that
+    /// attaches later reads it where a window that stayed attached did.
+    ShellExited { code: Option<u32> },
     /// Client to core: which programs are running besides the shell.
     QueryPrograms,
     /// Core to client, answer to `QueryPrograms`.
     Programs(Programs),
     /// Client to core: end the terminal and the core, if what runs is what the person agreed
     /// to end. Otherwise the core answers `ProgramsChanged` and keeps running.
-    Shutdown {
-        agreed: Agreed,
-    },
+    Shutdown { agreed: Agreed },
     /// Core to client, answer to `Shutdown`: what ran under the shell when it began to end.
     ShuttingDown(Programs),
     /// Core to client, answer to `Shutdown`: something runs that the person did not agree to
     /// end, or what runs could not be found out. Nothing was ended; ask again with this.
     ProgramsChanged(Programs),
-    Error {
-        message: String,
-    },
+    /// Core to client: a request failed, or something went wrong with the shell that the core
+    /// cannot repair: the terminal's output can no longer be read, or whether the shell ended
+    /// cannot be found out. A client that attaches later gets the latter right after `Live`.
+    Error { message: String },
     #[serde(other)]
     Unknown,
 }
