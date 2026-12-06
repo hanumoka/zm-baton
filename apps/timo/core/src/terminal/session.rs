@@ -151,8 +151,10 @@ impl Reaper {
         }
     }
 
-    /// Waits until the shell has ended, without collecting it. Err if the OS cannot say.
-    fn wait_for_end(&self, pid: i32) -> io::Result<()> {
+    /// Waits until the shell has ended, without collecting it. Err if the OS cannot say. Only
+    /// an answer that names the shell and an end (exited, killed, dumped) counts: any other
+    /// answer, such as a stop while it is held still, is asked again shortly.
+    pub(super) fn wait_for_end(&self, pid: i32) -> io::Result<()> {
         loop {
             // SAFETY: siginfo_t is plain data; zero is a valid value.
             let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -166,7 +168,17 @@ impl Reaper {
                 )
             };
             if result == 0 {
-                return Ok(());
+                // SAFETY: waitid filled `info`, or left it zero.
+                let named = unsafe { info.si_pid() } == pid;
+                let ended = matches!(
+                    info.si_code,
+                    libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED
+                );
+                if named && ended {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(10));
+                continue;
             }
             let e = io::Error::last_os_error();
             if e.kind() != io::ErrorKind::Interrupted {
@@ -515,23 +527,38 @@ fn left_running(_shell: Option<&ProgramInfo>) -> Option<usize> {
 /// Waits for the shell to end. Ok with its exit code, None if the OS gave none, once the OS
 /// said it ended; Err if the OS cannot say.
 #[cfg(unix)]
-fn wait_for_shell(child: &mut ShellChild, process: &Process) -> io::Result<Option<u32>> {
+pub(super) fn wait_for_shell(child: &mut ShellChild, process: &Process) -> io::Result<Option<u32>> {
     let reaper = &process.reaper;
-    if let Some(pid) = reaper.pid
-        && let Err(e) = reaper.wait_for_end(pid)
-    {
-        // Not known to have ended; and the pid may no longer be the shell's.
-        lock(&reaper.state).lost = true;
-        return Err(e);
-    }
-    let mut state = lock(&reaper.state);
-    let status = child.wait();
-    state.collected = true;
-    match status {
-        Ok(status) => Ok(Some(status.exit_code())),
-        // waitid said it ended; only the code is missing.
-        Err(_) if reaper.pid.is_some() => Ok(None),
-        Err(e) => Err(e),
+    let Some(pid) = reaper.pid else {
+        // No pid to signal: nothing waits for the lock.
+        let status = child.wait();
+        lock(&reaper.state).collected = true;
+        return status.map(|status| Some(status.exit_code()));
+    };
+    loop {
+        if let Err(e) = reaper.wait_for_end(pid) {
+            // Not known to have ended; and the pid may no longer be the shell's.
+            lock(&reaper.state).lost = true;
+            return Err(e);
+        }
+        // Collected only while `state` is locked, and without waiting there: a hold that
+        // lets the shell go on needs the lock (`Reaper::release`).
+        let mut state = lock(&reaper.state);
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                state.collected = true;
+                return Ok(Some(status.exit_code()));
+            }
+            // waitid said it ended, yet it cannot be collected: asked again shortly.
+            Ok(None) => {}
+            // waitid said it ended; only the code is missing.
+            Err(_) => {
+                state.collected = true;
+                return Ok(None);
+            }
+        }
+        drop(state);
+        thread::sleep(Duration::from_millis(10));
     }
 }
 

@@ -6,7 +6,9 @@
 //! its exit code at the same place in the record, and a shell that cannot be restarted leaves
 //! the record.
 
+use std::future::Future;
 use std::num::NonZeroU16;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -209,6 +211,26 @@ async fn query_programs(endpoint: &Endpoint) -> timo_ipc::Programs {
     }
 }
 
+/// Runs a test on a runtime of its own, for at most two minutes. Whatever it left running is
+/// given five seconds and then left behind, so a test that fails or hangs fails, and does not
+/// hang the run while the runtime waits for it.
+fn within_two_minutes(test: impl Future<Output = ()>) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        // The timer is made inside the runtime, which it needs.
+        runtime.block_on(async { timeout(Duration::from_secs(120), test).await })
+    }));
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    match outcome {
+        Ok(finished) => finished.expect("the test did not finish within two minutes"),
+        Err(panic) => resume_unwind(panic),
+    }
+}
+
 fn is_running(pid: u32) -> bool {
     let Ok(mut system) = sysinfo::System::new() else {
         return true;
@@ -218,8 +240,12 @@ fn is_running(pid: u32) -> bool {
     system.process(pid).is_some()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_terminal_survives_detach_and_ends_on_shutdown() {
+#[test]
+fn the_terminal_survives_detach_and_ends_on_shutdown() {
+    within_two_minutes(survives_detach_and_ends_on_shutdown());
+}
+
+async fn survives_detach_and_ends_on_shutdown() {
     let endpoint = Endpoint::for_test(&format!("e2e-{}", std::process::id())).unwrap();
     let core = {
         let endpoint = endpoint.clone();
@@ -253,6 +279,8 @@ async fn the_terminal_survives_detach_and_ends_on_shutdown() {
     })
     .await;
 
+    // Each step is noted, so a run that fails says where (shown only on failure).
+    eprintln!("step 2: query while idle");
     // 2. Nothing but the shell is running.
     let idle = query_programs(&endpoint).await;
     assert!(idle.known, "the core should know: {idle:?}");
@@ -264,6 +292,7 @@ async fn the_terminal_survives_detach_and_ends_on_shutdown() {
         "{idle:?}"
     );
 
+    eprintln!("step 3: start {LONG_PROGRAM}");
     // 3. Start a long command and close the window's connection.
     first.send(Frame::Input(LONG_COMMAND.into())).await.unwrap();
     let deadline = Instant::now() + WAIT;
@@ -284,6 +313,7 @@ async fn the_terminal_survives_detach_and_ends_on_shutdown() {
     };
     drop(first);
 
+    eprintln!("step 4: attach again");
     // 4. Attach again: the record alone puts the earlier output on the screen, and the
     //    shell still runs.
     let mut second = open(&endpoint).await;
@@ -298,6 +328,7 @@ async fn the_terminal_survives_detach_and_ends_on_shutdown() {
         "{LONG_PROGRAM} should still run after the client left"
     );
 
+    eprintln!("step 5: shut down, agreed to nothing");
     // 5. A shutdown agreed while nothing ran ends nothing: the program started since.
     let changed = match shut_down(&mut second, Agreed::Only(Vec::new())).await {
         Control::ProgramsChanged(programs) => programs,
@@ -310,6 +341,7 @@ async fn the_terminal_survives_detach_and_ends_on_shutdown() {
     );
     assert!(is_running(running.pid), "{LONG_PROGRAM} must still run");
 
+    eprintln!("step 6: shut down, agreed to what runs");
     // 6. Agreed to what runs: the core reports the program, ends it and stops serving.
     let reported: Programs = match shut_down(&mut second, Agreed::Only(changed.programs)).await {
         Control::ShuttingDown(programs) => programs,
@@ -325,6 +357,7 @@ async fn the_terminal_survives_detach_and_ends_on_shutdown() {
         .expect("the core did not stop")
         .unwrap()
         .unwrap();
+    eprintln!("step 7: the core stopped; wait for {LONG_PROGRAM} to end");
     let deadline = Instant::now() + Duration::from_secs(10);
     while is_running(running.pid) {
         assert!(
@@ -336,8 +369,12 @@ async fn the_terminal_survives_detach_and_ends_on_shutdown() {
     endpoint.remove_test_folder();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_exit_code_follows_the_last_output_and_a_failed_restart_keeps_the_record() {
+#[test]
+fn the_exit_code_follows_the_last_output_and_a_failed_restart_keeps_the_record() {
+    within_two_minutes(exit_code_follows_the_last_output());
+}
+
+async fn exit_code_follows_the_last_output() {
     let endpoint = Endpoint::for_test(&format!("e2e-exit-{}", std::process::id())).unwrap();
     // The first shell is the real one; no later one can be started.
     let starts = Arc::new(AtomicUsize::new(0));

@@ -631,3 +631,54 @@ fn a_shell_held_still_starts_nothing_until_it_goes_on() {
     let _ = shell.kill();
     shell.wait().unwrap();
 }
+
+/// A shell held still has not ended, and letting it go on does not wait for the thread that
+/// waits for its end: that thread never waits while it holds what letting go needs.
+#[cfg(unix)]
+#[test]
+fn a_shell_held_still_is_not_taken_for_ended_and_goes_on_at_once() {
+    use std::process::{Command, Stdio};
+
+    let child = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let process = Arc::new(Process {
+        reaper: session::Reaper::new(i32::try_from(child.id()).ok()),
+    });
+    let (ended_tx, ended) = mpsc::channel();
+    let waiter = Arc::clone(&process);
+    let mut shell: session::ShellChild = Box::new(child);
+    thread::spawn(move || {
+        let _ = ended_tx.send(session::wait_for_shell(&mut shell, &waiter));
+    });
+
+    for _ in 0..3 {
+        let still = process.hold_still().unwrap();
+        assert!(
+            ended.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a shell held still has not ended"
+        );
+        let (went_on_tx, went_on) = mpsc::channel();
+        thread::spawn(move || {
+            drop(still);
+            let _ = went_on_tx.send(());
+        });
+        assert!(
+            went_on.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "letting it go on waits for nothing"
+        );
+        assert!(
+            ended.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a shell that went on has not ended"
+        );
+    }
+    let still = process.hold_still().unwrap();
+    process.end();
+    let end = ended
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the end of a shell ended while held still is seen");
+    assert!(end.is_ok(), "{end:?}");
+    drop(still);
+}
