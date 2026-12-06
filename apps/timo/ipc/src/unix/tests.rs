@@ -161,6 +161,28 @@ async fn a_second_core_is_refused_and_a_left_socket_is_moved_aside_and_kept() {
     cleanup.remove();
 }
 
+/// A dead socket that binding did not make, moved aside, stays after the test folder is
+/// cleaned up: only what binding made is the test's to remove.
+#[tokio::test]
+async fn a_moved_socket_binding_did_not_make_is_kept_by_the_cleanup() {
+    let mut cleanup = Cleanup::default();
+    let base = fresh(&mut cleanup);
+    let endpoint = endpoint_at(&mut cleanup, base.join("timo"));
+    let left = dead_socket(&mut cleanup, &endpoint.socket);
+    let listener = Listener::bind(&endpoint).await.unwrap();
+    let aside = names_in(&endpoint.dir)
+        .into_iter()
+        .find(|n| n.starts_with(".t-"))
+        .unwrap();
+    let aside = endpoint.dir.join(aside);
+    // This test made it, so its own cleanup removes it at the end.
+    cleanup.moved(&aside, left);
+    drop(listener);
+    endpoint.remove_test_folder();
+    assert_eq!(Made::of(&fs::symlink_metadata(&aside).unwrap()), left);
+    cleanup.remove();
+}
+
 #[tokio::test]
 async fn a_running_core_keeps_its_socket_when_its_lock_file_was_replaced() {
     let mut cleanup = Cleanup::default();

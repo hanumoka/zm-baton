@@ -45,6 +45,11 @@ pub(super) struct Process {
     pub(super) reaper: Reaper,
 }
 
+#[cfg(unix)]
+fn ended() -> io::Error {
+    io::Error::other("the shell ended while it was being held still")
+}
+
 fn no_process() -> io::Error {
     io::Error::other("the shell's process is not known")
 }
@@ -63,8 +68,9 @@ impl Process {
 
     /// Holds the shell still so it starts nothing until the answer is dropped (zm-docs
     /// DEC-0290 2): Windows holds each of its threads; Unix stops it (SIGSTOP) and waits
-    /// until the OS says it stopped. Ok also if it ended meanwhile: it starts nothing either.
-    /// Err if that cannot be done or seen done; the shell then goes on.
+    /// until the OS says it stopped. Err if that cannot be done or seen done, and also if
+    /// the shell ended meanwhile: a shell that ended is not one held still, and what it left
+    /// is then not known to be still either. The shell then goes on, if it runs.
     pub(super) fn hold_still(self: &Arc<Self>) -> io::Result<Still> {
         #[cfg(windows)]
         {
@@ -75,12 +81,18 @@ impl Process {
         {
             let pid = self.reaper.pid.ok_or_else(no_process)?;
             if !self.reaper.stop()? {
-                return Ok(Still::new(()));
+                return Err(ended());
             }
             let still = Still::new(Stopped(Arc::clone(self)));
             self.reaper.wait_until_stopped(pid)?;
             Ok(still)
         }
+    }
+
+    /// The console the shell was attached to when it started (Windows).
+    #[cfg(windows)]
+    pub(super) fn console(&self) -> Option<&procs::Console> {
+        self.hold.as_ref()?.console()
     }
 
     /// Ends the shell: Windows through its handle, Unix with SIGKILL while it is not
@@ -140,6 +152,9 @@ struct PidState {
     lost: bool,
     /// How many holds keep the shell stopped (`Process::hold_still`).
     stops: usize,
+    /// The shell was stopped already when the first hold came (by its job control or by
+    /// someone else): the holds did not stop it, so they do not let it go on.
+    stopped_before: bool,
 }
 
 #[cfg(unix)]
@@ -216,17 +231,22 @@ impl Reaper {
         }
         state.stops += 1;
         if state.stops == 1 {
-            // SAFETY: the shell is not collected, so `pid` is still the shell's.
-            unsafe { libc::kill(pid, libc::SIGSTOP) };
+            state.stopped_before = matches!(stop_report(pid), Ok(Some(Report::Stopped)));
+            if !state.stopped_before {
+                // SAFETY: the shell is not collected, so `pid` is still the shell's.
+                unsafe { libc::kill(pid, libc::SIGSTOP) };
+            }
         }
         Ok(true)
     }
 
-    /// Lets the shell go on once no hold keeps it stopped.
+    /// Lets the shell go on once no hold keeps it stopped, unless it was stopped before the
+    /// holds came.
     fn release(&self) {
         let mut state = lock(&self.state);
         state.stops = state.stops.saturating_sub(1);
         if state.stops == 0
+            && !state.stopped_before
             && !state.collected
             && !state.lost
             && let Some(pid) = self.pid
@@ -236,36 +256,21 @@ impl Reaper {
         }
     }
 
-    /// Waits until the OS says the shell stopped or ended, for up to two seconds. The report
-    /// is left for the wait thread (WNOWAIT).
+    /// Waits until the OS says the shell stopped, for up to two seconds. Err if it says the
+    /// shell ended instead, or says nothing. The report is left for the wait thread
+    /// (WNOWAIT).
     fn wait_until_stopped(&self, pid: i32) -> io::Result<()> {
         let deadline = Instant::now() + END_WAIT;
         loop {
-            // SAFETY: siginfo_t is plain data; zero is a valid value, and a pid of zero is
-            // how the OS answers that nothing changed yet.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            // SAFETY: asks about this child of the core without waiting or collecting it.
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WSTOPPED | libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-                )
-            };
-            if result == 0 {
-                // SAFETY: waitid filled `info`, or left it zero.
-                if unsafe { info.si_pid() } == pid {
-                    return Ok(());
+            match stop_report(pid) {
+                Ok(Some(Report::Stopped)) => return Ok(()),
+                Ok(Some(Report::Ended)) => return Err(ended()),
+                Ok(None) => {}
+                // The wait thread collected it meanwhile: it ended.
+                Err(e) if e.raw_os_error() == Some(libc::ECHILD) && lock(&self.state).collected => {
+                    return Err(ended());
                 }
-            } else {
-                let e = io::Error::last_os_error();
-                match e.raw_os_error() {
-                    Some(libc::EINTR) => continue,
-                    // The wait thread collected it meanwhile: it ended.
-                    Some(libc::ECHILD) if lock(&self.state).collected => return Ok(()),
-                    _ => return Err(e),
-                }
+                Err(e) => return Err(e),
             }
             if Instant::now() >= deadline {
                 return Err(io::Error::other(
@@ -277,27 +282,84 @@ impl Reaper {
     }
 }
 
-/// Set when the output thread of one shell has read its PTY to the end.
+/// What the OS says of the shell now (`stop_report`).
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum Report {
+    Stopped,
+    Ended,
+}
+
+/// Asks the OS whether the shell, a child of the core, is stopped or ended now, without
+/// waiting and without collecting it (WNOWAIT): None if neither. A report that names
+/// another pid, or neither a stop nor an end, is none.
+#[cfg(unix)]
+fn stop_report(pid: i32) -> io::Result<Option<Report>> {
+    loop {
+        // SAFETY: siginfo_t is plain data; zero is a valid value, and a pid of zero is how
+        // the OS answers that nothing changed yet.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: asks about this child of the core without waiting or collecting it.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WSTOPPED | libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if result != 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        // SAFETY: waitid filled `info`, or left it zero.
+        if unsafe { info.si_pid() } != pid {
+            return Ok(None);
+        }
+        return Ok(match info.si_code {
+            libc::CLD_STOPPED => Some(Report::Stopped),
+            libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED => Some(Report::Ended),
+            _ => None,
+        });
+    }
+}
+
+/// Set when the output thread of one shell has read its PTY to the end, or failed to.
 #[derive(Default)]
 pub(super) struct Drained {
-    done: Mutex<bool>,
+    /// Some(true) once the PTY had no more output, Some(false) once reading it failed.
+    done: Mutex<Option<bool>>,
     changed: Condvar,
 }
 
 impl Drained {
+    /// The PTY has no more output: no program holds its other side.
     pub(super) fn set(&self) {
-        *lock(&self.done) = true;
+        self.finish(true);
+    }
+
+    /// Reading the PTY failed: that says nothing of who still holds its other side.
+    pub(super) fn set_failed(&self) {
+        self.finish(false);
+    }
+
+    fn finish(&self, ended: bool) {
+        *lock(&self.done) = Some(ended);
         self.changed.notify_all();
     }
 
-    /// Waits until it is set.
-    pub(super) fn wait(&self) {
+    /// Waits until it is set. True if the output ended, false if reading it failed.
+    #[must_use = "says whether the output ended or reading it failed"]
+    pub(super) fn wait(&self) -> bool {
         let done = lock(&self.done);
-        drop(
-            self.changed
-                .wait_while(done, |done| !*done)
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        );
+        let done = self
+            .changed
+            .wait_while(done, |done| done.is_none())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        done.unwrap_or(false)
     }
 }
 
@@ -486,8 +548,11 @@ fn serve_session(
     let started = thread::Builder::new()
         .name("timo-pty-output".into())
         .spawn(move || {
-            read_output(&mut *reader, &output_shared, generation);
-            output_drained.set();
+            if read_output(&mut *reader, &output_shared, generation) {
+                output_drained.set();
+            } else {
+                output_drained.set_failed();
+            }
         });
     if let Err(e) = started {
         return Err((e, Some(child)));
@@ -498,7 +563,7 @@ fn serve_session(
     let waited = start_with("timo-shell-wait", child, move |mut child: ShellChild| {
         let end = wait_for_shell(&mut child, &exit_process);
         shell_ended(&exit_shared, generation, end, &drained, || {
-            left_running(exit_shell.as_ref())
+            left_running(exit_shell.as_ref(), &exit_process)
         });
     });
     if let Err((e, child)) = waited {
@@ -512,15 +577,15 @@ fn serve_session(
 }
 
 /// How many programs the shell left still run, None if that cannot be found out. Windows
-/// only: the core's handle on the shell keeps its pid from other processes, so what runs
-/// under that pid was started by the shell (`procs::walk_ended`).
+/// only: what runs under the shell's pid (the core's handle on the shell keeps that pid from
+/// other processes) and what is attached to its console (`procs::walk_ended_in`).
 #[cfg(windows)]
-fn left_running(shell: Option<&ProgramInfo>) -> Option<usize> {
-    procs::walk_ended(shell?, &[]).map(|found| found.len())
+fn left_running(shell: Option<&ProgramInfo>, process: &Process) -> Option<usize> {
+    procs::walk_ended_in(shell?, process.console(), &[]).map(|found| found.len())
 }
 
 #[cfg(unix)]
-fn left_running(_shell: Option<&ProgramInfo>) -> Option<usize> {
+fn left_running(_shell: Option<&ProgramInfo>, _process: &Process) -> Option<usize> {
     None
 }
 
@@ -565,8 +630,14 @@ pub(super) fn wait_for_shell(child: &mut ShellChild, process: &Process) -> io::R
 /// Windows: waits on the core's own handle, not with `Child::wait`, which takes a wait that
 /// failed for an end, and then the code of a process that still runs (259) for its exit code.
 #[cfg(windows)]
+///
+/// While the shell runs and its console is not known yet, it looks for that console every
+/// 50 ms (`procs::Hold::console`): once the shell ended, Windows may no longer say which
+/// console it had, and that console is where the programs it left are found.
 fn wait_for_shell(_child: &mut ShellChild, process: &Process) -> io::Result<Option<u32>> {
-    process.hold.as_ref().ok_or_else(no_process)?.wait()
+    let hold = process.hold.as_ref().ok_or_else(no_process)?;
+    while hold.console().is_none() && !hold.wait_for(Duration::from_millis(50))? {}
+    hold.wait()
 }
 
 /// One accepted request to quit Timo, which every later request waits for.
@@ -635,7 +706,9 @@ impl Ending {
     /// until the request accepted first did. Blocks for up to about two seconds.
     pub fn finish(self) {
         match self.end {
-            End::Joined(quit) => quit.finished.wait(),
+            End::Joined(quit) => {
+                let _ = quit.finished.wait();
+            }
             End::Owner {
                 session,
                 still,
@@ -673,20 +746,20 @@ fn end_session(session: Session, still: Option<Still>, programs: &[ProgramInfo])
     drop(still);
 }
 
-/// Unix, with the shell held still (it neither starts a program nor collects one, so the pid
-/// of each of its children stays that child's, a zombie's at worst):
-/// 1. Hang up each child of the shell and its job, as the shell does when its terminal
-///    closes (SIGHUP, then SIGCONT for a stopped job).
+/// Unix: hangs up the terminal, as closing a terminal window does.
+/// 1. Hang up the shell (SIGHUP) and let it go on (SIGCONT), also if it was held still or
+///    stopped: the signal is there before it runs again, so it ends on it. The shell hangs
+///    up its jobs, saves its history as it does when its window closes, and ends; then the
+///    OS hangs up the programs in the foreground of its terminal.
 /// 2. Close the core's side of the PTY.
-/// 3. Wait up to two seconds for the programs listed and those children to end.
-/// 4. End those children and their jobs still running (SIGKILL), and then the shell; when it
-///    ends, the OS hangs up the programs in the foreground of its terminal.
+/// 3. Wait up to two seconds for the shell and the programs listed to end.
+/// 4. End the shell (SIGKILL) if it still runs. It is the core's child and not collected, so
+///    its pid is still its own.
 ///
-/// The shell does not hang up its jobs itself here: it would have to go on, and then it could
-/// start a program nobody agreed to end. So it does not save its history either. Without the
-/// shell held still (the person agreed to end anything), the shell is hung up and goes on to
-/// hang up its jobs, as before. What is not the shell's child is not the core's to end by
-/// pid; what is left is reported by the window (`src-tauri/src/quit.rs`).
+/// No other process gets a signal from the core: a pid that is not the core's own child can
+/// go to another process between a check and a signal, and a process group can hold
+/// programs nobody was asked about. A program that does not end on a hang-up (nohup) is
+/// left, and reported by the window (`src-tauri/src/quit.rs`).
 #[cfg(unix)]
 fn end_session(session: Session, still: Option<Still>, programs: &[ProgramInfo]) {
     let Session {
@@ -695,48 +768,15 @@ fn end_session(session: Session, still: Option<Still>, programs: &[ProgramInfo])
         process,
         shell,
     } = session;
-    let children = match (&still, &shell) {
-        (Some(_), Some(shell)) => procs::children(shell).unwrap_or_default(),
-        _ => {
-            process.reaper.signal(libc::SIGHUP);
-            process.reaper.signal(libc::SIGCONT);
-            Vec::new()
-        }
-    };
-    for child in &children {
-        signal_job(child.pid, libc::SIGHUP);
-        signal_job(child.pid, libc::SIGCONT);
-    }
+    process.reaper.signal(libc::SIGHUP);
+    drop(still);
+    process.reaper.signal(libc::SIGCONT);
     drop(input);
     drop(pty);
     let mut watched = programs.to_vec();
-    watched.extend(children.iter().cloned());
-    if still.is_none() {
-        watched.extend(shell);
-    }
+    watched.extend(shell);
     wait_until_ended(&watched);
-    for child in &children {
-        signal_job(child.pid, libc::SIGKILL);
-    }
     process.end();
-    drop(still);
-}
-
-/// Sends `signal` to the job that `pid` leads (its process group), or to `pid` alone if it
-/// leads none. Only for a child of a shell held still (see `end_session`).
-#[cfg(unix)]
-fn signal_job(pid: u32, signal: libc::c_int) {
-    let Ok(pid) = i32::try_from(pid) else {
-        return;
-    };
-    // SAFETY: plain calls on a pid that is still that child's (see `end_session`).
-    unsafe {
-        if libc::getpgid(pid) == pid {
-            libc::killpg(pid, signal);
-        } else {
-            libc::kill(pid, signal);
-        }
-    }
 }
 
 fn wait_until_ended(programs: &[ProgramInfo]) {

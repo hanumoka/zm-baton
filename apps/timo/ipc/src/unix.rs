@@ -31,8 +31,9 @@
 //!    here, and it was never open to others. If any of this fails, the socket made is left
 //!    under its new name, and the error names it.
 //!
-//! A test endpoint has a folder made for it. It records the files binding made or moved
-//! there, and `remove_test_folder` removes only those, each moved to a new name first and
+//! A test endpoint has a folder made for it. It records the files binding made there, and
+//! where binding moved one of them; a file it did not make stays wherever binding moved it.
+//! `remove_test_folder` removes only the recorded ones, each moved to a new name first and
 //! removed only if it is the same file (`Folder::remove_if_same`), and then the folder if it
 //! is empty. What remains is the moment between that check and the removal, in a folder made
 //! new for one test.
@@ -192,6 +193,21 @@ impl Endpoint {
     fn made_file(&self, name: &CStr, made: Made) {
         if let Some(test) = &self.test {
             lock(&test.files).push((name.to_owned(), made));
+        }
+    }
+
+    /// Records that binding moved `made` from `from` to `to`, if this is a test endpoint and
+    /// binding made it: a file binding did not make is not the test's to remove, wherever
+    /// it is moved.
+    fn moved_file(&self, from: &CStr, to: &CStr, made: Made) {
+        if let Some(test) = &self.test {
+            let mut files = lock(&test.files);
+            if files
+                .iter()
+                .any(|(name, file)| name.as_c_str() == from && *file == made)
+            {
+                files.push((to.to_owned(), made));
+            }
         }
     }
 }
@@ -561,7 +577,7 @@ async fn clear_socket(folder: &Folder, endpoint: &Endpoint) -> Result<(), BindEr
         Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused && same => {
             match folder.set_aside(&name, checked)? {
                 Removal::Aside(aside) => {
-                    endpoint.made_file(&aside, checked);
+                    endpoint.moved_file(&name, &aside, checked);
                     Ok(())
                 }
                 Removal::Gone => Ok(()),

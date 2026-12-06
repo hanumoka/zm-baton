@@ -26,6 +26,7 @@ use std::time::Duration;
 use tauri::AppHandle;
 use tauri::async_runtime::block_on;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use timo_core::procs::Liveness;
 use timo_ipc::{Agreed, ConnectError, ProgramInfo, Programs};
 
 use crate::core_client::{self, Core, Ending, OwnCore, ReachError};
@@ -98,17 +99,24 @@ fn run(app: &AppHandle) -> bool {
                 report(app, &left, &gaps(&under, Some(&listed), &shown));
                 return true;
             }
-            Ending::NotEnded { listed, unchecked } => break (listed, unchecked),
+            Ending::NotEnded { listed, last } => break (listed, last),
         }
     };
-    let (listed, unchecked) = listed;
+    let (listed, last) = listed;
     // The five seconds cover the core's own check of what runs and its end.
-    let late = match &listed {
-        Some(_) if unchecked => {
-            "티모 코어가 끝내기 시작했지만, 5초 안에 끝났는지 확인하지 못했습니다.              운영체제가 그 프로세스를 알려 주지 않았습니다."
+    let late = match (&listed, last) {
+        (Some(_), Some(Liveness::Running)) => {
+            "티모 코어가 끝내기 시작했지만 5초 안에 끝나지 않았습니다."
         }
-        Some(_) => "티모 코어가 끝내기 시작했지만 5초 안에 끝나지 않았습니다.",
-        None => {
+        (Some(_), None) => {
+            "티모 코어가 끝내기 시작했지만, 5초 안에 끝났는지 확인하지 못했습니다. \
+             코어가 연결을 닫지 않아 운영체제에 아직 묻지 않았습니다."
+        }
+        (Some(_), Some(_)) => {
+            "티모 코어가 끝내기 시작했지만, 5초 안에 끝났는지 확인하지 못했습니다. \
+             운영체제가 그 프로세스를 알려 주지 않았습니다."
+        }
+        (None, _) => {
             "티모 코어가 5초 안에 답하지 않았습니다. \
              무엇이 실행 중인지 다시 확인하던 중이었을 수 있습니다."
         }

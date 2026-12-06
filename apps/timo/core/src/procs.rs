@@ -17,9 +17,13 @@
 //!
 //! Ending a process by pid is done only on Windows, where the core opens the process, checks
 //! its start time on that open handle and ends it through the same handle. macOS has no such
-//! handle for a process that is not the core's own child, so there the core ends only its
-//! own shell and that shell's children while the shell is held still (`terminal`), and
-//! reports what else is left.
+//! handle for a process that is not the core's own child, so there the core signals only its
+//! own shell, which it has not collected: it hangs the terminal up, and the shell and the OS
+//! hang up the programs in it (`terminal::session::end_session`). The window reports what is
+//! left.
+//!
+//! On Windows the programs of a terminal are also found through its console (`Console`): a
+//! program whose parent ended has no running process above it to be found under.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -109,12 +113,68 @@ pub fn walk(root: &ProgramInfo, agreed: &[ProgramInfo]) -> Option<Vec<Found>> {
     tree(root, platform::children()?, read, agreed)
 }
 
-/// Every process the shell `root` left after it ended, as `walk` lists them. Windows only:
-/// while the core keeps a handle on the shell (`Hold`), no other process gets its pid, so a
-/// process listed under that pid that started after the shell was started by it.
+/// Windows: every process under the shell `root`, as `walk` lists them, and every other
+/// process attached to the shell's console (`Console`). A program the shell started through
+/// another that ended has a parent that no longer runs, so only the console says it is
+/// there; it is agreed only if it is one of `agreed` itself. None if that cannot be known,
+/// also if the console is not known (`console` is None).
 #[cfg(windows)]
-pub fn walk_ended(root: &ProgramInfo, agreed: &[ProgramInfo]) -> Option<Vec<Found>> {
-    tree(root, platform::children()?, read, agreed)
+pub fn walk_in(
+    root: &ProgramInfo,
+    console: Option<&Console>,
+    agreed: &[ProgramInfo],
+) -> Option<Vec<Found>> {
+    if liveness(root) != Liveness::Running {
+        return None;
+    }
+    let found = tree(root, platform::children()?, read, agreed)?;
+    with_members(found, root, console?.members()?, read, agreed)
+}
+
+/// Windows: what the shell `root` left after it ended, as `walk_in` lists it. While the core
+/// keeps a handle on the shell (`Hold`), no other process gets its pid, so a process listed
+/// under that pid that started after the shell was started by it.
+#[cfg(windows)]
+pub fn walk_ended_in(
+    root: &ProgramInfo,
+    console: Option<&Console>,
+    agreed: &[ProgramInfo],
+) -> Option<Vec<Found>> {
+    let found = tree(root, platform::children()?, read, agreed)?;
+    with_members(found, root, console?.members()?, read, agreed)
+}
+
+/// `found`, and each of `members` not in it and not `root`, read again: one that ended is
+/// left out, one that cannot be read makes the answer unknown (None).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn with_members(
+    mut found: Vec<Found>,
+    root: &ProgramInfo,
+    members: Vec<u32>,
+    read: impl Fn(u32) -> Read,
+    agreed: &[ProgramInfo],
+) -> Option<Vec<Found>> {
+    for pid in members {
+        if pid == root.pid || found.iter().any(|f| f.program.pid == pid) {
+            continue;
+        }
+        match read(pid) {
+            Read::Ended => {}
+            Read::Unknown => return None,
+            Read::Running(now) => {
+                let program = ProgramInfo {
+                    pid,
+                    name: now.name,
+                    start_time: now.start_time,
+                };
+                let agreed = agreed
+                    .iter()
+                    .any(|a| a.pid == pid && a.start_time == program.start_time);
+                found.push(Found { program, agreed });
+            }
+        }
+    }
+    Some(found)
 }
 
 /// The processes whose parent is `parent` now, by the same rule as `tree`. None if that
@@ -281,11 +341,16 @@ pub fn kill(program: &ProgramInfo) -> bool {
 }
 
 #[cfg(windows)]
+pub use platform::Console;
+
+#[cfg(windows)]
 mod platform {
     use std::ffi::c_void;
 
     use timo_ipc::ProgramInfo;
-    use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+    use windows_sys::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessBasicInformation, ProcessOwnerInformation,
+    };
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME, GetLastError, HANDLE,
         INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
@@ -481,6 +546,89 @@ mod platform {
             Ok(process) => snapshot(&process),
             Err(answer) => answer,
         }
+    }
+
+    /// The console host (conhost) of one terminal's console, kept open so its pid is no
+    /// other process's while this is kept.
+    pub struct Console {
+        _host: Process,
+        pid: u32,
+    }
+
+    impl Console {
+        /// The console that the process behind `shell` (a handle with query access) is
+        /// attached to, if its host is one this process started: the host of a pseudoconsole
+        /// is started by the process that made it (`CreatePseudoConsole`). None if Windows
+        /// does not say, or the shell is not attached to such a console yet: until it is,
+        /// Windows names the process that started it.
+        pub fn of(shell: HANDLE) -> Option<Self> {
+            let me = std::process::id();
+            let pid = console_host(shell).filter(|&pid| pid != 0 && pid != me)?;
+            let host = open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE).ok()?;
+            let Read::Running(read) = snapshot(&host) else {
+                return None;
+            };
+            // Asked again with the host open: the pid opened is the host's, not another's.
+            (read.parent == Some(me) && console_host(shell) == Some(pid))
+                .then_some(Self { _host: host, pid })
+        }
+
+        /// The pids of the processes attached to this console now, from one list of every
+        /// process: each that runs is asked which console host it is attached to. None if the
+        /// list was not read to its end, or a process that runs cannot be asked. A process
+        /// this user cannot open at all (another user's, or one Windows protects) is not
+        /// asked: a program this terminal started is this user's, and this user can open it.
+        pub fn members(&self) -> Option<Vec<u32>> {
+            let me = std::process::id();
+            let mut next = every_process()?;
+            let mut has_me = false;
+            let mut members = Vec::new();
+            loop {
+                match next() {
+                    Listed::Process { pid, .. } => {
+                        has_me |= pid == me;
+                        if pid == 0 || pid == me || pid == self.pid {
+                            continue;
+                        }
+                        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+                        let Ok(process) = open(pid, access) else {
+                            continue;
+                        };
+                        match console_host(process.0) {
+                            Some(host) if host == self.pid => members.push(pid),
+                            Some(_) => {}
+                            None if matches!(failed(&process), Read::Ended) => {}
+                            None => return None,
+                        }
+                    }
+                    Listed::End => break,
+                    Listed::Failed => return None,
+                }
+            }
+            has_me.then_some(members)
+        }
+    }
+
+    /// The pid of the console host the process is attached to, 0 if none; None if Windows
+    /// does not say. Information class 49 is `ProcessOwnerInformation` in windows-sys and
+    /// `ProcessConsoleHostProcess` in the NT headers others publish (phnt): a pointer-sized
+    /// value whose two low bits are flags.
+    fn console_host(process: HANDLE) -> Option<u32> {
+        let mut host: usize = 0;
+        // SAFETY: valid handle, and a buffer of the size this information class fills.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                process,
+                ProcessOwnerInformation,
+                (&raw mut host).cast(),
+                std::mem::size_of::<usize>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if status < 0 {
+            return None;
+        }
+        u32::try_from(host & !3).ok()
     }
 
     pub fn kill_exact(program: &ProgramInfo) -> bool {

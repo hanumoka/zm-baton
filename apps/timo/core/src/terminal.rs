@@ -135,11 +135,15 @@ struct Inner {
 enum Root {
     /// No shell runs and nothing holds the terminal.
     Nothing,
-    Shell(ProgramInfo),
+    /// The shell runs; its process tells which console it is attached to (Windows).
+    Shell(
+        ProgramInfo,
+        #[cfg_attr(unix, allow(dead_code))] Arc<Process>,
+    ),
     /// Windows: the shell ended and the terminal is kept for what it left; the core's handle
-    /// on it keeps its pid its own (`procs::walk_ended`).
+    /// on it keeps its pid its own (`procs::walk_ended_in`).
     #[cfg(windows)]
-    Left(ProgramInfo),
+    Left(ProgramInfo, Arc<Process>),
     /// What runs cannot be found out: the shell's process could not be read when it started,
     /// or (Unix) the shell ended while a program it left may still hold the terminal.
     Unknown,
@@ -262,16 +266,18 @@ impl Inner {
     fn root(&self) -> Root {
         match (&self.session, self.ended) {
             (Some(session), _) if !self.left => match &session.shell {
-                Some(shell) => Root::Shell(shell.clone()),
+                Some(shell) => Root::Shell(shell.clone(), Arc::clone(&session.process)),
                 None => Root::Unknown,
             },
             #[cfg(windows)]
             (
                 Some(Session {
-                    shell: Some(shell), ..
+                    shell: Some(shell),
+                    process,
+                    ..
                 }),
                 _,
-            ) => Root::Left(shell.clone()),
+            ) => Root::Left(shell.clone(), Arc::clone(process)),
             (None, Some(_)) => Root::Nothing,
             _ => Root::Unknown,
         }
@@ -313,8 +319,9 @@ fn new_screens(rows: u16, cols: u16) -> Screens<Replies> {
 /// on; then sends on what `SevenBit` held. A read that was interrupted is tried again. A read
 /// that fails otherwise ends the reading, and the clients are told that output from there on
 /// is not shown. (portable-pty reads a PTY whose other side closed as having no more output:
-/// EIO on Unix, a broken pipe on Windows.)
-fn read_output(reader: &mut dyn Read, shared: &Mutex<Inner>, generation: u64) {
+/// EIO on Unix, a broken pipe on Windows.) Returns true if the PTY had no more output, false
+/// if reading it failed: then a program may still hold its other side.
+fn read_output(reader: &mut dyn Read, shared: &Mutex<Inner>, generation: u64) -> bool {
     let mut buf = vec![0u8; 64 * 1024];
     let failed = loop {
         let n = match reader.read(&mut buf) {
@@ -329,9 +336,10 @@ fn read_output(reader: &mut dyn Read, shared: &Mutex<Inner>, generation: u64) {
             inner.reply(replies);
         }
     };
+    let ended = failed.is_none();
     let mut inner = lock(shared);
     if inner.generation != generation {
-        return;
+        return ended;
     }
     let replies = inner.output_end();
     inner.reply(replies);
@@ -341,6 +349,7 @@ fn read_output(reader: &mut dyn Read, shared: &Mutex<Inner>, generation: u64) {
              on is not shown"
         ));
     }
+    ended
 }
 
 /// The wait thread, once the wait for the shell returned (see the module comment).
@@ -377,9 +386,23 @@ fn shell_ended(
         inner.left = true;
     }
     // Every byte of the terminal goes out before the news that the shell ended, however long
-    // a program the shell left keeps the terminal. Until then no new shell starts.
+    // a program the shell left keeps the terminal. Until then no new shell starts. If its
+    // output could not be read to the end, a program the shell left may still use it: closing
+    // the PTY would send it an end of input (VEOF) and hang it up, so the terminal stays as
+    // it is until Timo quits.
     #[cfg(unix)]
-    drained.wait();
+    if !drained.wait() {
+        let mut inner = lock(shared);
+        if inner.generation == generation {
+            inner.problem(
+                "the shell ended, but the terminal's output could not be read to its end, so \
+                 whether a program the shell started still uses the terminal cannot be found \
+                 out; the terminal stays open and no new shell starts in it until Timo quits"
+                    .into(),
+            );
+        }
+        return;
+    }
     #[cfg(windows)]
     if !wait_until_nothing_left(shared, generation, &mut left_running) {
         return;
@@ -396,7 +419,7 @@ fn shell_ended(
     // been read, which the output thread needs the lock for.
     drop(session);
     #[cfg(windows)]
-    drained.wait();
+    let _ = drained.wait();
     let mut inner = lock(shared);
     if inner.generation == generation {
         inner.shell_exited(code);
@@ -636,9 +659,12 @@ impl Terminal {
 fn walk(root: Root, agreed: &[ProgramInfo]) -> Option<Vec<Found>> {
     match root {
         Root::Nothing => Some(Vec::new()),
-        Root::Shell(shell) => procs::walk(&shell, agreed),
         #[cfg(windows)]
-        Root::Left(shell) => procs::walk_ended(&shell, agreed),
+        Root::Shell(shell, process) => procs::walk_in(&shell, process.console(), agreed),
+        #[cfg(unix)]
+        Root::Shell(shell, _) => procs::walk(&shell, agreed),
+        #[cfg(windows)]
+        Root::Left(shell, process) => procs::walk_ended_in(&shell, process.console(), agreed),
         Root::Unknown => None,
     }
 }

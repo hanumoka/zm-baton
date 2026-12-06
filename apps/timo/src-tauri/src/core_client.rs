@@ -398,8 +398,9 @@ pub enum Ending {
         /// What it listed when it began to end (`ShuttingDown`); None if it did not answer
         /// within the wait, while it may still have been checking what runs.
         listed: Option<Programs>,
-        /// The OS last could not say whether the core's process runs: it may have ended.
-        unchecked: bool,
+        /// What the OS last said of the core's process: None if it was not asked, because
+        /// the core had not closed the connection yet; `Unknown` if it could not say.
+        last: Option<core_procs::Liveness>,
     },
 }
 
@@ -442,7 +443,7 @@ impl Core {
         process: &ProgramInfo,
     ) -> Ending {
         let mut listed = None;
-        let mut last = core_procs::Liveness::Running;
+        let mut last = None;
         let outcome = tokio::time::timeout(wait, async {
             if let Some(changed) = self.ask_to_end(agreed, &mut listed).await {
                 return Some(changed);
@@ -450,8 +451,9 @@ impl Core {
             // The core closes this connection first and then exits. A process that cannot
             // be read counts as running until the wait is over, and is said to be unchecked.
             loop {
-                last = core_procs::liveness(process);
-                if last == core_procs::Liveness::Ended {
+                let now = core_procs::liveness(process);
+                last = Some(now);
+                if now == core_procs::Liveness::Ended {
                     return None;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -461,10 +463,7 @@ impl Core {
         match outcome {
             Ok(Some(changed)) => Ending::Changed(changed),
             Ok(None) => Ending::Ended(listed.unwrap_or_else(unknown)),
-            Err(_) => Ending::NotEnded {
-                listed,
-                unchecked: last == core_procs::Liveness::Unknown,
-            },
+            Err(_) => Ending::NotEnded { listed, last },
         }
     }
 

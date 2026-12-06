@@ -63,6 +63,8 @@ export class TerminalView {
   private shell: ShellState = 'running';
   /** The connection number: only the current connection's messages and callbacks count. */
   private attempt = 0;
+  /** The record number within the connection: a `live` counts only for its own record. */
+  private record = 0;
 
   constructor(
     host: HTMLElement,
@@ -173,19 +175,24 @@ export class TerminalView {
     switch (event.type) {
       case 'attached':
         // The terminal belongs to the record again until its `live`, also if this
-        // connection was live: keys and sizes wait.
+        // connection was live: keys and sizes wait. The record says again whether the shell
+        // ended (`shell_exited` at its place), and an earlier record's `live` that is still
+        // waiting for the write queue changes nothing.
+        this.record++;
         this.live = false;
         this.replaying = true;
+        this.shell = 'running';
         startRecord(this.term, event.cols, event.rows, current);
         break;
       case 'resized':
         resizeAt(this.term, event.cols, event.rows, current);
         break;
-      case 'live':
-        // Once per connection: a second `live` changes nothing.
+      case 'live': {
+        // Once per record: a second `live` changes nothing.
+        const record = this.record;
         endRecord(
           this.term,
-          () => current() && !this.live,
+          () => current() && record === this.record && !this.live,
           () => {
             this.replaying = false;
             this.live = true;
@@ -193,6 +200,7 @@ export class TerminalView {
           },
         );
         break;
+      }
       case 'shell_exited': {
         // At its place in the output, live or within the record, so a later size change
         // wraps the notice the same way for every window.

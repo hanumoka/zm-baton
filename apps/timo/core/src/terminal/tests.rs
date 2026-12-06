@@ -403,6 +403,39 @@ fn an_end_the_os_confirmed_without_a_code_is_an_end() {
     assert!(terminal.restart().is_err());
 }
 
+/// Unix: output that could not be read to its end says nothing of who still uses the
+/// terminal. Once the shell ended, the PTY stays open (closing it would send a program the
+/// shell left an end of input and hang it up), keys still reach it, and no new shell starts.
+#[cfg(unix)]
+#[test]
+fn a_terminal_whose_output_failed_stays_open_after_the_shell_ended() {
+    let (terminal, keys, _) = terminal();
+    let mut live = terminal.attach().events;
+    let drained = Drained::default();
+    drained.set_failed();
+    shell_ended(&terminal.shared, 0, Ok(Some(0)), &drained, || None);
+    let events = events(&mut live);
+    assert!(
+        matches!(&events[..], [Event::Problem(message)]
+            if message.contains("could not be read to its end")),
+        "{events:?}"
+    );
+    assert!(
+        !terminal
+            .attach()
+            .record
+            .steps
+            .contains(&Step::Exited(Some(0)))
+    );
+    assert!(
+        lock(&terminal.shared).session.is_some(),
+        "the PTY stays open"
+    );
+    terminal.input(b"x");
+    assert_eq!(keys.try_recv().unwrap(), b"x");
+    assert!(terminal.restart().is_err());
+}
+
 #[test]
 fn a_failed_attempt_changes_nothing_that_a_later_one_shows() {
     let terminal = ended_terminal();
@@ -681,4 +714,73 @@ fn a_shell_held_still_is_not_taken_for_ended_and_goes_on_at_once() {
         .expect("the end of a shell ended while held still is seen");
     assert!(end.is_ok(), "{end:?}");
     drop(still);
+}
+
+/// Unix: a shell that ended is not held still, so what it left is not taken as held either.
+#[cfg(unix)]
+#[test]
+fn a_shell_that_ended_is_not_taken_as_held_still() {
+    use std::process::{Command, Stdio};
+
+    let mut shell = Command::new("sh")
+        .args(["-c", "exit 3"])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = i32::try_from(shell.id()).unwrap();
+    let process = Arc::new(Process {
+        reaper: session::Reaper::new(Some(pid)),
+    });
+    process.reaper.wait_for_end(pid).unwrap();
+    assert!(process.hold_still().is_err());
+    assert_eq!(shell.wait().unwrap().code(), Some(3));
+}
+
+/// Unix: ending the terminal hangs the shell up and lets it go on, also when it was held
+/// still: it runs what it does on a hang-up (saving its history, for one) and ends by
+/// itself, not by SIGKILL.
+#[cfg(unix)]
+#[test]
+fn ending_hangs_the_shell_up_and_it_ends_by_itself() {
+    use std::process::{Command, Stdio};
+
+    let saved = std::env::temp_dir().join(format!("timo-hangup-{}", std::process::id()));
+    let _ = std::fs::remove_file(&saved);
+    let mut shell = Command::new("sh")
+        .args([
+            "-c",
+            "trap 'echo saved > \"$F\"; exit 0' HUP; while :; do sleep 0.05; done",
+        ])
+        .env("F", &saved)
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = i32::try_from(shell.id()).unwrap();
+    let process = Arc::new(Process {
+        reaper: session::Reaper::new(Some(pid)),
+    });
+    let (input, _keys) = mpsc::channel();
+    let mut inner = Inner::new(24, 80);
+    inner.session = Some(Session {
+        pty: Box::new(FakePty(PtySeen::default())),
+        input,
+        process,
+        shell: procs::lookup(shell.id()),
+    });
+    let terminal = Terminal {
+        shared: Arc::new(Mutex::new(inner)),
+        command: Arc::new(|| CommandBuilder::new("timo-test-no-such-shell")),
+    };
+    // Nothing but the shell runs, so it is ended without asking, held still until then.
+    let Ok(ending) =
+        terminal.begin_end_with(&Agreed::Only(Vec::new()), Process::hold_still, |_, _| {
+            Some(Vec::new())
+        })
+    else {
+        panic!("the end was not taken");
+    };
+    ending.finish();
+    assert_eq!(shell.wait().unwrap().code(), Some(0), "it ended by itself");
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "saved\n");
+    let _ = std::fs::remove_file(&saved);
 }

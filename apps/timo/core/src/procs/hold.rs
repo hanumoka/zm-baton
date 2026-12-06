@@ -3,15 +3,17 @@
 //!
 //! While a handle on a process is open, Windows gives its pid to no other process, also after
 //! the process ended. So with `Hold` open, the processes Windows lists under the shell's pid
-//! were started by that shell, even once it ended (`super::walk_ended`).
+//! were started by that shell, even once it ended (`super::walk_ended_in`).
 
 use std::collections::HashSet;
 use std::io;
 use std::os::windows::io::RawHandle;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INVALID_PARAMETER,
-    ERROR_NO_MORE_FILES, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    ERROR_NO_MORE_FILES, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 #[cfg(target_arch = "x86_64")]
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_CONTROL_AMD64 as CONTEXT_CONTROL;
@@ -30,8 +32,12 @@ use windows_sys::Win32::System::Threading::{
 /// How many times the threads are listed again while new ones keep appearing.
 const SUSPEND_ROUNDS: usize = 16;
 
-/// A handle of the core's own on one process.
-pub struct Hold(HANDLE);
+/// A handle of the core's own on one process, and the console it is attached to once that
+/// was found (`console`).
+pub struct Hold {
+    handle: HANDLE,
+    console: OnceLock<super::Console>,
+}
 
 // SAFETY: a process handle may be used and closed from any thread.
 unsafe impl Send for Hold {}
@@ -41,7 +47,7 @@ unsafe impl Sync for Hold {}
 impl Drop for Hold {
     fn drop(&mut self) {
         // SAFETY: a handle from DuplicateHandle, closed once.
-        unsafe { CloseHandle(self.0) };
+        unsafe { CloseHandle(self.handle) };
     }
 }
 
@@ -64,18 +70,36 @@ impl Hold {
         if copied == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self(own))
+        Ok(Self {
+            handle: own,
+            console: OnceLock::new(),
+        })
     }
 
     /// A process handle that this takes over and closes (tests).
     #[cfg(test)]
     pub(crate) fn from_owned(handle: HANDLE) -> Self {
-        Self(handle)
+        Self {
+            handle,
+            console: OnceLock::new(),
+        }
+    }
+
+    /// The pseudoconsole the process is attached to (`super::Console::of`), found the first
+    /// time it is asked for once the process is attached, and kept from then on. None until
+    /// then: a shell attaches to its console only after it started, and once it ended Windows
+    /// may no longer say.
+    pub fn console(&self) -> Option<&super::Console> {
+        if let Some(console) = self.console.get() {
+            return Some(console);
+        }
+        let found = super::Console::of(self.handle)?;
+        Some(self.console.get_or_init(|| found))
     }
 
     pub fn pid(&self) -> u32 {
         // SAFETY: a valid process handle.
-        unsafe { GetProcessId(self.0) }
+        unsafe { GetProcessId(self.handle) }
     }
 
     /// Waits until the process ended. Ok with its exit code once Windows said the wait itself
@@ -83,7 +107,7 @@ impl Hold {
     /// ended with. Err if the wait failed: whether the process ended is then not known.
     pub fn wait(&self) -> io::Result<Option<u32>> {
         // SAFETY: a valid process handle.
-        let waited = unsafe { WaitForSingleObject(self.0, INFINITE) };
+        let waited = unsafe { WaitForSingleObject(self.handle, INFINITE) };
         if waited != WAIT_OBJECT_0 {
             let e = io::Error::last_os_error();
             return Err(io::Error::other(format!(
@@ -92,59 +116,85 @@ impl Hold {
         }
         let mut code = 0u32;
         // SAFETY: a valid process handle and an out pointer.
-        if unsafe { GetExitCodeProcess(self.0, &mut code) } == 0 {
+        if unsafe { GetExitCodeProcess(self.handle, &mut code) } == 0 {
             return Ok(None);
         }
         Ok(Some(code))
+    }
+
+    /// Waits up to `time` for the process to end: true if it ended. Err if the wait failed.
+    pub fn wait_for(&self, time: Duration) -> io::Result<bool> {
+        let ms = u32::try_from(time.as_millis()).unwrap_or(u32::MAX - 1);
+        // SAFETY: a valid process handle.
+        match unsafe { WaitForSingleObject(self.handle, ms) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            waited => {
+                let e = io::Error::last_os_error();
+                Err(io::Error::other(format!(
+                    "the wait for the shell returned {waited:#x} ({e})"
+                )))
+            }
+        }
     }
 
     /// Ends the process through this handle. A process held still ends too.
     pub fn terminate(&self) {
         // SAFETY: a valid process handle with the access CreateProcess gave the shell's
         // handle, which includes PROCESS_TERMINATE. A process that ended already is left so.
-        unsafe { TerminateProcess(self.0, 1) };
+        unsafe { TerminateProcess(self.handle, 1) };
     }
 
     /// Whether the process ended (its handle is signalled now).
     fn ended(&self) -> bool {
         // SAFETY: a valid process handle.
-        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+        unsafe { WaitForSingleObject(self.handle, 0) == WAIT_OBJECT_0 }
     }
 
     /// Holds every thread of the process still, so it starts nothing, until the answer is
-    /// dropped. The threads are listed again until a list has none that is not held yet: a
-    /// thread held still starts no thread, so then none is left running. Each one is known to
-    /// be still (its context was read) before the next list. Ok also if the process ended
-    /// meanwhile: it starts nothing either. Err if a thread of it could not be held; the ones
-    /// held go on again.
+    /// dropped. The threads are listed again until one list has only threads already held:
+    /// a thread held still starts no thread, so then none of the process's own is left
+    /// running. A list changed if it had a thread not held yet, or one that ended or whose
+    /// id went to another process before it was held: that thread may have started another
+    /// first, so the threads are listed once more. Each one is known to be still (its
+    /// context was read) before the next list. Err if the process ended meanwhile (it is not
+    /// held still then, but ended: `Process::hold_still` says which), or if a thread of it
+    /// could not be held or checked; the ones held go on again.
+    ///
+    /// What this does not hold: a thread another program or Windows starts in the process
+    /// later (a debugger, or the thread that runs a console control handler). While Timo
+    /// checks, it sends the terminal no keys, so no control event comes from Timo; and an end
+    /// without asking ends the shell through this handle before the console closes, so its
+    /// close handler does not run (`terminal::session::end_session`).
     pub fn suspend(&self) -> io::Result<Suspended> {
         let pid = self.pid();
         let mut held = Suspended(Vec::new());
         let mut seen: HashSet<u32> = HashSet::new();
         for _ in 0..SUSPEND_ROUNDS {
-            let mut new = 0;
+            let mut changed = false;
             for tid in threads_of(pid)? {
                 if seen.contains(&tid) {
                     continue;
                 }
+                changed = true;
                 match hold_thread(pid, tid) {
                     Ok(Some(thread)) => {
                         held.0.push(thread);
                         seen.insert(tid);
-                        new += 1;
                     }
-                    // Not this process's thread now, or it ended.
+                    // The thread ended, or its id is another process's now.
                     Ok(None) => {}
-                    Err(_) if self.ended() => return Ok(held),
                     Err(e) => return Err(e),
                 }
             }
-            if new == 0 {
+            if self.ended() {
+                return Err(io::Error::other(
+                    "the shell ended while it was being held still",
+                ));
+            }
+            if !changed {
                 return Ok(held);
             }
-        }
-        if self.ended() {
-            return Ok(held);
         }
         Err(io::Error::other(
             "the shell kept starting threads while it was being held still",
@@ -213,7 +263,8 @@ fn threads_of(pid: u32) -> io::Result<Vec<u32>> {
 
 /// Opens thread `tid`, checks on that handle that it belongs to `pid`, holds it still and
 /// waits until it is (reading its context returns only once it is). None if no thread has
-/// that id now, or it belongs to another process.
+/// that id now, or it belongs to another process. Err if Windows does not say which process
+/// the thread belongs to: it may be one of `pid`'s, which is then not held.
 fn hold_thread(pid: u32, tid: u32) -> io::Result<Option<HANDLE>> {
     let access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION;
     // SAFETY: plain call; a null result is checked.
@@ -232,7 +283,12 @@ fn hold_thread(pid: u32, tid: u32) -> io::Result<Option<HANDLE>> {
         result
     };
     // SAFETY: a valid thread handle.
-    if unsafe { GetProcessIdOfThread(thread) } != pid {
+    let owner = unsafe { GetProcessIdOfThread(thread) };
+    if owner == 0 {
+        let e = io::Error::last_os_error();
+        return close(Err(e));
+    }
+    if owner != pid {
         return close(Ok(None));
     }
     // SAFETY: a valid thread handle opened with THREAD_SUSPEND_RESUME.
