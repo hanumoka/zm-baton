@@ -10,24 +10,32 @@
 //!
 //! Binding opens the folder once, checks it on that open folder, and looks every name up
 //! through it (`Folder`), not by its path again. Only binding and connecting a socket take a
-//! path, as the OS requires. Nothing is removed that is not what was checked: a file is first
-//! moved to a new name, at once and only if that name is free, then checked, and removed only
-//! if it is the same file (device and inode); anything else goes back to its name
-//! (`Folder::remove_if_same`). What remains is the moment between that check and the removal
-//! of the new name, which only this user's processes could know of (DEC-0290 1 trusts them).
+//! path, as the OS requires.
+//!
+//! Binding removes no file. Nothing can make sure that a file removed by name is the one that
+//! was checked, while other processes of this user may change the folder. So a socket left
+//! by a core that ended is moved to a new name, at once and only if that name is free, and
+//! kept there if it is the same file (device and inode); anything else goes back to its name
+//! (`Folder::set_aside`). Each such socket stays as a name starting with `.t-` until the
+//! folder is cleaned (hardening backlog H-134).
 //!
 //! A core holds a lock on a file in that folder for as long as it listens. Binding:
 //! 1. Take the lock. If another core holds it, that core is running: stop.
-//! 2. If a socket file is there, connect to it. If a core answers, it is running (one that
-//!    started before the lock file it holds was replaced): stop, and leave its socket alone.
-//!    If nothing listens, it was left by a core that ended: remove it, as above. Anything
-//!    else there is left alone and binding stops.
+//! 2. If a socket file is there, connect to it by its path. If a core answers, it is running
+//!    (one that started before the lock file it holds was replaced): stop, and leave its
+//!    socket alone. If nothing listens, and the path still led to the same folder and the
+//!    same socket before and after the connection, it was left by a core that ended: move it
+//!    aside, as above. Anything else there is left alone and binding stops.
 //! 3. Make the socket under a new name, allow only this user on it, check it, and move it to
 //!    its own name only if that name is free. So the socket at that name is the one made
-//!    here, and it was never open to others.
+//!    here, and it was never open to others. If any of this fails, the socket made is left
+//!    under its new name, and the error names it.
 //!
-//! A test endpoint has a folder made for it. It records the files binding made there, and
-//! `remove_test_folder` removes only those, as above, and then the folder if it is empty.
+//! A test endpoint has a folder made for it. It records the files binding made or moved
+//! there, and `remove_test_folder` removes only those, each moved to a new name first and
+//! removed only if it is the same file (`Folder::remove_if_same`), and then the folder if it
+//! is empty. What remains is the moment between that check and the removal, in a folder made
+//! new for one test.
 
 use std::ffi::{CStr, CString, OsStr};
 use std::fs;
@@ -205,10 +213,12 @@ fn remove_made(dir: &Path, made: Made, files: &[(CString, Made)]) -> io::Result<
     fs::remove_dir(dir)
 }
 
-/// What `Folder::remove_if_same` did.
+/// What `Folder::remove_if_same` and `Folder::set_aside` did.
 #[derive(Debug, PartialEq, Eq)]
 enum Removal {
     Removed,
+    /// The file checked is kept under this new name.
+    Aside(CString),
     /// Nothing had the name.
     Gone,
     /// Something else had the name; it is kept, as this says.
@@ -284,12 +294,6 @@ impl Folder {
         Ok(unsafe { fs::File::from_raw_fd(fd) })
     }
 
-    fn unlink(&self, name: &CStr) -> io::Result<()> {
-        // SAFETY: a valid folder descriptor and a NUL-terminated name.
-        cvt(unsafe { libc::unlinkat(self.fd(), name.as_ptr(), 0) })?;
-        Ok(())
-    }
-
     fn chmod(&self, name: &CStr, mode: libc::mode_t) -> io::Result<()> {
         // SAFETY: a valid folder descriptor and a NUL-terminated name.
         cvt(unsafe { libc::fchmodat(self.fd(), name.as_ptr(), mode, 0) })?;
@@ -301,39 +305,79 @@ impl Folder {
         rename_exclusive(self.fd(), from, to)
     }
 
-    /// Removes `name` only if it is the file `made`: it is moved to a new name first, so what
-    /// is checked is what is removed. Anything else goes back to its name, or, if that name
-    /// was taken again meanwhile, stays under the new one; either way it is kept.
-    fn remove_if_same(&self, name: &CStr, made: Made) -> io::Result<Removal> {
+    /// Whether the path of this folder still leads to it, and `name` in it is still the file
+    /// `made`.
+    fn still_has(&self, name: &CStr, made: Made) -> bool {
+        let same_folder = Folder::open(&self.path)
+            .and_then(|now| now.made())
+            .is_ok_and(|now| self.made().is_ok_and(|was| now == was));
+        same_folder && self.stat(name).is_ok_and(|st| Made::of_stat(&st) == made)
+    }
+
+    /// Moves `name` to a new name, at once and only if that name is free. None if nothing
+    /// had `name`.
+    fn move_aside(&self, name: &CStr) -> io::Result<Option<CString>> {
         let mut tries = 0;
-        let aside = loop {
+        loop {
             let aside = new_name();
             match self.rename_exclusive(name, &aside) {
-                Ok(()) => break aside,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Removal::Gone),
+                Ok(()) => return Ok(Some(aside)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < NAME_TRIES => {
                     tries += 1;
                 }
                 Err(e) => return Err(e),
             }
+        }
+    }
+
+    /// Puts what was moved to `aside` back to `name`, or, if that name was taken again
+    /// meanwhile, leaves it under `aside`; either way it is kept.
+    fn put_back(&self, aside: &CStr, name: &CStr, why: &str) -> Removal {
+        let path = self.path_of(name);
+        Removal::Kept(match self.rename_exclusive(aside, name) {
+            Ok(()) => format!("{} {why}; it is left as it is", path.display()),
+            Err(_) => format!(
+                "{} {why}, and its name was taken again; what had it is kept as {}",
+                path.display(),
+                self.path_of(aside).display()
+            ),
+        })
+    }
+
+    /// Moves `name` out of the way if it is the file `made`, and keeps it under a new name
+    /// (`Removal::Aside`): nothing is removed. Anything else is put back (`put_back`).
+    fn set_aside(&self, name: &CStr, made: Made) -> io::Result<Removal> {
+        let Some(aside) = self.move_aside(name)? else {
+            return Ok(Removal::Gone);
         };
         if self.stat(&aside).is_ok_and(|st| Made::of_stat(&st) == made) {
-            self.unlink(&aside)?;
-            return Ok(Removal::Removed);
+            return Ok(Removal::Aside(aside));
         }
-        let path = self.path_of(name);
-        Ok(Removal::Kept(match self.rename_exclusive(&aside, name) {
-            Ok(()) => format!(
-                "{} changed after it was checked; it is left as it is",
-                path.display()
-            ),
-            Err(_) => format!(
-                "{} changed after it was checked, and its name was taken again; what had it is \
-                 kept as {}",
-                path.display(),
-                self.path_of(&aside).display()
-            ),
-        }))
+        Ok(self.put_back(&aside, name, "changed after it was checked"))
+    }
+
+    /// For a folder made for one test only: removes `name` if it is the file or empty folder
+    /// `made`. It is moved to a new name first, so what is checked is what is removed;
+    /// anything else, or a folder that is not empty, is put back (`put_back`).
+    fn remove_if_same(&self, name: &CStr, made: Made) -> io::Result<Removal> {
+        let Some(aside) = self.move_aside(name)? else {
+            return Ok(Removal::Gone);
+        };
+        let st = match self.stat(&aside) {
+            Ok(st) if Made::of_stat(&st) == made => st,
+            _ => return Ok(self.put_back(&aside, name, "changed after it was checked")),
+        };
+        let flags = if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            libc::AT_REMOVEDIR
+        } else {
+            0
+        };
+        // SAFETY: a valid folder descriptor and a NUL-terminated name.
+        match cvt(unsafe { libc::unlinkat(self.fd(), aside.as_ptr(), flags) }) {
+            Ok(_) => Ok(Removal::Removed),
+            Err(_) => Ok(self.put_back(&aside, name, "could not be removed")),
+        }
     }
 }
 
@@ -483,8 +527,12 @@ fn take_lock(folder: &Folder, endpoint: &Endpoint) -> Result<fs::File, BindError
     Ok(file)
 }
 
-/// Removes a socket file left by a core that ended. AlreadyRunning if a core answers on it.
-async fn clear_socket(folder: &Folder, socket: &Path) -> Result<(), BindError> {
+/// Moves a socket file left by a core that ended out of the way (`Folder::set_aside`).
+/// AlreadyRunning if a core answers on it. The OS connects only by path; its answer counts
+/// only if the path led to the same folder and the name to the same socket both before and
+/// after the connection. Otherwise nothing is moved.
+async fn clear_socket(folder: &Folder, endpoint: &Endpoint) -> Result<(), BindError> {
+    let socket = &endpoint.socket;
     let name = name_in(socket)?;
     let checked = match folder.stat(&name) {
         Ok(st) if is_socket(&st) && st.st_uid == uid() => Made::of_stat(&st),
@@ -497,14 +545,31 @@ async fn clear_socket(folder: &Folder, socket: &Path) -> Result<(), BindError> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     };
-    match tokio::time::timeout(PROBE_WAIT, UnixStream::connect(socket)).await {
+    let changed = || {
+        BindError::NotPrivate(format!(
+            "{} or its folder changed while it was checked; it is left as it is",
+            socket.display()
+        ))
+    };
+    if !folder.still_has(&name, checked) {
+        return Err(changed());
+    }
+    let probe = tokio::time::timeout(PROBE_WAIT, UnixStream::connect(socket)).await;
+    let same = folder.still_has(&name, checked);
+    match probe {
         Ok(Ok(_)) => Err(BindError::AlreadyRunning),
-        Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {
-            match folder.remove_if_same(&name, checked)? {
-                Removal::Removed | Removal::Gone => Ok(()),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused && same => {
+            match folder.set_aside(&name, checked)? {
+                Removal::Aside(aside) => {
+                    endpoint.made_file(&aside, checked);
+                    Ok(())
+                }
+                Removal::Gone => Ok(()),
                 Removal::Kept(why) => Err(BindError::NotPrivate(why)),
+                Removal::Removed => unreachable!("set_aside removes nothing"),
             }
         }
+        Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => Err(changed()),
         Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Ok(Err(e)) => Err(e.into()),
         // Something holds it and does not answer: it is not taken as left.
@@ -526,28 +591,42 @@ fn bind_socket(folder: &Folder, endpoint: &Endpoint) -> Result<UnixListener, Bin
         }
     };
     // Looked up in the open folder: if the bind went elsewhere, it is not found here.
+    let temp_path = folder.path_of(&temp);
     let checked = folder.chmod(&temp, 0o600).and_then(|()| folder.stat(&temp));
     let made = match checked {
         Ok(st) if is_socket(&st) && st.st_uid == uid() && st.st_mode & 0o077 == 0 => {
             Made::of_stat(&st)
         }
-        _ => {
+        result => {
+            // Left under its new name (binding removes nothing), and named here.
+            if let Ok(st) = &result
+                && is_socket(st)
+                && st.st_uid == uid()
+            {
+                endpoint.made_file(&temp, Made::of_stat(st));
+            }
             return Err(BindError::NotPrivate(format!(
-                "the socket made as {} changed before it was used",
-                folder.path_of(&temp).display()
+                "the socket made as {} could not be kept to this user, or changed before it \
+                 was used; what has that name is left there",
+                temp_path.display()
             )));
         }
     };
     endpoint.made_file(&temp, made);
     if let Err(e) = folder.rename_exclusive(&temp, &name) {
-        let _ = folder.remove_if_same(&temp, made);
         return Err(if e.kind() == io::ErrorKind::AlreadyExists {
             BindError::NotPrivate(format!(
-                "{} was taken while the socket was made; it is left as it is",
-                endpoint.socket.display()
+                "{} was taken while the socket was made; it is left as it is, and the socket \
+                 made is left as {}",
+                endpoint.socket.display(),
+                temp_path.display()
             ))
         } else {
-            e.into()
+            io::Error::new(
+                e.kind(),
+                format!("{e}; the socket made is left as {}", temp_path.display()),
+            )
+            .into()
         });
     }
     endpoint.made_file(&name, made);
@@ -564,7 +643,7 @@ impl Listener {
     pub async fn bind(endpoint: &Endpoint) -> Result<Self, BindError> {
         let folder = private_dir(&endpoint.dir)?;
         let lock = take_lock(&folder, endpoint)?;
-        clear_socket(&folder, &endpoint.socket).await?;
+        clear_socket(&folder, endpoint).await?;
         let listener = bind_socket(&folder, endpoint)?;
         Ok(Self {
             listener,

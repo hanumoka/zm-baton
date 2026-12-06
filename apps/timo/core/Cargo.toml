@@ -27,9 +27,14 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # Wdk_System_Threading: a process's parent, read through the same handle as its start time.
-# Win32_System_Diagnostics_ToolHelp: the list of every process, which says where it ends.
+# Win32_System_Diagnostics_ToolHelp: the list of every process and every thread, which says
+# where it ends.
+# Win32_System_Diagnostics_Debug and Win32_System_Kernel: a thread's context, read to know that
+# a thread asked to hold still did (src/procs/hold.rs).
 windows-sys = { workspace = true, features = [
   "Win32_System_LibraryLoader",
   "Wdk_System_Threading",
   "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Kernel",
 ] }

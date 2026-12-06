@@ -98,11 +98,15 @@ fn run(app: &AppHandle) -> bool {
                 report(app, &left, &gaps(&under, Some(&listed), &shown));
                 return true;
             }
-            Ending::NotEnded(listed) => break listed,
+            Ending::NotEnded { listed, unchecked } => break (listed, unchecked),
         }
     };
+    let (listed, unchecked) = listed;
     // The five seconds cover the core's own check of what runs and its end.
     let late = match &listed {
+        Some(_) if unchecked => {
+            "티모 코어가 끝내기 시작했지만, 5초 안에 끝났는지 확인하지 못했습니다.              운영체제가 그 프로세스를 알려 주지 않았습니다."
+        }
         Some(_) => "티모 코어가 끝내기 시작했지만 5초 안에 끝나지 않았습니다.",
         None => {
             "티모 코어가 5초 안에 답하지 않았습니다. \
@@ -235,7 +239,8 @@ struct Gaps {
     asked: bool,
     /// The processes under the core, read before it was asked to end.
     under: bool,
-    /// What ran under the shell when the core began to end.
+    /// What ran under the shell when the core began to end: not read, or the core was not
+    /// asked or did not say.
     listed: bool,
 }
 
@@ -243,7 +248,7 @@ fn gaps(under: &Option<Vec<ProgramInfo>>, listed: Option<&Programs>, shown: &Sho
     Gaps {
         asked: shown.unknown,
         under: under.is_none(),
-        listed: listed.is_some_and(|listed| !listed.known),
+        listed: listed.is_none_or(|listed| !listed.known),
     }
 }
 
@@ -276,7 +281,9 @@ fn left_text(left: &Left, gaps: &Gaps) -> Option<String> {
         not_read.push("코어에 끝내라고 하기 전에 코어 아래의 프로그램을 읽지 못했습니다.");
     }
     if gaps.listed {
-        not_read.push("코어가 끝나기 시작할 때 터미널에서 실행 중인 것을 읽지 못했습니다.");
+        not_read.push(
+            "코어가 끝나기 시작할 때 터미널에서 실행 중인 것의 목록을 코어에게서 받지 못했습니다.",
+        );
     }
     if !not_read.is_empty() {
         lines.push(format!(
@@ -536,7 +543,8 @@ mod tests {
 
         let shown = Shown::default();
         assert_eq!(gaps(&Some(vec![]), Some(&listed), &shown), Gaps::default());
-        assert_eq!(gaps(&Some(vec![]), None, &shown), Gaps::default());
+        // The core was not asked, or did not say: its list was not read either.
+        assert!(gaps(&Some(vec![]), None, &shown).listed);
         assert!(gaps(&None, Some(&listed), &shown).under);
         let unknown = Programs {
             known: false,

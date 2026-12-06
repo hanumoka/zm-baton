@@ -1,8 +1,12 @@
-//! Tests of the terminal with stand-ins for the PTY, the reads and the shell's end.
+//! Tests of the terminal with stand-ins for the PTY, the reads, the shell's process and end.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
+use super::session::{Still, start_with_spawner};
 use super::*;
 use crate::restore::Step;
 
@@ -43,67 +47,97 @@ impl Read for Later {
     }
 }
 
-/// A PTY that takes a size, or refuses it while `refuse` is set.
-struct FakePty {
+/// What the test sees of its stand-in PTY.
+#[derive(Default, Clone)]
+struct PtySeen {
+    /// While set, sizes are refused.
     refuse: Arc<AtomicBool>,
+    sizes: Arc<Mutex<Vec<(u16, u16)>>>,
+    closed: Arc<AtomicBool>,
 }
 
-impl Pty for FakePty {
-    fn resize(&self, _rows: u16, _cols: u16) -> io::Result<()> {
-        if self.refuse.load(Ordering::SeqCst) {
-            Err(io::Error::other("refused"))
-        } else {
-            Ok(())
+struct FakePty(PtySeen);
+
+impl session::Pty for FakePty {
+    fn resize(&self, rows: u16, cols: u16) -> io::Result<()> {
+        if self.0.refuse.load(Ordering::SeqCst) {
+            return Err(io::Error::other("refused"));
         }
-    }
-}
-
-#[cfg(windows)]
-#[derive(Debug)]
-struct NoKill;
-
-#[cfg(windows)]
-impl ChildKiller for NoKill {
-    fn kill(&mut self) -> io::Result<()> {
+        lock(&self.0.sizes).push((rows, cols));
         Ok(())
     }
+}
 
-    fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
-        Box::new(NoKill)
+impl Drop for FakePty {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::SeqCst);
     }
 }
 
 /// A session with no process: what goes to its shell comes out of the receiver.
-fn session(refuse: &Arc<AtomicBool>) -> (Session, mpsc::Receiver<Vec<u8>>) {
+fn session(seen: &PtySeen) -> (Session, mpsc::Receiver<Vec<u8>>) {
     let (input, keys) = mpsc::channel();
     let session = Session {
-        pty: Box::new(FakePty {
-            refuse: Arc::clone(refuse),
-        }),
+        pty: Box::new(FakePty(seen.clone())),
         input,
-        #[cfg(windows)]
-        killer: Box::new(NoKill),
-        #[cfg(unix)]
-        reaper: Arc::new(Reaper {
-            pid: None,
-            collected: Mutex::new(false),
-        }),
+        process: Process::none(),
         shell: None,
     };
     (session, keys)
 }
 
 /// A terminal with a session of no process, whose restarts fail.
-fn terminal() -> (Terminal, mpsc::Receiver<Vec<u8>>, Arc<AtomicBool>) {
-    let refuse = Arc::new(AtomicBool::new(false));
-    let (session, keys) = session(&refuse);
+fn terminal() -> (Terminal, mpsc::Receiver<Vec<u8>>, PtySeen) {
+    let seen = PtySeen::default();
+    let (session, keys) = session(&seen);
     let mut inner = Inner::new(24, 80);
     inner.session = Some(session);
     let terminal = Terminal {
         shared: Arc::new(Mutex::new(inner)),
         command: Arc::new(|| CommandBuilder::new("timo-test-no-such-shell")),
     };
-    (terminal, keys, refuse)
+    (terminal, keys, seen)
+}
+
+/// A terminal whose shell ended with code 0 and all its output.
+fn ended_terminal() -> Terminal {
+    let (terminal, _keys, _) = terminal();
+    {
+        let mut inner = lock(&terminal.shared);
+        inner.session = None;
+        inner.shell_exited(Some(0));
+    }
+    terminal
+}
+
+/// Holding still that succeeds: `held` is set while the shell is held.
+fn hold_with(held: &Arc<AtomicBool>) -> impl FnOnce(&Arc<Process>) -> io::Result<Still> {
+    struct Release(Arc<AtomicBool>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let held = Arc::clone(held);
+    move |_| {
+        held.store(true, Ordering::SeqCst);
+        Ok(Still::new(Release(held)))
+    }
+}
+
+fn cannot_hold(_: &Arc<Process>) -> io::Result<Still> {
+    Err(io::Error::other("cannot be held still"))
+}
+
+fn found(pid: u32, agreed: bool) -> Found {
+    Found {
+        program: ProgramInfo {
+            pid,
+            name: format!("p{pid}"),
+            start_time: 1,
+        },
+        agreed,
+    }
 }
 
 fn events(receiver: &mut UnboundedReceiver<Event>) -> Vec<Event> {
@@ -135,6 +169,18 @@ fn recorded(record: &Record) -> Vec<u8> {
         })
         .collect::<Vec<_>>()
         .concat()
+}
+
+/// Waits up to three seconds for `done`.
+fn eventually(done: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !done() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    true
 }
 
 #[test]
@@ -212,14 +258,16 @@ fn the_end_comes_after_the_last_output_however_late_it_is() {
     late.send(b"first\r\n".to_vec()).unwrap();
     let wait = {
         let (shared, drained) = (Arc::clone(&shared), Arc::clone(&drained));
-        thread::spawn(move || shell_ended(&shared, 0, Ok(Some(7)), &drained))
+        thread::spawn(move || shell_ended(&shared, 0, Ok(Some(7)), &drained, || Some(0)))
     };
     // The shell has ended, but the terminal still has output to give: no end yet, no new
     // shell, and what runs is not known.
     thread::sleep(Duration::from_millis(1500));
     {
         let inner = lock(&shared);
-        assert!(inner.session.is_none());
+        // Unix keeps the session until the output ends; Windows closed the console, since
+        // nothing the shell left runs.
+        assert_eq!(inner.session.is_some(), cfg!(unix));
         assert!(inner.ended.is_none());
         assert!(inner.may_restart().is_err());
         assert!(matches!(inner.root(), Root::Unknown));
@@ -248,6 +296,70 @@ fn the_end_comes_after_the_last_output_however_late_it_is() {
 }
 
 #[test]
+fn what_the_shell_left_keeps_the_terminal_its_keys_and_its_size() {
+    let (terminal, keys, seen) = terminal();
+    let shared = Arc::clone(&terminal.shared);
+    let drained = Arc::new(Drained::default());
+    let gone = Arc::new(AtomicBool::new(false));
+    let wait = {
+        let (shared, drained, gone) =
+            (Arc::clone(&shared), Arc::clone(&drained), Arc::clone(&gone));
+        thread::spawn(move || {
+            shell_ended(&shared, 0, Ok(Some(0)), &drained, || {
+                Some(usize::from(!gone.load(Ordering::SeqCst)))
+            });
+        })
+    };
+    assert!(eventually(|| lock(&shared).left));
+    // A program the shell left still runs: the terminal is kept for it.
+    terminal.resize(30, 100).unwrap();
+    assert_eq!(*lock(&seen.sizes), [(30, 100)], "the size reaches it");
+    terminal.input(b"k");
+    assert_eq!(keys.recv_timeout(Duration::from_secs(1)).unwrap(), b"k");
+    assert!(
+        !seen.closed.load(Ordering::SeqCst),
+        "its terminal stays open"
+    );
+    {
+        let inner = lock(&shared);
+        let refused = inner.may_restart().unwrap_err().to_string();
+        assert!(refused.contains("left"), "{refused}");
+    }
+    // Then it ends, and so does its output: the terminal closes and the end is told.
+    gone.store(true, Ordering::SeqCst);
+    drained.set();
+    wait.join().unwrap();
+    assert!(seen.closed.load(Ordering::SeqCst));
+    assert_eq!(lock(&shared).ended, Some(Some(0)));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_console_whose_programs_cannot_be_read_stays_open_and_this_is_told_once() {
+    use std::sync::atomic::AtomicUsize;
+
+    let (terminal, _keys, seen) = terminal();
+    let mut live = terminal.attach().events;
+    let drained = Drained::default();
+    drained.set();
+    let asked = AtomicUsize::new(0);
+    shell_ended(&terminal.shared, 0, Ok(Some(0)), &drained, || {
+        let n = asked.fetch_add(1, Ordering::SeqCst);
+        assert!(
+            !seen.closed.load(Ordering::SeqCst),
+            "closed while not known"
+        );
+        (n >= 3).then_some(0)
+    });
+    let problems = events(&mut live)
+        .into_iter()
+        .filter(|event| matches!(event, Event::Problem(_)))
+        .count();
+    assert_eq!(problems, 1);
+    assert!(seen.closed.load(Ordering::SeqCst));
+}
+
+#[test]
 fn a_wait_that_fails_does_not_say_the_shell_ended() {
     let (terminal, keys, _) = terminal();
     let mut live = terminal.attach().events;
@@ -258,6 +370,7 @@ fn a_wait_that_fails_does_not_say_the_shell_ended() {
         0,
         Err(io::Error::other("no answer")),
         &drained,
+        || Some(0),
     );
     let events = events(&mut live);
     assert!(
@@ -280,7 +393,7 @@ fn an_end_the_os_confirmed_without_a_code_is_an_end() {
     let mut live = terminal.attach().events;
     let drained = Drained::default();
     drained.set();
-    shell_ended(&terminal.shared, 0, Ok(None), &drained);
+    shell_ended(&terminal.shared, 0, Ok(None), &drained, || Some(0));
     assert_eq!(events(&mut live), [Event::ShellExited(None)]);
     assert_eq!(
         terminal.attach().record.steps.last(),
@@ -291,46 +404,157 @@ fn an_end_the_os_confirmed_without_a_code_is_an_end() {
 }
 
 #[test]
+fn a_failed_attempt_changes_nothing_that_a_later_one_shows() {
+    let terminal = ended_terminal();
+    let mut live = terminal.attach().events;
+    assert!(terminal.restart().is_err());
+    // A later attempt that started: it has a generation of its own.
+    let later = {
+        let mut inner = lock(&terminal.shared);
+        assert_eq!(
+            inner.generation, 0,
+            "the failed attempt did not become current"
+        );
+        let next = inner.next_generation();
+        inner.generation = next;
+        inner.reset();
+        next
+    };
+    assert_eq!(later, 2, "the failed attempt used generation 1");
+    // The failed attempt's output thread reads late: half a character, then no more output.
+    let mut late = Reads::new([Ok(&b"\xed\x80"[..])]);
+    read_output(&mut late, &terminal.shared, 1);
+    let mut reads = Reads::new([Ok("퀀Z".as_bytes())]);
+    read_output(&mut reads, &terminal.shared, later);
+    assert_eq!(output_of(&events(&mut live)), "퀀Z".as_bytes());
+    assert_eq!(recorded(&lock(&terminal.shared).record), "퀀Z".as_bytes());
+}
+
+#[test]
+fn a_thread_that_cannot_start_hands_back_what_it_was_given() {
+    let refused = start_with_spawner(
+        String::from("the shell"),
+        |_| unreachable!(),
+        |_| Err(io::Error::other("no thread")),
+    );
+    let (error, given) = refused.unwrap_err();
+    assert_eq!(given, "the shell");
+    assert!(error.to_string().contains("no thread"));
+
+    let (sent, got) = mpsc::channel();
+    let started = start_with_spawner(
+        7,
+        move |n| sent.send(n).unwrap(),
+        |run| {
+            thread::spawn(run);
+            Ok(())
+        },
+    );
+    assert!(started.is_ok());
+    assert_eq!(got.recv_timeout(Duration::from_secs(3)).unwrap(), 7);
+}
+
+#[test]
 fn nothing_is_ended_when_the_shell_changed_during_the_check() {
     let (terminal, keys, _) = terminal();
     let shared = Arc::clone(&terminal.shared);
+    let held = Arc::new(AtomicBool::new(false));
     // A restart (a new generation) comes between the list and the end.
-    let answer = terminal.begin_end_with(&Agreed::Anything, |_, _| {
+    let answer = terminal.begin_end_with(&Agreed::Anything, hold_with(&held), |_, _| {
         lock(&shared).generation += 1;
         Some(Vec::new())
     });
     assert!(answer.is_err());
     assert!(lock(&shared).session.is_some(), "the shell was not taken");
+    assert!(!held.load(Ordering::SeqCst), "the shell goes on");
 
     // Keys typed during the check wait, and go on when nothing is ended.
-    let someone = ProgramInfo {
-        pid: 7,
-        name: "new".into(),
-        start_time: 1,
-    };
-    let answer = terminal.begin_end_with(&Agreed::Only(Vec::new()), |_, _| {
+    let answer = terminal.begin_end_with(&Agreed::Only(Vec::new()), hold_with(&held), |_, _| {
         terminal.input(b"typed");
         assert!(keys.try_recv().is_err(), "keys wait during the check");
-        Some(vec![Found {
-            program: someone.clone(),
-            agreed: false,
-        }])
+        Some(vec![found(7, false)])
     });
-    assert_eq!(answer.err().unwrap().programs, [someone]);
+    assert_eq!(answer.err().unwrap().programs, [found(7, false).program]);
     assert_eq!(keys.try_recv().unwrap(), b"typed");
     assert!(lock(&shared).session.is_some());
+}
 
-    // What was agreed: the shell is taken, and keys typed meanwhile go with it.
+#[test]
+fn the_shell_is_held_still_from_the_list_until_it_is_ended() {
+    let (terminal, keys, _) = terminal();
+    let held = Arc::new(AtomicBool::new(false));
+    // Not agreed: the shell was held while its programs were listed, and goes on after.
+    let answer = terminal.begin_end_with(&Agreed::Only(Vec::new()), hold_with(&held), |_, _| {
+        assert!(held.load(Ordering::SeqCst), "listed while held still");
+        Some(vec![found(7, false)])
+    });
+    assert!(answer.is_err());
+    assert!(!held.load(Ordering::SeqCst));
+
+    // Agreed: the shell is taken still held, keys typed meanwhile go with it, and it is held
+    // until it is ended.
     let ending = terminal
-        .begin_end_with(&Agreed::Only(Vec::new()), |_, _| {
+        .begin_end_with(&Agreed::Only(Vec::new()), hold_with(&held), |_, _| {
             terminal.input(b"lost with the shell");
+            Some(vec![found(8, true)])
+        })
+        .ok()
+        .unwrap();
+    assert!(lock(&terminal.shared).session.is_none());
+    assert!(keys.try_recv().is_err());
+    assert!(held.load(Ordering::SeqCst), "held until ended");
+    ending.finish();
+    assert!(!held.load(Ordering::SeqCst));
+}
+
+#[test]
+fn a_shell_that_cannot_be_held_still_is_ended_only_when_anything_may_be() {
+    let (terminal, _keys, _) = terminal();
+    let answer = terminal.begin_end_with(&Agreed::Only(Vec::new()), cannot_hold, |_, _| {
+        Some(Vec::new())
+    });
+    let programs = answer.err().unwrap();
+    assert!(!programs.known, "what may start is not known");
+    assert!(lock(&terminal.shared).session.is_some());
+
+    let ending = terminal.begin_end_with(&Agreed::Anything, cannot_hold, |_, _| None);
+    assert!(ending.is_ok());
+}
+
+#[test]
+fn once_an_end_is_taken_no_shell_starts_and_every_request_waits_for_it() {
+    let terminal = ended_terminal();
+    let steps = lock(&terminal.shared).record.steps.clone();
+    let first = terminal
+        .begin_end_with(&Agreed::Only(Vec::new()), cannot_hold, |_, _| {
             Some(Vec::new())
         })
         .ok()
         .unwrap();
-    assert!(lock(&shared).session.is_none());
-    assert!(keys.try_recv().is_err());
-    ending.finish();
+    assert!(terminal.restart().is_err(), "no shell starts once taken");
+    assert_eq!(
+        lock(&terminal.shared).record.steps,
+        steps,
+        "nothing new recorded"
+    );
+
+    // A request that comes later neither checks nor takes anything: it waits for the first.
+    let second = terminal
+        .begin_end_with(&Agreed::Only(Vec::new()), cannot_hold, |_, _| {
+            panic!("a later request lists nothing")
+        })
+        .ok()
+        .unwrap();
+    assert_eq!(second.programs, first.programs);
+    let (finished, waited) = mpsc::channel();
+    let later = thread::spawn(move || {
+        second.finish();
+        finished.send(()).unwrap();
+    });
+    assert!(waited.recv_timeout(Duration::from_millis(300)).is_err());
+    first.finish();
+    assert!(waited.recv_timeout(Duration::from_secs(3)).is_ok());
+    later.join().unwrap();
 }
 
 #[test]
@@ -347,9 +571,9 @@ fn no_new_shell_starts_while_timo_checks_what_to_end() {
 
 #[test]
 fn a_size_the_pty_refuses_changes_nothing_and_is_tried_again() {
-    let (terminal, _keys, refuse) = terminal();
+    let (terminal, _keys, seen) = terminal();
     let mut live = terminal.attach().events;
-    refuse.store(true, Ordering::SeqCst);
+    seen.refuse.store(true, Ordering::SeqCst);
     assert!(terminal.resize(30, 100).is_err());
     assert!(events(&mut live).is_empty());
     assert_eq!(
@@ -359,7 +583,7 @@ fn a_size_the_pty_refuses_changes_nothing_and_is_tried_again() {
         },
         (24, 80, 0)
     );
-    refuse.store(false, Ordering::SeqCst);
+    seen.refuse.store(false, Ordering::SeqCst);
     terminal.resize(30, 100).unwrap();
     assert_eq!(
         events(&mut live),
@@ -368,4 +592,42 @@ fn a_size_the_pty_refuses_changes_nothing_and_is_tried_again() {
             cols: 100
         }]
     );
+}
+
+/// A real shell given two programs before the check: held still, it does not start the
+/// second when the first ends; let go, it does.
+#[cfg(unix)]
+#[test]
+fn a_shell_held_still_starts_nothing_until_it_goes_on() {
+    use std::process::{Command, Stdio};
+
+    let mut shell = Command::new("sh")
+        .args(["-c", "sleep 1; sleep 30; true"])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let info = procs::lookup(shell.id()).unwrap();
+    let children = || procs::children(&info).map(|c| c.len());
+    assert!(
+        eventually(|| children() == Some(1)),
+        "the first program runs"
+    );
+    let process = Arc::new(Process {
+        reaper: session::Reaper::new(i32::try_from(shell.id()).ok()),
+    });
+    let still = process.hold_still().unwrap();
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        children(),
+        Some(0),
+        "the first ended and nothing new started"
+    );
+    drop(still);
+    assert!(eventually(|| children() == Some(1)), "the shell went on");
+    for child in procs::children(&info).unwrap() {
+        // SAFETY: a child of the test's own shell, which has not collected it.
+        unsafe { libc::kill(child.pid as i32, libc::SIGKILL) };
+    }
+    let _ = shell.kill();
+    shell.wait().unwrap();
 }

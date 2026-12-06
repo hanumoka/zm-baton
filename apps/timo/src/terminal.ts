@@ -24,6 +24,12 @@ interface Hooks {
 const SCROLLBACK_LINES = 2000;
 
 /**
+ * CAN, before a notice of the window's own: ends any sequence the shell left unfinished (a
+ * title, say), so the notice is shown and not taken into it.
+ */
+const CANCEL = '\x18';
+
+/**
  * The terminal in the window. xterm.js draws; the core holds the shell.
  *
  * Attaching reads the core's record of the output into this terminal the way a window that
@@ -166,6 +172,10 @@ export class TerminalView {
     const current = () => attempt === this.attempt;
     switch (event.type) {
       case 'attached':
+        // The terminal belongs to the record again until its `live`, also if this
+        // connection was live: keys and sizes wait.
+        this.live = false;
+        this.replaying = true;
         startRecord(this.term, event.cols, event.rows, current);
         break;
       case 'resized':
@@ -188,7 +198,7 @@ export class TerminalView {
         // wraps the notice the same way for every window.
         this.shell = 'ended';
         const code = event.code === null ? '' : ` (종료 코드 ${event.code})`;
-        this.term.write(`\r\n[셸이 끝났습니다${code}. Enter를 누르면 새 셸을 엽니다.]\r\n`);
+        this.term.write(`${CANCEL}\r\n[셸이 끝났습니다${code}. Enter를 누르면 새 셸을 엽니다.]\r\n`);
         break;
       }
       case 'disconnected':
@@ -206,7 +216,7 @@ export class TerminalView {
         if (this.shell === 'starting') {
           this.restartFailed(event.message);
         } else {
-          this.term.write(`\r\n[티모 코어: ${event.message}]\r\n`);
+          this.term.write(`${CANCEL}\r\n[티모 코어: ${event.message}]\r\n`);
         }
         break;
     }
@@ -215,6 +225,6 @@ export class TerminalView {
   /** A new shell could not be started: Enter tries again. */
   private restartFailed(message: string): void {
     this.shell = 'ended';
-    this.term.write(`\r\n[새 셸을 열지 못했습니다: ${message}. Enter를 누르면 다시 시도합니다.]\r\n`);
+    this.term.write(`${CANCEL}\r\n[새 셸을 열지 못했습니다: ${message}. Enter를 누르면 다시 시도합니다.]\r\n`);
   }
 }

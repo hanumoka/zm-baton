@@ -393,10 +393,14 @@ pub enum Ending {
     /// Something runs that the person did not agree to end: nothing was ended, and the
     /// connection is still open.
     Changed(Programs),
-    /// The core did not end within the wait. What it listed when it began to end
-    /// (`ShuttingDown`); None if it did not answer within the wait, while it may still have
-    /// been checking what runs.
-    NotEnded(Option<Programs>),
+    /// The core was not seen to end within the wait.
+    NotEnded {
+        /// What it listed when it began to end (`ShuttingDown`); None if it did not answer
+        /// within the wait, while it may still have been checking what runs.
+        listed: Option<Programs>,
+        /// The OS last could not say whether the core's process runs: it may have ended.
+        unchecked: bool,
+    },
 }
 
 fn unknown() -> Programs {
@@ -438,22 +442,29 @@ impl Core {
         process: &ProgramInfo,
     ) -> Ending {
         let mut listed = None;
+        let mut last = core_procs::Liveness::Running;
         let outcome = tokio::time::timeout(wait, async {
             if let Some(changed) = self.ask_to_end(agreed, &mut listed).await {
                 return Some(changed);
             }
             // The core closes this connection first and then exits. A process that cannot
-            // be read counts as running until the wait is over.
-            while core_procs::liveness(process) != core_procs::Liveness::Ended {
+            // be read counts as running until the wait is over, and is said to be unchecked.
+            loop {
+                last = core_procs::liveness(process);
+                if last == core_procs::Liveness::Ended {
+                    return None;
+                }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            None
         })
         .await;
         match outcome {
             Ok(Some(changed)) => Ending::Changed(changed),
             Ok(None) => Ending::Ended(listed.unwrap_or_else(unknown)),
-            Err(_) => Ending::NotEnded(listed),
+            Err(_) => Ending::NotEnded {
+                listed,
+                unchecked: last == core_procs::Liveness::Unknown,
+            },
         }
     }
 
