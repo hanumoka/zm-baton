@@ -16,11 +16,25 @@ const RESET = new Uint8Array([0x18, 0x1b, 0x63]);
 const NOTHING = new Uint8Array(0);
 
 /**
+ * Writes `data`, then runs `then` once xterm.js read it. If xterm.js refuses the write (it
+ * throws once more than 50,000,000 bytes wait in its queue), runs `then` at once: the steps of
+ * the connection go on, its end too, and the window says what it could not draw (round 19 of
+ * the PR #64 review, finding 219: the end of the connection threw, and no warning came).
+ */
+function written(term: Writable, data: Uint8Array, then: () => void): void {
+  try {
+    term.write(data, then);
+  } catch {
+    then();
+  }
+}
+
+/**
  * `attached`: reset, and take the size the record began with, if `current()` still says the
  * connection that sent it is the window's.
  */
 export function startRecord(term: Writable, cols: number, rows: number, current: () => boolean): void {
-  term.write(RESET, () => {
+  written(term, RESET, () => {
     if (current()) term.resize(cols, rows);
   });
 }
@@ -32,7 +46,7 @@ export function startRecord(term: Writable, cols: number, rows: number, current:
  * ended before xterm.js got here is not applied: the next connection's record sets its own.
  */
 export function resizeAt(term: Writable, cols: number, rows: number, current: () => boolean): void {
-  term.write(NOTHING, () => {
+  written(term, NOTHING, () => {
     if (current()) term.resize(cols, rows);
   });
 }
@@ -53,7 +67,7 @@ export function endRecord(term: Writable, current: () => boolean, done: () => vo
  * 208).
  */
 export function whenRead(term: Writable, current: () => boolean, done: () => void): void {
-  term.write(NOTHING, () => {
+  written(term, NOTHING, () => {
     if (current()) done();
   });
 }

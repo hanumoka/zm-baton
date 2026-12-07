@@ -664,10 +664,13 @@ async fn a_connection_gets_one_list_at_a_time_in_turn() {
     server.await.unwrap();
 }
 
-/// A window the terminal attached just before the end is counted before the end lets go of
-/// the clients, so the core waits for it to have the rest and close (round 18 of the PR #64
-/// review, finding 207). Before, it was counted only once `attach` returned: an end in between
-/// found no window counted, and the core went without sending it `Ended`.
+/// A window that asks to attach as the end comes is waited for, and gets the output the shell
+/// wrote after the end was taken. The terminal attaches it and stops before `attach` returns;
+/// meanwhile the end is taken, the shell writes, and the end lets go of the clients. Counted
+/// only once `attach` returned, the window was not waited for, and got 65,536 of 1,048,589
+/// bytes (round 18 of the PR #64 review, finding 207). The attach is held by a gate, not timed
+/// with sleeps (round 19, finding 223), and the output comes only once the end was taken
+/// (finding 221).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_window_attached_as_the_end_comes_is_waited_for() {
     use futures_util::{SinkExt, StreamExt};
@@ -675,8 +678,13 @@ async fn a_window_attached_as_the_end_comes_is_waited_for() {
     use tokio_util::codec::Framed;
 
     let (mut terminal, _keys, _seen) = terminal();
-    terminal.attach_pause = Duration::from_millis(500);
+    let (attached_now, is_attached) = std::sync::mpsc::channel();
+    let (go_on, go) = std::sync::mpsc::channel();
+    terminal.attach_gate = Some((attached_now, Mutex::new(go)));
     let terminal = Arc::new(terminal);
+    let shared = Arc::clone(&terminal.shared);
+    let (late, reader) = mpsc::channel();
+    let output = thread::spawn(move || read_output(&mut Later(reader), &shared, 0));
     let attached = crate::server::attached();
     let (client, core) = tokio::io::duplex(64 * 1024);
     let server = tokio::spawn(crate::server::handle(
@@ -692,12 +700,19 @@ async fn a_window_attached_as_the_end_comes_is_waited_for() {
     };
     conn.send(Frame::Control(hello)).await.unwrap();
     conn.send(Frame::Control(Control::Attach {})).await.unwrap();
-    // The terminal attached it, and `attach` has not returned yet.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::task::spawn_blocking(move || is_attached.recv())
+        .await
+        .unwrap()
+        .expect("the terminal attached the window");
 
+    // The terminal attached the window, and `attach` has not returned yet.
     let ending = Arc::clone(&terminal);
     tokio::task::spawn_blocking(move || {
-        assert!(ending.begin_end().finish());
+        let end = ending.begin_end_with(|_| Some(Vec::new()));
+        late.send(b"timo-after-end-221\r\n".to_vec()).unwrap();
+        drop(late);
+        assert!(output.join().unwrap());
+        assert!(end.finish());
         ending.close_clients();
     })
     .await
@@ -711,16 +726,28 @@ async fn a_window_attached_as_the_end_comes_is_waited_for() {
     .is_ok();
     assert!(!waited, "the end did not wait for the window");
 
-    let mut told = Vec::new();
-    while let Some(Ok(Frame::Control(control))) = conn.next().await {
-        let ended = control == Control::Ended;
-        told.push(control);
-        if ended {
-            break;
+    go_on.send(()).unwrap();
+    let (mut told, mut bytes) = (Vec::new(), Vec::new());
+    loop {
+        match conn.next().await {
+            Some(Ok(Frame::Output(output))) => bytes.extend_from_slice(&output),
+            Some(Ok(Frame::Control(control))) => {
+                let ended = control == Control::Ended;
+                told.push(control);
+                if ended {
+                    break;
+                }
+            }
+            other => panic!("ended after {told:?}: {other:?}"),
         }
     }
     assert!(told.contains(&Control::Live), "{told:?}");
-    assert_eq!(told.last(), Some(&Control::Ended), "{told:?}");
+    let after = b"timo-after-end-221";
+    assert!(
+        bytes.windows(after.len()).any(|piece| piece == after),
+        "the output after the end is missing: {:?}",
+        String::from_utf8_lossy(&bytes)
+    );
     drop(conn);
     tokio::time::timeout(Duration::from_secs(5), count.wait_for(|count| *count == 0))
         .await

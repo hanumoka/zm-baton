@@ -69,9 +69,12 @@ export const READABLE = '\x1b7\x1b[r\x1b8\x1b(B\x0f\x1b[?7h';
 /**
  * A notice of Timo's own, written in the terminal on a line of its own wherever the cursor
  * was (round 15 of the PR #64 review, finding 184), and readable whatever the program left.
+ * The line feed that starts the line comes after `READABLE`: in the scroll region a program
+ * left, it scrolled the program's last line out of the region, and it was lost (round 19,
+ * finding 217).
  */
 export function notice(text: string): string {
-  return `${CANCEL}\r\n${PLAIN}${READABLE}[${text}]\r\n`;
+  return `${CANCEL}${PLAIN}${READABLE}\r\n[${text}]\r\n`;
 }
 
 /** A message of the core, a refusal too, as a notice. */

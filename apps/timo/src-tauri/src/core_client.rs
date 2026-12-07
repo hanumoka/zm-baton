@@ -817,10 +817,12 @@ mod tests {
     /// sends it nothing more, so it never asks that core to shut down. Version 5 is the core
     /// that attaches a window while it ends its terminal (round 14 of the PR #64 review,
     /// finding 166); version 6 reads no request while it lists what runs (round 16, finding
-    /// 188); version 7 exits without waiting for the windows attached (round 17, finding 197).
+    /// 188); version 7 exits without waiting for the windows attached (round 17, finding 197);
+    /// version 8 may be a core that does not wait for a window that attaches as the end comes
+    /// (round 19, finding 215).
     #[tokio::test]
     async fn a_core_of_another_version_is_refused_and_asked_nothing() {
-        for protocol in [5, 6, 7, PROTOCOL_VERSION + 1] {
+        for protocol in [5, 6, 7, 8, PROTOCOL_VERSION + 1] {
             refused_and_asked_nothing(protocol).await;
         }
     }

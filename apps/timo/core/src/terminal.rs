@@ -102,9 +102,14 @@ pub struct Terminal {
     /// How many lists `running_programs` began, in tests.
     #[cfg(test)]
     lists_made: std::sync::atomic::AtomicUsize,
-    /// How long `attach` waits once it attached, before it returns: a slow attach, in tests.
+    /// In tests, where `attach` stops once it attached the client, before it returns: it says
+    /// so on the sender and goes on once the receiver gets a message (round 19 of the PR #64
+    /// review, finding 223: the test of finding 207 timed this with sleeps).
     #[cfg(test)]
-    attach_pause: std::time::Duration,
+    attach_gate: Option<(
+        std::sync::mpsc::Sender<()>,
+        Mutex<std::sync::mpsc::Receiver<()>>,
+    )>,
 }
 
 struct Inner {
@@ -396,7 +401,7 @@ impl Terminal {
             #[cfg(test)]
             lists_made: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
-            attach_pause: std::time::Duration::ZERO,
+            attach_gate: None,
         })
     }
 
@@ -420,7 +425,10 @@ impl Terminal {
             }
         };
         #[cfg(test)]
-        std::thread::sleep(self.attach_pause);
+        if let Some((attached, go)) = &self.attach_gate {
+            let _ = attached.send(());
+            let _ = lock(go).recv();
+        }
         Some(attachment)
     }
 

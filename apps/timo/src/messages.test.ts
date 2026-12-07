@@ -43,7 +43,7 @@ function write(term: Terminal, data: string): Promise<void> {
 describe('notice', () => {
   it('starts and ends a line of its own, wherever the cursor was', () => {
     expect(coreNotice('끝내는 중')).toBe(
-      `${CANCEL}\r\n${PLAIN}${READABLE}[티모 코어: 끝내는 중]\r\n`,
+      `${CANCEL}${PLAIN}${READABLE}\r\n[티모 코어: 끝내는 중]\r\n`,
     );
   });
 
@@ -80,5 +80,17 @@ describe('notice', () => {
     const buffer = term.buffer.active;
     const shown = [0, 1, 2, 3, 4, 5].map((y) => buffer.getLine(y)!.translateToString(true));
     expect(shown.join('')).toContain('[Enter ok]');
+  });
+
+  it("keeps the program's last line in the scroll region it left (round 19, finding 217)", async () => {
+    const term = new Terminal({ cols: 20, rows: 6, allowProposedApi: true });
+    // Lines 3 and 4 scroll; the last output on line 3, the cursor on line 4.
+    await write(term, '\x1b[3;4r\x1b[3;1HLAST-217\x1b[4;1H');
+    await write(term, notice('Enter ok'));
+    const buffer = term.buffer.active;
+    const all = [];
+    for (let y = 0; y < buffer.length; y++) all.push(buffer.getLine(y)!.translateToString(true));
+    expect(all).toContain('LAST-217');
+    expect(all.join('')).toContain('[Enter ok]');
   });
 });

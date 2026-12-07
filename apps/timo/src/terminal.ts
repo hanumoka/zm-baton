@@ -16,7 +16,6 @@ import {
   type CoreEvent,
   DROPPED,
   type Message,
-  coreNotice,
   disconnectedText,
   notice,
   readMessage,
@@ -91,6 +90,18 @@ export class TerminalView {
   private pumping = false;
   /** xterm.js refused output of this connection: the screen does not show all it got. */
   private dropped = false;
+  /**
+   * The connection ended, and what it wrote before is still being read: keys and sizes are
+   * not sent (round 19 of the PR #64 review, finding 220).
+   */
+  private closed = false;
+  /**
+   * A record was shown. From then on the window does not size the terminal itself while no
+   * connection is live: xterm.js drops the lines below the cursor when the terminal gets
+   * fewer rows, and the last screen of a connection that ended was lost that way (round 19,
+   * finding 216). The next record sets its own size.
+   */
+  private shown = false;
 
   /**
    * `host` is where the terminal is drawn; with none (in tests) it is not drawn, and `term`
@@ -138,6 +149,7 @@ export class TerminalView {
     this.shell = 'running';
     this.refused = null;
     this.dropped = false;
+    this.closed = false;
 
     const channel = new Channel<ArrayBuffer>();
     channel.onmessage = (message) => {
@@ -199,12 +211,21 @@ export class TerminalView {
       this.ahead -= bytes.length;
       if (!this.dropped) {
         this.dropped = true;
-        try {
-          this.term.write(notice(`티모: ${DROPPED}`));
-        } catch {
-          // Said again when the connection ends.
-        }
+        this.say(`티모: ${DROPPED}`);
       }
+    }
+  }
+
+  /**
+   * Writes a notice. One xterm.js refuses is missing from the screen, which is said at the
+   * end of the connection, in the warning over the window (round 19 of the PR #64 review,
+   * finding 219).
+   */
+  private say(text: string): void {
+    try {
+      this.term.write(notice(text));
+    } catch {
+      this.dropped = true;
     }
   }
 
@@ -214,9 +235,9 @@ export class TerminalView {
    * connection, sizes the terminal at once.
    */
   private fitToWindow(): void {
-    if (this.replaying) return;
+    if (this.replaying || this.closed) return;
     if (!this.live) {
-      this.fit.fit();
+      if (!this.shown) this.fit.fit();
       return;
     }
     const size = this.fit.proposeDimensions();
@@ -230,7 +251,7 @@ export class TerminalView {
   }
 
   private input(data: string, toBytes: (data: string) => number[]): void {
-    if (!this.live) return;
+    if (!this.live || this.closed) return;
     switch (inputAction(this.shell, data)) {
       case 'send':
         void invoke('send_input', { data: toBytes(data) }).catch(() => {});
@@ -261,6 +282,7 @@ export class TerminalView {
         this.live = false;
         this.replaying = true;
         this.shell = 'running';
+        this.shown = true;
         startRecord(this.term, event.cols, event.rows, current);
         break;
       case 'resized':
@@ -285,19 +307,20 @@ export class TerminalView {
         // wraps the notice the same way for every window.
         this.shell = 'ended';
         const code = event.code === null ? '' : ` (종료 코드 ${event.code})`;
-        this.term.write(notice(`셸이 끝났습니다${code}. Enter를 누르면 새 셸을 엽니다.`));
+        this.say(`셸이 끝났습니다${code}. Enter를 누르면 새 셸을 엽니다.`);
         break;
       }
       case 'disconnected':
         // Once xterm.js read what this connection wrote before it, so a size change or a
         // notice that came before still takes place (round 18 of the PR #64 review, finding
         // 208: the connection ended at once, and the last size change was skipped). Unless
-        // another attach began meanwhile.
+        // another attach began meanwhile. Keys and sizes stop at once (finding 220). The
+        // terminal keeps its size (`shown`, finding 216).
+        this.closed = true;
         whenRead(this.term, current, () => {
           this.attempt++;
           this.live = false;
           this.replaying = false;
-          this.fitToWindow();
           this.hooks.onProblem(disconnectedText(this.refused, this.dropped));
         });
         break;
@@ -307,7 +330,7 @@ export class TerminalView {
       case 'refused':
         // Said in the terminal, and kept for the warning if the connection then closes.
         this.refused = event.message;
-        this.term.write(coreNotice(event.message));
+        this.say(`티모 코어: ${event.message}`);
         break;
       case 'let_go':
       // The window let go of the terminal to end it (round 16 of the PR #64 review, finding
@@ -315,13 +338,13 @@ export class TerminalView {
       // finding 197): the connection closes next.
       case 'ended':
         this.refused = event.message;
-        this.term.write(notice(`티모: ${event.message}${this.dropped ? ` ${DROPPED}` : ''}`));
+        this.say(`티모: ${event.message}${this.dropped ? ` ${DROPPED}` : ''}`);
         break;
       case 'core_error':
         if (this.shell === 'starting') {
           this.restartFailed(event.message);
         } else {
-          this.term.write(coreNotice(event.message));
+          this.say(`티모 코어: ${event.message}`);
         }
         break;
     }
@@ -330,6 +353,6 @@ export class TerminalView {
   /** A new shell could not be started: Enter tries again. */
   private restartFailed(message: string): void {
     this.shell = 'ended';
-    this.term.write(notice(`새 셸을 열지 못했습니다: ${message}. Enter를 누르면 다시 시도합니다.`));
+    this.say(`새 셸을 열지 못했습니다: ${message}. Enter를 누르면 다시 시도합니다.`);
   }
 }

@@ -631,10 +631,12 @@ async fn started_outside_the_console() {
 /// all of the output (`Ended`) and exits only once it closed its connection (round 17 of the
 /// PR #64 review, finding 197: such a window got 73,728 of 1,048,589 bytes in the half second
 /// the core gave its connections). Both windows are live before the output starts, so from
-/// the start marker on they get the same frames: the slow window's bytes are compared with the
-/// fast window's, through the end and what the shell wrote after the end was asked for, and
-/// the fast window is let go of first, so the core waits for the slow one alone (round 18,
-/// finding 214).
+/// the start marker on they get the same output: the slow window's bytes are compared with the
+/// fast window's, through the end, with what the shell wrote until its console closed. The
+/// fast window is let go of first, so the core waits for the slow one alone (round 18, finding
+/// 214). Whether a piece of that output was written after the core took the end, this test
+/// does not tell: the test of the terminal `a_window_attached_as_the_end_comes_is_waited_for`
+/// writes output only once the end was taken (round 19, finding 221).
 #[test]
 fn a_window_attached_at_the_end_gets_all_of_the_last_output_however_slowly_it_reads() {
     within_two_minutes(a_slow_window_gets_the_last_output());

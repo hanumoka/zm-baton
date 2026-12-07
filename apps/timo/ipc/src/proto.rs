@@ -59,7 +59,14 @@ use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 /// also when it is a new window process that does not know of the request (round 17,
 /// finding 197). A version 7 window does not close its connection on `Ended`: the core would
 /// wait for it until that window went.
-pub const PROTOCOL_VERSION: u32 = 8;
+///
+/// 9: the core counts a window it waits for from its request to attach. The version 8 core of
+/// `fcbe18f` counted it once attached: an end taken in between did not wait for it, and it got
+/// 65,536 of 1,048,589 bytes (round 18, finding 207). The version 8 core of `e0f5439` counts
+/// it from the request; the number does not tell the two apart, so a window of this build
+/// refuses both (round 19, finding 215). A version 8 window is refused too: the window of
+/// `fcbe18f` skipped the last size change when its connection ended (round 18, finding 208).
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// The message of the `Error` a core answers `Attach` with once it accepted a request to end
 /// its terminal: the window would only see the terminal end, so it is told why instead and
