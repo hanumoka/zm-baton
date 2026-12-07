@@ -12,9 +12,12 @@
  * xterm.js's right click puts the output selected in the box, to copy it from the menu: while
  * xterm.js still has a syllable to read from the box, it read that output as the syllable and
  * sent it to the shell (round 26, finding 281). The page holds the click back until xterm.js
- * read the box (`afterRead`).
+ * read the box (`afterRead`). xterm.js also reads the box in a task of its own after a key the
+ * input method has (key code 229) while none is composed, before a syllable begins: what a right
+ * click put in the box then went to the shell too (round 27, finding 292). Such a key counts as
+ * a task to wait for (`keyed`).
  *
- * The page calls `start` and `end` from listeners on the box added after xterm.js's own,
+ * The page calls `start`, `end` and `keyed` from listeners on the box added after xterm.js's own,
  * `sent` with all that xterm.js sends, and `emptying` and `afterRead` from listeners that come
  * before xterm.js's own (`TerminalView`).
  */
@@ -61,8 +64,19 @@ export class Composed {
     }, 0);
   }
 
+  /** A key the input method has (key code 229) came to the box: xterm.js, if no syllable is
+   *  composed, reads the box in a task it asked for just before, as its own listener came first. */
+  keyed(): void {
+    this.tasks += 1;
+    // After xterm.js's task, asked for first.
+    setTimeout(() => {
+      this.tasks -= 1;
+      this.goOn();
+    }, 0);
+  }
+
   /** Whether xterm.js may still read a syllable from the box: one is composed, or one was given
-   *  up and xterm.js's task has yet to read it. */
+   *  up or a key the input method has came, and xterm.js's task has yet to read the box. */
   get busy(): boolean {
     return this.composing || this.tasks > 0;
   }

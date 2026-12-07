@@ -319,8 +319,22 @@ impl Source for Arc<Output> {
     }
 }
 
+/// The console's pipe as a size takes what is left in it (`catch_up`): `Output::take`. Tests
+/// stand in a pipe that fails or never runs dry.
+pub(super) trait Left: Send + Sync {
+    /// As `Source::take`.
+    fn take_left(&self, buf: &mut [u8]) -> io::Result<Option<usize>>;
+}
+
+impl Left for Output {
+    fn take_left(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        Output::take(self, buf)
+    }
+}
+
 /// Reads taken onto the screen at most, before a size is judged (`catch_up`): the programs are
-/// held still then, and the console writes only what they wrote before.
+/// held still then, and the console writes only what they wrote before. A pipe that still has
+/// output after them is taken as not read to its end.
 const CATCH_UP_READS: usize = 256;
 
 /// How long fewer rows or columns wait, once the programs are held still, for the console to
@@ -377,24 +391,30 @@ fn read_output(source: &mut dyn Source, shared: &Mutex<Inner>, generation: u64) 
 /// takes output only under the terminal's lock too (`read_output`): once this returns, the
 /// screen has all the console wrote. An error stops it; the output thread meets that too, and
 /// tells it.
-fn catch_up(inner: &mut Inner) {
+/// Returns whether the pipe was read to its end: it had nothing more, or the console closed
+/// it. A read that failed, or output still there after `CATCH_UP_READS` reads, is not
+/// (round 27 of the PR #64 review, finding 291). Output that a read failed to take is left to
+/// the output thread, which tells a failure of its own.
+fn catch_up(inner: &mut Inner) -> bool {
     let Some(output) = inner
         .session
         .as_ref()
         .and_then(|session| session.output.clone())
     else {
-        return;
+        return true;
     };
     let mut buf = vec![0u8; 64 * 1024];
     for _ in 0..CATCH_UP_READS {
-        match Output::take(&output, &mut buf) {
-            Ok(Some(n)) if n > 0 => {
+        match output.take_left(&mut buf) {
+            Ok(Some(0) | None) => return true,
+            Ok(Some(n)) => {
                 let replies = inner.output(&buf[..n]);
                 inner.reply(replies);
             }
-            _ => return,
+            Err(_) => return false,
         }
     }
+    false
 }
 
 /// The wait thread, once the wait for the shell returned (see the module comment).
@@ -567,7 +587,8 @@ impl Terminal {
     /// columns that would cut text are kept back. Judged first on all the console wrote by now
     /// (`catch_up`), so keys stop nothing while what was asked for would cut text; then again
     /// on all it wrote until the programs were held still, and, for fewer rows or columns, a
-    /// moment after (`SETTLE`).
+    /// moment after (`SETTLE`). Fewer rows or columns go only if every program was held still
+    /// and the pipe was read to its end.
     fn hand_over(&self, inner: &mut Inner) -> io::Result<()> {
         let Some((rows, cols)) = inner.wanted else {
             return Ok(());
@@ -582,12 +603,20 @@ impl Terminal {
             return Ok(());
         }
         let mut still = process.hold_still(&self.job);
-        // Only fewer rows or columns can cut text.
-        if fits.0 < inner.rows || fits.1 < inner.cols {
+        // Only fewer rows or columns can cut text; they go only on a screen with all the console
+        // wrote. A program that was not held still may write after the screen was judged
+        // (round 27, finding 290), and a pipe not read to its end keeps output from it
+        // (finding 291): then the rows and columns stay at least as they are.
+        let all_held = still.refused.is_empty();
+        if all_held && (fits.0 < inner.rows || fits.1 < inner.cols) {
             std::thread::sleep(SETTLE);
         }
-        catch_up(inner);
-        let (rows, cols) = inner.screens.fitting(rows, cols);
+        let read = catch_up(inner);
+        let (mut rows, mut cols) = inner.screens.fitting(rows, cols);
+        if !(all_held && read) {
+            rows = rows.max(inner.rows);
+            cols = cols.max(inner.cols);
+        }
         let resized = if (rows, cols) != (inner.rows, inner.cols) && !still.ended {
             inner
                 .session

@@ -84,10 +84,16 @@ impl<CB: vt100::Callbacks> Screens<CB> {
     ///   finding 267); on the alternate screen, which keeps no lines above it, a line with text
     ///   at row `rows` or further down, and the top lines if the cursor is there (round 26,
     ///   finding 279);
-    /// - fewer columns cut, on either screen, text at column `cols` or further right, and a
-    ///   line that goes on in the next one: the console wraps such lines again, and takes the
-    ///   lines that no longer fit from the top, where xterm.js keeps them (round 26, finding
-    ///   277).
+    /// - fewer columns cut, on either screen, text at column `cols` or further right, a line
+    ///   that goes on in the next one, and the cursor at column `cols` or further right, also
+    ///   on a line with no text: the console wraps such lines again, and takes the lines that no
+    ///   longer fit from the top, where xterm.js keeps them (round 26, finding 277; round 27,
+    ///   finding 288).
+    ///
+    /// Text is all but a space (U+0020) or a cell with nothing written: the console wraps a line
+    /// again for any other character, also for a no-break space (U+00A0) or an ideographic one
+    /// (U+3000); a space with a background color does not make it wrap (round 27, finding
+    /// 289).
     ///
     /// A program that draws its screen again at a new size would do without what is kept back
     /// here, but a program that ended does not draw again.
@@ -141,12 +147,13 @@ impl<CB: vt100::Callbacks> Screens<CB> {
     }
 }
 
-/// Whether `row` of `screen` has text at column `from` or further right; the second half of a
-/// wide character counts, as its first half does not fit before `from`.
+/// Whether `row` of `screen` has text at column `from` or further right (`fitting`); the
+/// second half of a wide character counts, as its first half does not fit before `from`.
 fn has_text(screen: &vt100::Screen, row: u16, from: u16) -> bool {
     (from..screen.size().1.get()).any(|col| {
         screen.cell(row, col).is_some_and(|cell| {
-            cell.is_wide_continuation() || cell.contents().chars().any(|c| !c.is_whitespace())
+            let text = cell.contents();
+            cell.is_wide_continuation() || !(text.is_empty() || text == " ")
         })
     })
 }
@@ -163,9 +170,12 @@ fn cuts_rows(screen: &vt100::Screen, rows: u16) -> bool {
         || (rows..screen.size().0.get()).any(|row| has_text(screen, row, 0))
 }
 
-/// Text at column `cols` or further right, or a line that goes on in the next one.
+/// Text at column `cols` or further right, a line that goes on in the next one, or the cursor
+/// at column `cols` or further right.
 fn cuts_columns(screen: &vt100::Screen, cols: u16) -> bool {
-    (0..screen.size().0.get()).any(|row| screen.row_wrapped(row) || has_text(screen, row, cols))
+    screen.cursor_position().1 >= cols
+        || (0..screen.size().0.get())
+            .any(|row| screen.row_wrapped(row) || has_text(screen, row, cols))
 }
 
 /// A reset, the scrollback and the screen with its cursor.

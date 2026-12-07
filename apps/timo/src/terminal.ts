@@ -188,6 +188,9 @@ export class TerminalView {
       this.composed = composed;
       box.addEventListener('compositionstart', () => composed.start());
       box.addEventListener('compositionend', () => composed.end());
+      box.addEventListener('keydown', (event) => {
+        if (event.keyCode === 229) composed.keyed();
+      });
       const left = (event: Event) => {
         if (event.target === box) composed.emptying();
       };
@@ -216,13 +219,16 @@ export class TerminalView {
       // syllable (round 26, finding 281). The browser's menu still opens at once; what it copies
       // is put in the box when the click comes to xterm.js, before anyone can choose Copy.
       // xterm.js clears its selection as it sends the syllable: the box then gets what was
-      // selected at the click.
+      // selected at the click. The click goes no further if the keyboard left the box
+      // meanwhile, as xterm.js would take it back (round 27, finding 293), or if another screen
+      // came, which that selection was not on (finding 295).
       const again = new WeakSet<Event>();
       const rightClick = (event: Event) => {
         if (again.has(event) || !(event instanceof MouseEvent) || !composed.busy) return;
         event.stopPropagation();
         const target = event.target;
         const chosen = this.term.getSelection();
+        const [attempt, screen] = [this.attempt, this.screen];
         const init: MouseEventInit = {
           bubbles: true,
           cancelable: true,
@@ -234,6 +240,14 @@ export class TerminalView {
           screenY: event.screenY,
         };
         composed.afterRead(() => {
+          if (
+            attempt !== this.attempt ||
+            screen !== this.screen ||
+            box.ownerDocument.activeElement !== box ||
+            !(target instanceof Node && target.isConnected)
+          ) {
+            return;
+          }
           const later = new MouseEvent('contextmenu', init);
           again.add(later);
           target?.dispatchEvent(later);

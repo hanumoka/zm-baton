@@ -267,11 +267,12 @@ fn still_left() {
     std::process::exit(if matches!(ended, Ok(true)) { 0 } else { 9 });
 }
 
-/// What cannot be stopped while the console changes size is told once, and the size is handed
-/// over all the same (round 24 of the PR #64 review, finding 266): a handle on the shell that
-/// may not stop it.
+/// What cannot be stopped while the console changes size is told once (round 24 of the PR #64
+/// review, finding 266): a handle on the shell that may not stop it. Fewer rows or columns are
+/// not handed over then, as that program may write what they would cut after the screen was
+/// judged (round 27, finding 290); more are.
 #[test]
-fn a_shell_that_cannot_be_stopped_is_told_once_and_the_size_changes() {
+fn a_shell_that_cannot_be_stopped_is_told_once_and_only_more_rows_and_columns_go() {
     let mut shell = std::process::Command::new("cmd.exe")
         .args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"])
         .spawn()
@@ -283,6 +284,8 @@ fn a_shell_that_cannot_be_stopped_is_told_once_and_the_size_changes() {
     });
     terminal.resize(10, 59).unwrap();
     terminal.resize(11, 60).unwrap();
+    assert!(lock(&seen.sizes).is_empty());
+    terminal.resize(30, 100).unwrap();
     let events = events(&mut live);
     let told: Vec<_> = events
         .iter()
@@ -297,7 +300,7 @@ fn a_shell_that_cannot_be_stopped_is_told_once_and_the_size_changes() {
         "{}",
         told[0]
     );
-    assert_eq!(*lock(&seen.sizes), [(10, 59), (11, 60)]);
+    assert_eq!(*lock(&seen.sizes), [(30, 100)]);
     let _ = shell.kill();
     shell.wait().unwrap();
 }

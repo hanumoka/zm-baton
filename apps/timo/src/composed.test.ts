@@ -149,6 +149,30 @@ describe('a syllable the input method gave up (round 24, findings 260 and 261)',
     expect(clicked).toHaveBeenCalledOnce();
   });
 
+  it('holds a right click back after a key the input method has (round 27, finding 292)', () => {
+    const { box, shell, composed } = setUp();
+    /** As xterm.js does with a key of code 229 and no syllable composed: in a task, sends what
+     *  the box got since the key. */
+    const key = () => {
+      const before = box.value;
+      setTimeout(() => {
+        const added = box.value.replace(before, '');
+        if (added.length > 0) shell.push(added);
+      }, 0);
+      composed.keyed();
+    };
+    const rightClick = () => {
+      box.value = 'ABCD';
+    };
+    key();
+    expect(composed.busy).toBe(true);
+    expect(composed.afterRead(rightClick)).toBe(true);
+    vi.runAllTimers();
+    expect(shell).toEqual([]);
+    expect(box.value).toBe('ABCD');
+    expect(composed.busy).toBe(false);
+  });
+
   it('sends nothing while nothing was given up', () => {
     const { box, shell, composed, blur } = setUp();
     box.value = 'abc';

@@ -1,9 +1,10 @@
-//! Tests of a size kept back where it would cut text (round 26 of the PR #64 review): fewer
-//! columns than a line needs, fewer rows than the alternate screen needs, and a size judged on
-//! output still in the console's pipe.
+//! Tests of a size kept back where it would cut text (rounds 26 and 27 of the PR #64 review):
+//! fewer columns than a line or the cursor needs, fewer rows than the alternate screen needs, and
+//! a size judged on output still in the console's pipe, or not read to its end.
 
 use std::fs::File;
 use std::io::Write;
+use std::sync::atomic::AtomicUsize;
 
 use super::*;
 
@@ -108,4 +109,74 @@ fn a_size_is_judged_on_what_is_still_in_the_consoles_pipe() {
     console.write_all(b"\x1b[20;1H\x1b[2K\x1b[5;1H").unwrap();
     terminal.resize(14, 60).unwrap();
     assert_eq!(*lock(&seen.sizes), [(24, 60), (14, 60)]);
+}
+
+/// The cursor counts as text for the columns, also on a line with nothing else: the console wraps
+/// its line again (round 27, finding 288). So do characters other than a space, such as a
+/// no-break or an ideographic space (finding 289); spaces with a background color do not.
+#[test]
+fn the_cursor_and_spaces_other_than_a_space_keep_the_columns() {
+    let (terminal, keys, seen) = terminal();
+    let draw = |bytes: &[u8]| lock(&terminal.shared).screens.process(bytes);
+    // 24×80: text on rows 1 and 24, the cursor on row 24 in column 78, nothing else there.
+    draw(b"\x1b[1;1Htimo-first\x1b[24;1Htimo-last\x1b[24;78H");
+    terminal.resize(24, 54).unwrap();
+    // The cursor in column 54 does not fit 53 columns; it fits 54.
+    draw(b"\x1b[24;54H");
+    terminal.resize(24, 53).unwrap();
+    assert!(lock(&seen.sizes).is_empty());
+    terminal.resize(24, 54).unwrap();
+    assert_eq!(*lock(&seen.sizes), [(24, 54)]);
+    // 24×54 now. A no-break space, then an ideographic one, in column 41; the cursor on row 5.
+    draw("\x1b[24;41H\u{a0}\x1b[5;1H".as_bytes());
+    terminal.resize(24, 40).unwrap();
+    draw("\x1b[24;41H\u{3000}\x1b[5;1H".as_bytes());
+    terminal.resize(24, 40).unwrap();
+    assert_eq!(*lock(&seen.sizes), [(24, 54)]);
+    // Spaces with a background color over row 24: the columns go at the next keys.
+    draw(b"\x1b[24;1H\x1b[44m\x1b[2K");
+    draw(&[b' '; 53]);
+    draw(b"\x1b[m\x1b[5;1H");
+    terminal.input(b"k");
+    assert_eq!(keys.try_iter().count(), 1);
+    assert_eq!(*lock(&seen.sizes), [(24, 54), (24, 40)]);
+}
+
+/// The pipe stood in for while a size takes what is left in it: one that fails, and one that
+/// never runs dry, each read moving the cursor to row 5.
+struct Pipe {
+    fails: bool,
+    reads: AtomicUsize,
+}
+
+impl Left for Pipe {
+    fn take_left(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.fails {
+            return Err(io::Error::other("timo-test: the pipe failed"));
+        }
+        let step = b"\x1b[5;1H";
+        buf[..step.len()].copy_from_slice(step);
+        Ok(Some(step.len()))
+    }
+}
+
+/// Fewer rows or columns are not handed over unless the console's pipe was read to its end: a
+/// read that failed, or output still there after the reads a size takes, keeps them back (round
+/// 27, finding 291). More rows and columns go.
+#[test]
+fn a_pipe_not_read_to_its_end_keeps_fewer_rows_and_columns_back() {
+    for fails in [true, false] {
+        let (terminal, _keys, seen) = terminal();
+        let pipe = Arc::new(Pipe {
+            fails,
+            reads: AtomicUsize::new(0),
+        });
+        lock(&terminal.shared).session.as_mut().unwrap().output = Some(pipe.clone());
+        terminal.resize(14, 60).unwrap();
+        assert!(lock(&seen.sizes).is_empty(), "fails: {fails}");
+        assert!(pipe.reads.load(Ordering::SeqCst) >= 2, "fails: {fails}");
+        terminal.resize(30, 100).unwrap();
+        assert_eq!(*lock(&seen.sizes), [(30, 100)], "fails: {fails}");
+    }
 }

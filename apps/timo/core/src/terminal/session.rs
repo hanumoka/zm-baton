@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use timo_ipc::{ProgramInfo, Programs};
 
-use super::{Inner, Source, lock, read_output, shell_ended};
+use super::{Inner, Left, Source, lock, read_output, shell_ended};
 use crate::conpty::{self, Child, Command, Opened, PseudoConsole, Release};
 use crate::pipe::Output;
 use crate::procs::{self, Found, Job, Liveness};
@@ -46,7 +46,7 @@ pub(super) struct Session {
     pub(super) drained: Arc<Drained>,
     /// The pipe the console writes to, which a size takes what is left in from first
     /// (`terminal::catch_up`). None in tests whose session has no console.
-    pub(super) output: Option<Arc<Output>>,
+    pub(super) output: Option<Arc<dyn Left>>,
 }
 
 /// What `Process::hold_still` stopped, and what it found. Dropping it lets all of it go on.
