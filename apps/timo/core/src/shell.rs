@@ -3,9 +3,9 @@
 
 use std::path::PathBuf;
 
-use portable_pty::CommandBuilder;
+use crate::conpty::Command;
 
-pub fn default_command() -> CommandBuilder {
+pub fn default_command() -> Command {
     let mut cmd = platform_command();
     if let Some(home) = home_dir() {
         cmd.cwd(home);
@@ -13,9 +13,9 @@ pub fn default_command() -> CommandBuilder {
     cmd
 }
 
-fn platform_command() -> CommandBuilder {
+fn platform_command() -> Command {
     let program = find_pwsh().unwrap_or_else(|| PathBuf::from("powershell.exe"));
-    let mut cmd = CommandBuilder::new(program);
+    let mut cmd = Command::new(program);
     cmd.arg("-NoLogo");
     cmd
 }

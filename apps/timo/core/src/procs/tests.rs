@@ -118,26 +118,18 @@ fn the_toolhelp_list_has_this_process_and_its_children() {
 }
 
 #[test]
-fn what_runs_under_the_shell_is_a_descendant_and_a_console_member_only_is_not() {
-    let root = program(10, 100);
-    let children = listed(&[(10, &[11]), (11, &[12])]);
-    let table = |pid| match pid {
-        11 => running(10, 150),
-        12 => running(11, 160),
-        _ => Read::Ended,
-    };
-    let found = tree(&root, children, table).unwrap();
-    assert!(found.iter().all(|f| f.descendant), "{found:?}");
-    // The console lists the shell itself, one already found, and two only it knows of. Those
-    // two are shown with the identity read through the console's handle, never read again
-    // by pid, and are not descendants.
+fn what_was_started_in_the_terminal_is_a_descendant_and_a_console_member_only_is_not() {
+    // The job has the shell and two programs. The console lists the shell, one of those, and
+    // two only it knows of: those two are shown with the identity read through the console's
+    // handle, and are not descendants. The shell is in neither list.
+    let started = vec![program(10, 100), program(11, 150), program(12, 160)];
     let members = vec![
         program(10, 100),
         program(12, 160),
         program(20, 170),
         program(21, 30),
     ];
-    let all = with_members(found, &root, members);
+    let all = combine(started, members, Some(10));
     let marks: Vec<(u32, u64, bool)> = all
         .iter()
         .map(|f| (f.program.pid, f.program.start_time, f.descendant))

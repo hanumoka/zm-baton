@@ -1,6 +1,6 @@
-//! Tests of the terminal with stand-ins for the PTY, the reads, the shell's process and end.
-//! The pids of stand-in programs are odd: Windows gives only multiples of four, so no real
-//! process has them.
+//! Tests of the terminal with stand-ins for the console, the reads, the shell's process and
+//! end. The pids of stand-in programs are odd: Windows gives only multiples of four, so no
+//! real process has them.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,7 +8,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use super::session::{ShellChild, start_with_spawner};
+use timo_ipc::ProgramInfo;
+
+use super::session::{Process, start_with_spawner};
 use super::*;
 use crate::restore::Step;
 
@@ -68,10 +70,6 @@ impl session::Pty for FakePty {
         lock(&self.0.sizes).push((rows, cols));
         Ok(())
     }
-
-    fn spawn(&self, _command: CommandBuilder) -> io::Result<ShellChild> {
-        Err(io::Error::other("no console here"))
-    }
 }
 
 impl Drop for FakePty {
@@ -80,34 +78,38 @@ impl Drop for FakePty {
     }
 }
 
-/// A session with no process, whose output was all read: what goes to its shell comes out of
-/// the receiver.
-fn session(seen: &PtySeen) -> (Session, mpsc::Receiver<Vec<u8>>) {
+/// A session with no process, whose output ends when `drained` is set: what goes to its shell
+/// comes out of the receiver.
+fn session_with(seen: &PtySeen, drained: Arc<Drained>) -> (Session, mpsc::Receiver<Vec<u8>>) {
     let (input, keys) = mpsc::channel();
-    let drained = Arc::new(Drained::default());
-    drained.set();
     let session = Session {
         pty: Box::new(FakePty(seen.clone())),
         input,
         process: Process::none(),
-        shell: None,
         drained,
     };
     (session, keys)
 }
 
-/// A terminal with a session of no process, whose restarts fail.
-fn terminal() -> (Terminal, mpsc::Receiver<Vec<u8>>, PtySeen) {
+/// A terminal with a session of no process, whose restarts fail; an empty job of its own.
+fn terminal_with(drained: Arc<Drained>) -> (Terminal, mpsc::Receiver<Vec<u8>>, PtySeen) {
     let seen = PtySeen::default();
-    let (session, keys) = session(&seen);
+    let (session, keys) = session_with(&seen, drained);
     let mut inner = Inner::new(24, 80);
     inner.session = Some(session);
     let terminal = Terminal {
         shared: Arc::new(Mutex::new(inner)),
-        command: Arc::new(|| CommandBuilder::new("timo-test-no-such-shell")),
-        counter: None,
+        command: Arc::new(|| Command::new("timo-test-no-such-shell")),
+        job: Arc::new(Job::new().unwrap()),
     };
     (terminal, keys, seen)
+}
+
+/// `terminal_with` a session whose output was all read.
+fn terminal() -> (Terminal, mpsc::Receiver<Vec<u8>>, PtySeen) {
+    let drained = Arc::new(Drained::default());
+    drained.set();
+    terminal_with(drained)
 }
 
 /// A terminal whose shell ended with code 0 and all its output.
@@ -233,36 +235,47 @@ fn a_character_cut_by_the_end_of_the_output_goes_on_once() {
     );
 }
 
+/// Starts the output thread of a stand-in session: it reads what `late` sends, and sets
+/// `drained` once `late` is gone.
+fn output_thread(
+    shared: &Arc<Mutex<Inner>>,
+    drained: &Arc<Drained>,
+) -> (mpsc::Sender<Vec<u8>>, thread::JoinHandle<()>) {
+    let (late, reader) = mpsc::channel();
+    let (shared, drained) = (Arc::clone(shared), Arc::clone(drained));
+    let output = thread::spawn(move || {
+        if read_output(&mut Later(reader), &shared, 0) {
+            drained.set();
+        } else {
+            drained.set_failed();
+        }
+    });
+    (late, output)
+}
+
 #[test]
 fn the_end_comes_after_the_last_output_however_late_it_is() {
-    let (terminal, _keys, _) = terminal();
+    let drained = Arc::new(Drained::default());
+    let (terminal, _keys, seen) = terminal_with(Arc::clone(&drained));
     let mut live = terminal.attach().events;
     let shared = Arc::clone(&terminal.shared);
-    let drained = Arc::new(Drained::default());
-    let (late, reader) = mpsc::channel();
-    let output = {
-        let (shared, drained) = (Arc::clone(&shared), Arc::clone(&drained));
-        thread::spawn(move || {
-            read_output(&mut Later(reader), &shared, 0);
-            drained.set();
-        })
-    };
+    let (late, output) = output_thread(&shared, &drained);
     late.send(b"first\r\n".to_vec()).unwrap();
     let wait = {
         let (shared, drained) = (Arc::clone(&shared), Arc::clone(&drained));
-        thread::spawn(move || shell_ended(&shared, 0, Ok(Some(7)), &drained, || Some(0)))
+        thread::spawn(move || shell_ended(&shared, 0, Ok(Some(7)), &drained))
     };
-    // The shell has ended, but the terminal still has output to give: no end yet, no new
-    // shell, and what runs is not known.
-    thread::sleep(Duration::from_millis(1500));
+    // The shell has ended, but its console still gives output: no end yet, no new shell, and
+    // the console is kept.
+    assert!(eventually(|| lock(&shared).left));
+    thread::sleep(Duration::from_millis(300));
     {
         let inner = lock(&shared);
-        // The console was closed, since nothing the shell left is attached to it.
-        assert!(inner.session.is_none());
+        assert!(inner.session.is_some());
         assert!(inner.ended.is_none());
         assert!(inner.may_restart().is_err());
-        assert!(matches!(inner.root(), Root::Unknown));
     }
+    assert!(!seen.closed.load(Ordering::SeqCst));
     assert!(
         !events(&mut live)
             .iter()
@@ -283,26 +296,24 @@ fn the_end_comes_after_the_last_output_however_late_it_is() {
     let later = terminal.attach();
     assert_eq!(recorded(&later.record), b"first\r\nlast\r\n");
     assert_eq!(later.record.steps.last(), Some(&Step::Exited(Some(7))));
+    assert!(
+        seen.closed.load(Ordering::SeqCst),
+        "its handle is let go of"
+    );
     assert!(lock(&shared).may_restart().unwrap());
 }
 
 #[test]
 fn what_the_shell_left_keeps_the_terminal_its_keys_and_its_size() {
-    let (terminal, keys, seen) = terminal();
-    let shared = Arc::clone(&terminal.shared);
     let drained = Arc::new(Drained::default());
-    let gone = Arc::new(AtomicBool::new(false));
+    let (terminal, keys, seen) = terminal_with(Arc::clone(&drained));
+    let shared = Arc::clone(&terminal.shared);
     let wait = {
-        let (shared, drained, gone) =
-            (Arc::clone(&shared), Arc::clone(&drained), Arc::clone(&gone));
-        thread::spawn(move || {
-            shell_ended(&shared, 0, Ok(Some(0)), &drained, || {
-                Some(usize::from(!gone.load(Ordering::SeqCst)))
-            });
-        })
+        let (shared, drained) = (Arc::clone(&shared), Arc::clone(&drained));
+        thread::spawn(move || shell_ended(&shared, 0, Ok(Some(0)), &drained))
     };
     assert!(eventually(|| lock(&shared).left));
-    // A program the shell left still runs: the terminal is kept for it.
+    // A program the shell left is still attached: the terminal is kept for it.
     terminal.resize(30, 100).unwrap();
     assert_eq!(*lock(&seen.sizes), [(30, 100)], "the size reaches it");
     terminal.input(b"k");
@@ -316,8 +327,7 @@ fn what_the_shell_left_keeps_the_terminal_its_keys_and_its_size() {
         let refused = inner.may_restart().unwrap_err().to_string();
         assert!(refused.contains("left"), "{refused}");
     }
-    // Then it ends, and so does its output: the terminal closes and the end is told.
-    gone.store(true, Ordering::SeqCst);
+    // Then it leaves, Windows closes the console, and its output ends: the end is told.
     drained.set();
     wait.join().unwrap();
     assert!(seen.closed.load(Ordering::SeqCst));
@@ -325,28 +335,74 @@ fn what_the_shell_left_keeps_the_terminal_its_keys_and_its_size() {
 }
 
 #[test]
-fn a_console_whose_programs_cannot_be_read_stays_open_and_this_is_told_once() {
-    use std::sync::atomic::AtomicUsize;
-
-    let (terminal, _keys, seen) = terminal();
+fn an_output_that_cannot_be_read_keeps_the_console_and_this_is_told() {
+    let drained = Arc::new(Drained::default());
+    drained.set_failed();
+    let (terminal, keys, seen) = terminal_with(drained);
     let mut live = terminal.attach().events;
-    let drained = Drained::default();
-    drained.set();
-    let asked = AtomicUsize::new(0);
-    shell_ended(&terminal.shared, 0, Ok(Some(0)), &drained, || {
-        let n = asked.fetch_add(1, Ordering::SeqCst);
-        assert!(
-            !seen.closed.load(Ordering::SeqCst),
-            "closed while not known"
-        );
-        (n >= 3).then_some(0)
+    let drained = Arc::clone(&lock(&terminal.shared).session.as_ref().unwrap().drained);
+    shell_ended(&terminal.shared, 0, Ok(Some(0)), &drained);
+    let events = events(&mut live);
+    assert!(
+        matches!(&events[..], [Event::Problem(message)] if message.contains("cannot be found out")),
+        "{events:?}"
+    );
+    // The console is kept, and so are its keys: what the shell left may still run in it.
+    assert!(!seen.closed.load(Ordering::SeqCst));
+    terminal.input(b"k");
+    assert_eq!(keys.try_recv().unwrap(), b"k");
+    let inner = lock(&terminal.shared);
+    assert!(inner.left && inner.ended.is_none());
+    assert!(inner.may_restart().is_err());
+}
+
+#[test]
+fn an_end_taken_while_the_shell_that_ended_waits_for_its_output_gets_the_last_of_it() {
+    let drained = Arc::new(Drained::default());
+    let (terminal, _keys, seen) = terminal_with(Arc::clone(&drained));
+    let mut live = terminal.attach().events;
+    let shared = Arc::clone(&terminal.shared);
+    let (late, output) = output_thread(&shared, &drained);
+    let wait = {
+        let (shared, drained) = (Arc::clone(&shared), Arc::clone(&drained));
+        thread::spawn(move || shell_ended(&shared, 0, Ok(Some(0)), &drained))
+    };
+    assert!(eventually(|| lock(&shared).left));
+    // Timo is quit while what the shell left still writes: the end takes the console.
+    let ending = terminal.begin_end_with(|session| {
+        assert!(session.is_some(), "the console is the end's to close");
+        Some(Vec::new())
     });
-    let problems = events(&mut live)
-        .into_iter()
-        .filter(|event| matches!(event, Event::Problem(_)))
-        .count();
-    assert_eq!(problems, 1);
-    assert!(seen.closed.load(Ordering::SeqCst));
+    assert_eq!(
+        terminal.running_programs(),
+        unknown(),
+        "once an end is taken, what runs is not known here"
+    );
+    late.send(b"last\r\n".to_vec()).unwrap();
+    // Closing the console ends its output; the stand-in's output ends when the sender goes.
+    let closer = {
+        let seen = seen.clone();
+        thread::spawn(move || {
+            while !seen.closed.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            drop(late);
+        })
+    };
+    ending.finish();
+    closer.join().unwrap();
+    output.join().unwrap();
+    wait.join().unwrap();
+    terminal.close_clients();
+    assert_eq!(
+        events(&mut live),
+        [Event::Output(Bytes::from_static(b"last\r\n"))],
+        "the last output reached the client before it was let go of"
+    );
+    assert!(
+        lock(&shared).ended.is_none(),
+        "the end is not told as the shell's"
+    );
 }
 
 #[test]
@@ -360,7 +416,6 @@ fn a_wait_that_fails_does_not_say_the_shell_ended() {
         0,
         Err(io::Error::other("no answer")),
         &drained,
-        || Some(0),
     );
     let events = events(&mut live);
     assert!(
@@ -383,7 +438,7 @@ fn an_end_the_os_confirmed_without_a_code_is_an_end() {
     let mut live = terminal.attach().events;
     let drained = Drained::default();
     drained.set();
-    shell_ended(&terminal.shared, 0, Ok(None), &drained, || Some(0));
+    shell_ended(&terminal.shared, 0, Ok(None), &drained);
     assert_eq!(events(&mut live), [Event::ShellExited(None)]);
     assert_eq!(
         terminal.attach().record.steps.last(),
@@ -448,7 +503,7 @@ fn a_thread_that_cannot_start_hands_back_what_it_was_given() {
 fn the_shell_is_taken_before_what_runs_is_listed_and_nothing_comes_after_it() {
     let (terminal, keys, seen) = terminal();
     let shared = Arc::clone(&terminal.shared);
-    let ending = terminal.begin_end_with(|_, _| {
+    let ending = terminal.begin_end_with(|_| {
         // Listed after the take: keys typed now and a restart reach no shell.
         terminal.input(b"typed");
         assert!(
@@ -476,7 +531,7 @@ fn the_shell_is_taken_before_what_runs_is_listed_and_nothing_comes_after_it() {
 #[test]
 fn what_runs_is_said_unknown_when_it_cannot_be_listed_and_the_end_goes_on() {
     let (terminal, _keys, seen) = terminal();
-    let ending = terminal.begin_end_with(|_, _| None);
+    let ending = terminal.begin_end_with(|_| None);
     assert!(!ending.programs.known);
     ending.finish();
     assert!(seen.closed.load(Ordering::SeqCst));
@@ -491,7 +546,7 @@ fn once_an_end_is_taken_no_shell_starts_and_every_request_waits_for_it() {
     let first = {
         let terminal = Arc::clone(&terminal);
         thread::spawn(move || {
-            terminal.begin_end_with(|_, _| {
+            terminal.begin_end_with(|_| {
                 // A later request comes while this one lists: it waits for the list.
                 later_came.send(()).unwrap();
                 list.recv().unwrap();
@@ -508,9 +563,7 @@ fn once_an_end_is_taken_no_shell_starts_and_every_request_waits_for_it() {
     );
     let second = {
         let terminal = Arc::clone(&terminal);
-        thread::spawn(move || {
-            terminal.begin_end_with(|_, _| panic!("a later request lists nothing"))
-        })
+        thread::spawn(move || terminal.begin_end_with(|_| panic!("a later request lists nothing")))
     };
     thread::sleep(Duration::from_millis(100));
     assert!(!second.is_finished(), "it waits for the list");
@@ -544,7 +597,7 @@ fn what_the_terminal_writes_while_it_is_ended_reaches_every_window_and_the_recor
     assert!(eventually(
         || recorded(&lock(&shared).record) == b"before\r\n"
     ));
-    let ending = terminal.begin_end_with(|_, _| Some(Vec::new()));
+    let ending = terminal.begin_end_with(|_| Some(Vec::new()));
     // The person agreed. The shell writes its last line, and half a character, before the
     // end closes the terminal and its output ends.
     late.send(b"last\r\n\xed\x80".to_vec()).unwrap();
@@ -561,20 +614,16 @@ fn what_the_terminal_writes_while_it_is_ended_reaches_every_window_and_the_recor
 fn once_the_end_is_taken_the_shell_that_ends_is_left_to_it() {
     let (terminal, _keys, _) = terminal();
     let mut live = terminal.attach().events;
-    let ending = terminal.begin_end_with(|_, _| Some(Vec::new()));
+    let ending = terminal.begin_end_with(|_| Some(Vec::new()));
+    // Never set: the wait thread of the shell being ended does not wait for its output.
     let drained = Drained::default();
-    drained.set();
-    // The wait thread of the shell being ended neither waits for what is attached to its
-    // console nor tells that the shell ended.
-    shell_ended(&terminal.shared, 0, Ok(Some(1)), &drained, || {
-        panic!("not asked")
-    });
+    // It neither waits for what is attached to its console nor tells that the shell ended.
+    shell_ended(&terminal.shared, 0, Ok(Some(1)), &drained);
     shell_ended(
         &terminal.shared,
         0,
         Err(io::Error::other("no answer")),
         &drained,
-        || panic!("not asked"),
     );
     ending.finish();
     assert!(events(&mut live).is_empty());
@@ -589,7 +638,7 @@ fn a_request_that_stops_while_it_lists_lets_the_later_ones_go_on() {
     let first = {
         let terminal = Arc::clone(&terminal);
         thread::spawn(move || {
-            terminal.begin_end_with(|_, _| {
+            terminal.begin_end_with(|_| {
                 listing.send(()).unwrap();
                 panic!("stopped while it listed")
             })
@@ -597,7 +646,7 @@ fn a_request_that_stops_while_it_lists_lets_the_later_ones_go_on() {
     };
     listed.recv().unwrap();
     assert!(first.join().is_err());
-    let later = terminal.begin_end_with(|_, _| panic!("a later request lists nothing"));
+    let later = terminal.begin_end_with(|_| panic!("a later request lists nothing"));
     assert!(!later.programs.known);
     let (finished, waited) = mpsc::channel();
     thread::spawn(move || {

@@ -4,21 +4,21 @@
 //! window of another protocol version is refused before it can ask for anything, the shell's
 //! last output comes before the news that it ended, a client that attaches later gets its exit
 //! code at the same place in the record, a shell that cannot be restarted leaves the record,
-//! and a program the shell left on its console keeps the terminal until it ends, as Windows
-//! itself counts the console's processes (`console_clients`). A program the shell started in
-//! a console of its own is still listed once the shell ended, and two windows that ask to quit
-//! at once both get the list before the core ends it with the terminal.
+//! and a program the shell left on its console keeps the terminal until it ends: Windows
+//! closes the console once nothing is attached to it (`conpty`). A program the shell started
+//! in a console of its own through another program that ended is still listed once the shell
+//! ended (the terminal's job, `procs::Job`), and two windows that ask to quit at once both get
+//! the list before the core ends it with the terminal.
 
 use std::future::Future;
 use std::num::NonZeroU16;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use portable_pty::CommandBuilder;
+use timo_core::conpty::Command;
 use timo_core::{default_shell, serve};
 use timo_ipc::{
     BoxConn, ConnectError, Control, Endpoint, Frame, FrameCodec, PROTOCOL_VERSION, Programs,
@@ -35,11 +35,6 @@ const WAIT: Duration = Duration::from_secs(30);
 
 const LONG_COMMAND: &str = "ping -n 120 127.0.0.1\r";
 const LONG_PROGRAM: &str = "ping";
-
-/// The `timo-core` that counts what is attached to a console (`console_clients`).
-fn counter() -> Option<PathBuf> {
-    Some(PathBuf::from(env!("CARGO_BIN_EXE_timo-core")))
-}
 
 async fn open(endpoint: &Endpoint) -> Conn {
     let deadline = Instant::now() + WAIT;
@@ -244,7 +239,7 @@ async fn survives_detach_and_ends_on_shutdown() {
     let endpoint = Endpoint::for_test(&format!("e2e-{}", std::process::id())).unwrap();
     let core = {
         let endpoint = endpoint.clone();
-        tokio::spawn(async move { serve(&endpoint, default_shell(), counter()).await })
+        tokio::spawn(async move { serve(&endpoint, default_shell()).await })
     };
 
     // 1. Attach and run a command. The size this client asked for comes back as `Resized`,
@@ -361,12 +356,12 @@ async fn exit_code_follows_the_last_output() {
         if starts.fetch_add(1, Ordering::SeqCst) == 0 {
             (default_shell())()
         } else {
-            CommandBuilder::new("timo-test-no-such-shell")
+            Command::new("timo-test-no-such-shell")
         }
     });
     let core = {
         let endpoint = endpoint.clone();
-        tokio::spawn(async move { serve(&endpoint, command, counter()).await })
+        tokio::spawn(async move { serve(&endpoint, command).await })
     };
 
     // 0. A window of another protocol version asks to shut down: it is refused, and the
@@ -454,13 +449,13 @@ async fn a_program_left_keeps_the_terminal() {
     // The shell starts a program on its console that outlives it, by about three seconds,
     // and ends.
     let command: timo_core::ShellCommand = Arc::new(|| {
-        let mut command = CommandBuilder::new("cmd");
+        let mut command = Command::new("cmd");
         command.args(["/d", "/c", "start /b ping -n 4 127.0.0.1 >nul & exit 3"]);
         command
     });
     let core = {
         let endpoint = endpoint.clone();
-        tokio::spawn(async move { serve(&endpoint, command, counter()).await })
+        tokio::spawn(async move { serve(&endpoint, command).await })
     };
     let mut conn = open(&endpoint).await;
     let started = Instant::now();
@@ -513,40 +508,59 @@ fn a_program_the_shell_started_outside_its_console_is_listed_and_ended_with_the_
 
 async fn started_outside_the_console() {
     let endpoint = Endpoint::for_test(&format!("e2e-outside-{}", std::process::id())).unwrap();
-    // The shell starts a program in a console of its own, which outlives it, and ends.
+    // The shell starts a program in a console of its own, which starts a program in another
+    // console and ends at once; that program outlives both, and the shell ends. Its parent no
+    // longer runs.
     let command: timo_core::ShellCommand = Arc::new(|| {
-        let mut command = CommandBuilder::new("cmd");
-        command.args(["/d", "/c", "start /min ping -n 120 127.0.0.1 & exit 3"]);
+        let mut command = Command::new("cmd");
+        command.args([
+            "/d",
+            "/c",
+            "start /min cmd /d /c start /min ping -n 120 127.0.0.1 & exit 3",
+        ]);
         command
     });
     let core = {
         let endpoint = endpoint.clone();
-        tokio::spawn(async move { serve(&endpoint, command, counter()).await })
+        tokio::spawn(async move { serve(&endpoint, command).await })
     };
     let mut first = open(&endpoint).await;
-    let _ = attach(&mut first).await;
-    // Nothing is attached to the terminal's console, so it closes and the end is told.
-    let code = timeout(WAIT, async {
-        loop {
-            match first.next().await {
-                Some(Ok(Frame::Control(Control::ShellExited { code }))) => return code,
-                Some(Ok(_)) => {}
-                other => panic!("connection ended: {other:?}"),
+    // Nothing is attached to the terminal's console, so it closes and the end is told: in the
+    // record if the shell ended before this client attached, else live.
+    let (_, ended) = attach_and_end(&mut first).await;
+    let code = match ended {
+        Some(code) => code,
+        None => timeout(WAIT, async {
+            loop {
+                match first.next().await {
+                    Some(Ok(Frame::Control(Control::ShellExited { code }))) => return code,
+                    Some(Ok(_)) => {}
+                    other => panic!("connection ended: {other:?}"),
+                }
             }
-        }
-    })
-    .await
-    .expect("the end was never told");
+        })
+        .await
+        .expect("the end was never told"),
+    };
     assert_eq!(code, Some(3));
-    // The program still runs, and is still listed.
-    let listed = query_programs(&endpoint).await;
-    assert!(listed.known, "{listed:?}");
-    let ping = listed
-        .programs
-        .iter()
-        .find(|p| p.name.to_lowercase().contains(LONG_PROGRAM))
-        .unwrap_or_else(|| panic!("{LONG_PROGRAM} is not listed: {listed:?}"))
-        .clone();
+    // The program runs, once the program between started it, and is listed.
+    let deadline = Instant::now() + WAIT;
+    let ping = loop {
+        let listed = query_programs(&endpoint).await;
+        assert!(listed.known, "{listed:?}");
+        let found = listed
+            .programs
+            .iter()
+            .find(|p| p.name.to_lowercase().contains(LONG_PROGRAM))
+            .cloned();
+        match found {
+            Some(ping) => break ping,
+            None if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            None => panic!("{LONG_PROGRAM} is not listed: {listed:?}"),
+        }
+    };
     assert!(is_running(ping.pid));
     // Two windows ask to quit at once: both are told what ran, and it ends with the terminal.
     let mut second = open(&endpoint).await;
@@ -566,46 +580,4 @@ async fn started_outside_the_console() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-}
-
-/// Windows' own count of a console's processes (`console_clients`), from inside a real
-/// pseudoconsole: a program attached to it is counted, and none once it ended.
-#[test]
-fn windows_counts_what_is_attached_to_the_console() {
-    use portable_pty::{PtySize, native_pty_system};
-    use timo_core::console_clients;
-
-    let pair = native_pty_system()
-        .openpty(PtySize {
-            rows: 24,
-            cols: 80,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .unwrap();
-    let mut reader = pair.master.try_clone_reader().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while matches!(std::io::Read::read(&mut reader, &mut buf), Ok(n) if n > 0) {}
-    });
-    let mut ping = CommandBuilder::new("ping");
-    ping.args(["-n", "60", "127.0.0.1"]);
-    let mut child = pair.slave.spawn_command(ping).unwrap();
-    // The console asks where the cursor is before its first program runs; the core answers
-    // that in Timo (`replies`).
-    let mut writer = pair.master.take_writer().unwrap();
-    std::io::Write::write_all(&mut writer, b"\x1b[1;1R").unwrap();
-    let counter = counter().unwrap();
-    let count = || {
-        console_clients::count(&counter, |command| {
-            pair.slave
-                .spawn_command(command)
-                .map_err(|e| std::io::Error::other(e.to_string()))
-        })
-    };
-    assert_eq!(count(), Some(1), "the program is attached");
-    child.kill().unwrap();
-    child.wait().unwrap();
-    assert_eq!(count(), Some(0), "nothing is attached once it ended");
-    drop(pair);
 }

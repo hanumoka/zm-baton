@@ -1,8 +1,8 @@
 //! Programs in the terminal: finding them, checking them, ending them.
 //!
-//! The core ends only its own shell and the processes under it (zm-baton AGENTS.md 6-3).
-//! A process is identified by its pid and its start time as Windows records it (100 ns
-//! steps), so a later process that reuses the pid is not taken for it.
+//! The core ends only what was started in its terminal (zm-baton AGENTS.md 6-3): the
+//! terminal's job (`Job`). A process is identified by its pid and its start time as Windows
+//! records it (100 ns steps), so a later process that reuses the pid is not taken for it.
 //!
 //! What is known about one process is read from the OS through one handle (`read`): whether
 //! it runs, its parent, its start time and its name, so they all belong to the same process.
@@ -14,13 +14,16 @@
 //! unknown, and a program that cannot be checked is reported as such. So is a list the OS
 //! did not give to its end (`children_from`).
 //!
-//! Two kinds of program run in a terminal (`Found::descendant`):
-//! - under the shell: the shell or a program under it started it. The core may end it, each
-//!   through a handle its start time was checked on (`kill`).
-//! - attached to the terminal's console only (`Console::members`): a program whose parent
-//!   ended has no running process above it to be found under, and another program can attach
+//! Two kinds of program run in a terminal (`in_terminal`, `Found::descendant`):
+//! - started in it: in the terminal's job, where Windows puts every process a shell of the
+//!   terminal starts, and every process those start, whatever happened to their parents
+//!   since (`Job`). The core may end them.
+//! - attached to the terminal's console only (`Console::members`): another program can attach
 //!   itself to a console. That does not show that Timo started it, so the core shows it and
 //!   never ends it directly; closing the console tells it to close.
+//!
+//! The window reads the processes under the core by their parents (`descendants`): the core
+//! started them, and they are not in a job of the window's.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -29,7 +32,9 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use timo_ipc::ProgramInfo;
 
 mod hold;
+mod job;
 pub use hold::Hold;
+pub use job::Job;
 
 /// One process as the OS describes it at one moment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,12 +89,12 @@ pub fn liveness(program: &ProgramInfo) -> Liveness {
     }
 }
 
-/// A program in the terminal, and whether it is under the shell (see the module comment).
+/// A program in the terminal, and whether it was started in it (see the module comment).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
     pub program: ProgramInfo,
-    /// Under the shell: the shell or a program under it started it. False for a program
-    /// found only because it is attached to the terminal's console.
+    /// Started in the terminal: in its job. False for a program found only because it is
+    /// attached to the terminal's console.
     pub descendant: bool,
 }
 
@@ -108,47 +113,39 @@ pub fn walk(root: &ProgramInfo) -> Option<Vec<Found>> {
     tree(root, platform::children()?, read)
 }
 
-/// Every process under the shell `root`, as `walk` lists them, and every other process
-/// attached to the shell's console (`Console`). A program the shell started through another
-/// that ended has a parent that no longer runs, so only the console says it is there. None if
-/// that cannot be known, also if the console is not known (`console` is None).
-pub fn walk_in(root: &ProgramInfo, console: Option<&Console>) -> Option<Vec<Found>> {
-    if liveness(root) != Liveness::Running {
-        return None;
-    }
-    let found = tree(root, platform::children()?, read)?;
-    Some(with_members(found, root, console?.members()?))
+/// What runs in the terminal besides the shell: every process in its `job`, and every other
+/// process attached to its `console` (see the module comment). `shell` is the shell's pid
+/// while it runs, left out of both; `console` is None once the console closed. None if that
+/// cannot be known: the job's list cannot be read, or a process in it or attached to the
+/// console cannot be opened or read.
+pub fn in_terminal(job: &Job, shell: Option<u32>, console: Option<&Console>) -> Option<Vec<Found>> {
+    let started = platform::in_job(job)?;
+    let attached = match console {
+        Some(console) => console.members()?,
+        None => Vec::new(),
+    };
+    Some(combine(started, attached, shell))
 }
 
-/// What the shell `root` left after it ended, as `walk_in` lists it. While the core keeps a
-/// handle on the shell (`Hold`), no other process gets its pid, so a process listed under
-/// that pid that started after the shell was started by it.
-pub fn walk_ended_in(root: &ProgramInfo, console: Option<&Console>) -> Option<Vec<Found>> {
-    let found = tree(root, platform::children()?, read)?;
-    Some(with_members(found, root, console?.members()?))
-}
-
-/// The processes under the shell `root`, whether it still runs or not, while the core keeps a
-/// handle on it (see `walk_ended_in`). None if that cannot be known.
-pub fn under_held(root: &ProgramInfo) -> Option<Vec<ProgramInfo>> {
-    let found = tree(root, platform::children()?, read)?;
-    Some(found.into_iter().map(|f| f.program).collect())
-}
-
-/// `found`, and each of `members` (read through the handle their console was checked on) that
-/// is not in it and not `root`, as attached to the console only.
-fn with_members(
-    mut found: Vec<Found>,
-    root: &ProgramInfo,
-    members: Vec<ProgramInfo>,
+/// The processes started in the terminal, then each of `attached` that is not one of them, as
+/// attached to the console only; `shell` in neither.
+fn combine(
+    started: Vec<ProgramInfo>,
+    attached: Vec<ProgramInfo>,
+    shell: Option<u32>,
 ) -> Vec<Found> {
-    for program in members {
-        if program.pid == root.pid || found.iter().any(|f| f.program.pid == program.pid) {
+    let mut found: Vec<Found> = Vec::new();
+    let marked = started
+        .into_iter()
+        .map(|program| (program, true))
+        .chain(attached.into_iter().map(|program| (program, false)));
+    for (program, descendant) in marked {
+        if Some(program.pid) == shell || found.iter().any(|f| f.program.pid == program.pid) {
             continue;
         }
         found.push(Found {
             program,
-            descendant: false,
+            descendant,
         });
     }
     found
@@ -281,13 +278,14 @@ mod platform {
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
+    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
     use windows_sys::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
         WaitForSingleObject,
     };
 
-    use super::{Listed, Read, Snapshot};
+    use super::{Job, Listed, Read, Snapshot};
 
     pub fn children() -> Option<impl FnMut(u32) -> Option<Vec<u32>>> {
         let mut listed = super::children_from(every_process()?)?;
@@ -470,6 +468,41 @@ mod platform {
         }
     }
 
+    /// The processes in `job` that run, each read through a handle on which Windows said it
+    /// is in the job: a pid of the job's list that went to another process meanwhile is not
+    /// taken. None if the list cannot be read, or a process in it cannot be opened or read.
+    pub fn in_job(job: &Job) -> Option<Vec<ProgramInfo>> {
+        let mut programs = Vec::new();
+        for pid in job.pids().ok()? {
+            let process = match open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE) {
+                Ok(process) => process,
+                Err(Read::Ended) => continue,
+                Err(_) => return None,
+            };
+            let mut inside = 0;
+            // SAFETY: valid process and job handles, and an out pointer.
+            if unsafe { IsProcessInJob(process.0, job.handle(), &mut inside) } == 0 {
+                match failed(&process) {
+                    Read::Ended => continue,
+                    _ => return None,
+                }
+            }
+            if inside == 0 {
+                continue;
+            }
+            match snapshot(&process) {
+                Read::Running(now) => programs.push(ProgramInfo {
+                    pid,
+                    name: now.name,
+                    start_time: now.start_time,
+                }),
+                Read::Ended => {}
+                Read::Unknown => return None,
+            }
+        }
+        Some(programs)
+    }
+
     /// The console host (conhost) of one terminal's console, kept open so its pid is no
     /// other process's while this is kept.
     pub struct Console {
@@ -501,8 +534,8 @@ mod platform {
         /// was not read to its end, or a process that runs cannot be asked or read.
         ///
         /// A process this user cannot open at all (another user's, or one Windows protects) is
-        /// not asked, so this can miss a program. It is for showing what runs; whether the
-        /// console is empty is counted by Windows itself (`terminal::session`).
+        /// not asked, so this can miss a program that attached itself. It is for showing what
+        /// runs; when the console is empty, Windows closes it (`crate::conpty`).
         pub fn members(&self) -> Option<Vec<ProgramInfo>> {
             let me = std::process::id();
             let mut next = every_process()?;

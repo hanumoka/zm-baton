@@ -1,8 +1,7 @@
-//! A handle the core keeps on its shell's process, to wait on it and end it.
+//! A handle the core keeps on its shell's process, to wait on it, find its console and end it.
 //!
 //! While a handle on a process is open, Windows gives its pid to no other process, also after
-//! the process ended. So with `Hold` open, the processes Windows lists under the shell's pid
-//! were started by that shell, even once it ended (`super::walk_ended_in`).
+//! the process ended.
 
 use std::io;
 use std::os::windows::io::RawHandle;

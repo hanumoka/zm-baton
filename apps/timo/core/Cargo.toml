@@ -14,7 +14,6 @@ path = "src/main.rs"
 timo-ipc.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
-portable-pty = "0.9"
 sysinfo.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -25,11 +24,15 @@ vte = { version = "0.15", default-features = false }
 [target.'cfg(windows)'.dependencies]
 # Wdk_System_Threading: a process's parent, read through the same handle as its start time.
 # Win32_System_Diagnostics_ToolHelp: the list of every process, which says where it ends.
-# Win32_System_Console: the processes attached to a terminal's console, counted from inside it
-# (src/console_clients.rs).
+# Win32_System_Console: the pseudoconsole the shell runs in (src/conpty.rs).
+# Win32_System_JobObjects: the job every program started in the terminal belongs to
+# (src/procs/job.rs).
+# Win32_System_LibraryLoader: the DLL search, and ReleasePseudoConsole, which windows-sys does
+# not declare.
 windows-sys = { workspace = true, features = [
   "Win32_System_LibraryLoader",
   "Wdk_System_Threading",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_Console",
+  "Win32_System_JobObjects",
 ] }

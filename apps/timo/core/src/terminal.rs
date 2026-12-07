@@ -1,21 +1,23 @@
-//! The terminal: one shell in a PTY, the record of its output, and the clients watching it.
+//! The terminal: one shell in a pseudoconsole, the record of its output, and the clients
+//! watching it.
+//!
+//! Every shell of the terminal starts in the terminal's job (`procs::Job`), which holds every
+//! program started in the terminal for as long as it runs, whatever happened to its parent.
 //!
 //! Three threads serve each shell (`session`):
-//! - input: writes keyboard bytes to the PTY, so a full PTY never blocks the core;
-//! - output (`read_output`): reads the PTY, rewrites C1 controls (`stream::SevenBit`), passes
-//!   the bytes to the clients and the record at once, and lets the screen parser read what is
-//!   finished. When the PTY has no more output, what `SevenBit` still holds goes on as it is.
-//!   A read that was interrupted is tried again; one that fails otherwise ends the reading,
-//!   and the clients are told that output from there on is not shown;
+//! - input: writes keyboard bytes to the console, so a full pipe never blocks the core;
+//! - output (`read_output`): reads the console, rewrites C1 controls (`stream::SevenBit`),
+//!   passes the bytes to the clients and the record at once, and lets the screen parser read
+//!   what is finished. When the console has no more output, what `SevenBit` still holds goes
+//!   on as it is. A read that was interrupted is tried again; one that fails otherwise ends
+//!   the reading, and the clients are told that output from there on is not shown;
 //! - wait (`shell_ended`): waits for the shell to end. Once Windows has said so, the terminal
 //!   stays as it is for the programs the shell left on its console, which still get keys and
-//!   the size, until none is attached to it: closing the console tells each program still
-//!   attached to close (`ClosePseudoConsole`). Then it closes the console, waits for the
-//!   output to end, and tells the clients, at that place in the output and in the record
-//!   (`Step::Exited`). A shell that ended is kept, with the core's handle on it, as long as a
-//!   program it started still runs outside its console (`Earlier`), so that program is still
-//!   listed. If the OS cannot say whether the shell ended, the clients are told so and the
-//!   shell is kept as one that runs: no new shell starts.
+//!   the size. Windows closes the console once no program is attached to it (`conpty`), and
+//!   its output then ends. Once it has been read to the end, the wait thread takes the
+//!   session and tells the clients, at that place in the output and in the record
+//!   (`Step::Exited`), under one lock. If the OS cannot say whether the shell ended, the
+//!   clients are told so and the shell is kept as one that runs: no new shell starts.
 //!
 //! A client that attaches gets the record (`restore::Record`) and then the live output, both
 //! from one locked moment, so nothing is lost or sent twice. Size changes reach every client
@@ -27,30 +29,26 @@
 //! that may close before it answers.
 //!
 //! Each attempt to start a shell gets a generation number of its own; threads of any other
-//! generation do not touch the shared state. The output thread keeps reading until the PTY
-//! closes, because closing the PTY can wait until its output has been read.
+//! generation do not touch the shared state.
 //!
 //! Ending the terminal (`Terminal::begin_end`) takes the shell at once, under the lock, so no
 //! restart and no key comes after it, and then lists what runs, to tell the window. The
 //! person agreed to end everything that runs in the terminal (zm-docs DEC-0300). Once an end
 //! is taken, no shell starts and every later request waits for it. The wait thread then
 //! leaves the shell to the end (`Inner::serves`), and the output thread goes on passing what
-//! the terminal writes to the clients and the record until the PTY closes, so they get the
-//! last of it.
+//! the terminal writes to the clients and the record until the console's output ends, which
+//! the end waits for, so they get the last of it.
 
 use std::io::{self, Read};
 use std::num::NonZeroU16;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread;
-use std::time::Duration;
 
 use bytes::Bytes;
-use portable_pty::CommandBuilder;
-use timo_ipc::{ProgramInfo, Programs};
+use timo_ipc::Programs;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::procs::{self, Found};
+use crate::conpty::Command;
+use crate::procs::{self, Found, Job};
 use crate::replies::Replies;
 use crate::restore::{Record, Screens};
 use crate::stream::{CANCEL, Held, SevenBit};
@@ -58,16 +56,10 @@ use crate::stream::{CANCEL, Held, SevenBit};
 mod session;
 
 pub use session::Ending;
-use session::{Drained, Listing, Process, Quit, Session, spawn_session};
+use session::{Drained, Listing, Quit, Session, spawn_session, unknown};
 
 /// Lines kept above the screen. The window keeps the same number.
 pub const SCROLLBACK_LINES: usize = 2000;
-
-/// How often the wait thread looks whether the programs a shell left are still attached.
-#[cfg(not(test))]
-const LEFT_POLL: Duration = Duration::from_millis(500);
-#[cfg(test)]
-const LEFT_POLL: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -96,13 +88,13 @@ pub struct Attachment {
     pub problems: Vec<String>,
 }
 
-pub type ShellCommand = Arc<dyn Fn() -> CommandBuilder + Send + Sync>;
+pub type ShellCommand = Arc<dyn Fn() -> Command + Send + Sync>;
 
 pub struct Terminal {
     shared: Arc<Mutex<Inner>>,
     command: ShellCommand,
-    /// The `timo-core` that counts what is attached to the console (`console_clients`).
-    counter: Option<PathBuf>,
+    /// The job every shell of this terminal starts in.
+    job: Arc<Job>,
 }
 
 struct Inner {
@@ -114,7 +106,7 @@ struct Inner {
     cols: u16,
     subscribers: Vec<UnboundedSender<Event>>,
     session: Option<Session>,
-    /// The OS said the shell ended, and its session is kept for the programs it left (see the
+    /// The OS said the shell ended, and its console is kept for the programs it left (see the
     /// module comment).
     left: bool,
     /// The exit of the last shell, once the OS said it ended and the terminal's output has
@@ -125,34 +117,9 @@ struct Inner {
     problems: Vec<String>,
     /// The end Timo took, once one was (`Terminal::begin_end`).
     quit: Option<Arc<Quit>>,
-    /// Shells that ended, kept for the programs they started that still run (`Earlier`).
-    earlier: Vec<Earlier>,
     generation: u64,
     /// The last generation given out, to a shell started or not.
     attempts: u64,
-}
-
-/// A shell that ended while a program it started still ran outside its console, such as a
-/// window it opened. The core's handle on it keeps its pid its own, so what is found under it
-/// has that shell for its parent (`procs::under_held`).
-#[derive(Clone)]
-struct Earlier {
-    shell: ProgramInfo,
-    /// Held only so the shell's pid stays its own.
-    _process: Arc<Process>,
-}
-
-/// Where the programs that run in the terminal are looked for.
-enum Root {
-    /// No shell runs and nothing holds the terminal.
-    Nothing,
-    /// The shell runs; its process tells which console it is attached to.
-    Shell(ProgramInfo, Arc<Process>),
-    /// The shell ended and the terminal is kept for what it left; the core's handle on it
-    /// keeps its pid its own (`procs::walk_ended_in`).
-    Left(ProgramInfo, Arc<Process>),
-    /// What runs cannot be found out: the shell's process could not be read when it started.
-    Unknown,
 }
 
 impl Inner {
@@ -170,7 +137,6 @@ impl Inner {
             ended: None,
             problems: Vec::new(),
             quit: None,
-            earlier: Vec::new(),
             generation: 0,
             attempts: 0,
         }
@@ -193,13 +159,13 @@ impl Inner {
             .retain(|subscriber| subscriber.send(event.clone()).is_ok());
     }
 
-    /// Takes one read of the PTY. Returns the answers to the queries in it.
+    /// Takes one read of the console. Returns the answers to the queries in it.
     fn output(&mut self, read: &[u8]) -> Vec<u8> {
         let sent = self.seven_bit.convert(read);
         self.pass_on(sent)
     }
 
-    /// The PTY has no more output: what `SevenBit` holds goes on as it is.
+    /// The console has no more output: what `SevenBit` holds goes on as it is.
     fn output_end(&mut self) -> Vec<u8> {
         let rest = self.seven_bit.finish();
         self.pass_on(rest)
@@ -268,25 +234,6 @@ impl Inner {
         Ok(true)
     }
 
-    fn root(&self) -> Root {
-        match (&self.session, self.ended) {
-            (Some(session), _) if !self.left => match &session.shell {
-                Some(shell) => Root::Shell(shell.clone(), Arc::clone(&session.process)),
-                None => Root::Unknown,
-            },
-            (
-                Some(Session {
-                    shell: Some(shell),
-                    process,
-                    ..
-                }),
-                _,
-            ) => Root::Left(shell.clone(), Arc::clone(process)),
-            (None, Some(_)) => Root::Nothing,
-            _ => Root::Unknown,
-        }
-    }
-
     /// Forgets everything shown so far: the terminal starts again empty, with a shell
     /// running.
     fn reset(&mut self) {
@@ -319,11 +266,12 @@ fn new_screens(rows: u16, cols: u16) -> Screens<Replies> {
     ))
 }
 
-/// The output thread: reads the PTY until it has no more output, and passes what it reads
-/// on; then sends on what `SevenBit` held. A read that was interrupted is tried again. A read
-/// that fails otherwise ends the reading, and the clients are told that output from there on
-/// is not shown. (portable-pty reads a pseudoconsole that closed, a broken pipe, as having no
-/// more output.) Returns true if the PTY had no more output, false if reading it failed.
+/// The output thread: reads the console until it has no more output, and passes what it
+/// reads on; then sends on what `SevenBit` held. A read that was interrupted is tried again.
+/// A read that fails otherwise ends the reading, and the clients are told that output from
+/// there on is not shown. (A console that closed reads as a broken pipe, which Rust's `File`
+/// gives as no more output.) Returns true if the console had no more output, false if reading
+/// it failed.
 fn read_output(reader: &mut dyn Read, shared: &Mutex<Inner>, generation: u64) -> bool {
     let mut buf = vec![0u8; 64 * 1024];
     let failed = loop {
@@ -356,14 +304,11 @@ fn read_output(reader: &mut dyn Read, shared: &Mutex<Inner>, generation: u64) ->
 }
 
 /// The wait thread, once the wait for the shell returned (see the module comment).
-/// `left_running` says how many programs the shell left are attached to the console, None if
-/// that cannot be found out.
 fn shell_ended(
     shared: &Mutex<Inner>,
     generation: u64,
     end: io::Result<Option<u32>>,
     drained: &Drained,
-    mut left_running: impl FnMut() -> Option<usize>,
 ) {
     let code = match end {
         Ok(code) => code,
@@ -387,95 +332,43 @@ fn shell_ended(
         }
         inner.left = true;
     }
-    // Every byte of the terminal goes out before the news that the shell ended, however long
-    // a program the shell left keeps the terminal. Until then no new shell starts.
-    if !wait_until_nothing_left(shared, generation, &mut left_running) {
-        return;
-    }
-    let (session, earlier) = {
+    // Windows closes the console once no program the shell left is attached to it, however
+    // long that takes; then its output ends. Until then no new shell starts.
+    let closed = drained.wait();
+    let session = {
         let mut inner = lock(shared);
         if !inner.serves(generation) {
             return;
         }
+        if !closed {
+            // The output ending is how the core learns the console closed: the console is
+            // kept, since closing it would end what may still run in it.
+            inner.problem(
+                "the shell ended, and since the terminal's output can no longer be read, whether \
+                 a program it started still holds the terminal cannot be found out; a new shell \
+                 cannot be started in this terminal"
+                    .into(),
+            );
+            return;
+        }
+        // Every byte of the terminal went out before the news that the shell ended.
         inner.left = false;
-        (inner.session.take(), inner.earlier.clone())
-    };
-    let ended = session.as_ref().and_then(|session| {
-        Some(Earlier {
-            shell: session.shell.clone()?,
-            _process: Arc::clone(&session.process),
-        })
-    });
-    // Close the PTY outside the lock: closing it can wait until its output has been read,
-    // which the output thread needs the lock for.
-    drop(session);
-    let _ = drained.wait();
-    let earlier = still_starting_programs(earlier.into_iter().chain(ended));
-    let mut inner = lock(shared);
-    if inner.serves(generation) {
-        inner.earlier = earlier;
         inner.shell_exited(code);
-    }
-}
-
-/// The shells under which a program may still run: those with a program under them, and
-/// those under which that cannot be found out.
-fn still_starting_programs(shells: impl Iterator<Item = Earlier>) -> Vec<Earlier> {
-    shells
-        .filter(|earlier| procs::under_held(&earlier.shell).is_none_or(|under| !under.is_empty()))
-        .collect()
-}
-
-/// Waits until none of the programs the shell left is attached to the console. Returns false
-/// if Timo took the terminal meanwhile (another generation). If that cannot be found out, the
-/// clients are told once, and the console stays open: closing it would end what still runs
-/// in it.
-fn wait_until_nothing_left(
-    shared: &Mutex<Inner>,
-    generation: u64,
-    left_running: &mut impl FnMut() -> Option<usize>,
-) -> bool {
-    let mut told = false;
-    loop {
-        let running = left_running();
-        let mut inner = lock(shared);
-        if !inner.serves(generation) {
-            return false;
-        }
-        match running {
-            Some(0) => return true,
-            Some(_) => {}
-            None if !told => {
-                told = true;
-                inner.problem(
-                    "the shell ended, and whether a program it started is still attached to the \
-                     terminal cannot be found out; the terminal stays open, since closing it \
-                     would end what still runs in it"
-                        .into(),
-                );
-            }
-            None => {}
-        }
-        drop(inner);
-        thread::sleep(LEFT_POLL);
-    }
+        inner.session.take()
+    };
+    // The console closed already; its handle is let go of outside the lock.
+    drop(session);
 }
 
 impl Terminal {
-    /// Starts the shell `command` gives. `counter` is the `timo-core` executable, started in
-    /// the console to count what is attached to it (`console_clients`); without it, a shell
-    /// that ended leaves the terminal open whenever the core itself finds nothing attached.
-    pub fn start(
-        rows: u16,
-        cols: u16,
-        command: ShellCommand,
-        counter: Option<PathBuf>,
-    ) -> io::Result<Self> {
+    /// Starts the shell `command` gives, in a new job of the terminal's own.
+    pub fn start(rows: u16, cols: u16, command: ShellCommand) -> io::Result<Self> {
         let (rows, cols) = (rows.max(1), cols.max(1));
+        let job = Arc::new(Job::new()?);
         let shared = Arc::new(Mutex::new(Inner::new(rows, cols)));
         let started = {
             let mut inner = lock(&shared);
-            match spawn_session(&shared, 0, rows, cols, command(), counter.clone()) {
+            match spawn_session(&shared, 0, rows, cols, &command(), &job) {
                 Ok(session) => {
                     inner.session = Some(session);
                     Ok(())
@@ -487,7 +380,7 @@ impl Terminal {
         Ok(Self {
             shared,
             command,
-            counter,
+            job,
         })
     }
 
@@ -505,8 +398,8 @@ impl Terminal {
     }
 
     /// Changes the size, and tells every client at this place in the output. The programs
-    /// in the terminal, the shell's or those it left, get the size first: if the PTY cannot
-    /// take it, nothing changes, and the same size asked for again is tried again.
+    /// in the terminal, the shell's or those it left, get the size first: if the console
+    /// cannot take it, nothing changes, and the same size asked for again is tried again.
     pub fn resize(&self, rows: u16, cols: u16) -> io::Result<()> {
         let mut inner = lock(&self.shared);
         let (rows, cols) = (rows.max(1), cols.max(1));
@@ -535,10 +428,11 @@ impl Terminal {
         }
     }
 
-    /// Starts a new shell if the last one ended (`Inner::may_restart`). Attached clients get a
-    /// reset and then `ShellStarted`. Returns false if a shell was already running: then
-    /// nothing is sent. If no shell can be started, nothing changes: the record and the
-    /// screen stay, and the attempt's threads, if any started, change nothing either.
+    /// Starts a new shell if the last one ended (`Inner::may_restart`), in the same job.
+    /// Attached clients get a reset and then `ShellStarted`. Returns false if a shell was
+    /// already running: then nothing is sent. If no shell can be started, nothing changes:
+    /// the record and the screen stay, and the attempt's threads, if any started, change
+    /// nothing either.
     pub fn restart(&self) -> io::Result<bool> {
         let mut inner = lock(&self.shared);
         if !inner.may_restart()? {
@@ -551,8 +445,8 @@ impl Terminal {
             next,
             inner.rows,
             inner.cols,
-            (self.command)(),
-            self.counter.clone(),
+            &(self.command)(),
+            &self.job,
         );
         let session = match started {
             Ok(session) => session,
@@ -571,48 +465,63 @@ impl Terminal {
         Ok(true)
     }
 
-    /// Programs running besides the shell (zm-docs DEC-0290 2): every process under it, or
-    /// under the shell that ended, or under an earlier shell (`Earlier`), and every other
-    /// process attached to its console. Unknown if the shell's process, its console, the
-    /// process list, or a process that may be under a shell or attached to its console cannot
-    /// be read.
+    /// Programs running besides the shell (zm-docs DEC-0290 2): every program started in the
+    /// terminal that runs, by any of its shells, and every other program attached to its
+    /// console (`procs::in_terminal`). Unknown if that cannot be read, and once an end was
+    /// taken: the end has the shell, and says what ran when it took it.
     pub fn running_programs(&self) -> Programs {
-        let (root, earlier) = {
+        let process = {
             let inner = lock(&self.shared);
-            (inner.root(), inner.earlier.clone())
+            if inner.quit.is_some() {
+                return unknown();
+            }
+            inner
+                .session
+                .as_ref()
+                .map(|session| Arc::clone(&session.process))
         };
-        programs(walk(root, &earlier).as_deref())
+        let found = procs::in_terminal(
+            &self.job,
+            process.as_ref().and_then(|process| process.pid()),
+            process.as_ref().and_then(|process| process.console()),
+        );
+        programs(found.as_deref())
     }
 
     /// Starts ending the terminal (zm-docs DEC-0300): the person agreed to end everything
     /// that runs in it.
     /// 1. Take the shell under the lock, so no restart and no key comes after it: from then on
     ///    no shell starts, keys are dropped, and every later request waits for this one.
-    /// 2. List what runs, outside the lock (it takes a while), to tell the window, and to know
-    ///    which programs are under the shell (`session::end_session`).
+    /// 2. List what runs, outside the lock (it takes a while), to tell the window.
     ///
     /// `Ending::finish` then ends what was taken. A request that comes once an end was taken
     /// waits for that end.
     pub fn begin_end(&self) -> Ending {
-        self.begin_end_with(walk)
+        let job = Arc::clone(&self.job);
+        self.begin_end_with(move |session| {
+            let process = session.map(|session| &session.process);
+            procs::in_terminal(
+                &job,
+                process.and_then(|process| process.pid()),
+                process.and_then(|process| process.console()),
+            )
+        })
     }
 
-    fn begin_end_with(&self, walk: impl FnOnce(Root, &[Earlier]) -> Option<Vec<Found>>) -> Ending {
-        let (root, session, earlier, listing) = {
+    fn begin_end_with(&self, list: impl FnOnce(Option<&Session>) -> Option<Vec<Found>>) -> Ending {
+        let (session, listing) = {
             let mut inner = lock(&self.shared);
             if let Some(quit) = &inner.quit {
                 let quit = Arc::clone(quit);
                 drop(inner);
                 return Ending::joined(&quit);
             }
-            let root = inner.root();
             let quit = Quit::new();
             inner.quit = Some(Arc::clone(&quit));
-            let earlier = std::mem::take(&mut inner.earlier);
-            (root, inner.session.take(), earlier, Listing::new(&quit))
+            (inner.session.take(), Listing::new(&quit))
         };
-        let found = walk(root, &earlier);
-        Ending::owner(session, found, earlier, listing)
+        let found = list(session.as_ref());
+        Ending::owner(session, found, Arc::clone(&self.job), listing)
     }
 
     /// Lets go of every client: each one gets the events it has not had yet, and then no more.
@@ -623,38 +532,13 @@ impl Terminal {
     }
 }
 
-/// The programs in the terminal, found from `root` and under each shell in `earlier`. None if
-/// that cannot be found out.
-fn walk(root: Root, earlier: &[Earlier]) -> Option<Vec<Found>> {
-    let mut found = match root {
-        Root::Nothing => Some(Vec::new()),
-        Root::Shell(shell, process) => procs::walk_in(&shell, process.console()),
-        Root::Left(shell, process) => procs::walk_ended_in(&shell, process.console()),
-        Root::Unknown => None,
-    }?;
-    for shell in earlier {
-        for program in procs::under_held(&shell.shell)? {
-            if !found.iter().any(|f| f.program == program) {
-                found.push(Found {
-                    program,
-                    descendant: true,
-                });
-            }
-        }
-    }
-    Some(found)
-}
-
 fn programs(found: Option<&[Found]>) -> Programs {
     match found {
         Some(found) => Programs {
             known: true,
             programs: found.iter().map(|f| f.program.clone()).collect(),
         },
-        None => Programs {
-            known: false,
-            programs: Vec::new(),
-        },
+        None => unknown(),
     }
 }
 
