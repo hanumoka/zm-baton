@@ -3,8 +3,9 @@
 //! down and check the program is gone (zm-docs DEC-0289 2, DEC-0290 1, DEC-0300). Also: a
 //! window of another protocol version is refused before it can ask for anything, the shell's
 //! last output comes before the news that it ended, a client that attaches later gets its exit
-//! code at the same place in the record, a shell that cannot be restarted leaves the record,
-//! and a program the shell left on its console keeps the terminal until it ends: Windows
+//! code at the same place in the record, a size asked for once the shell ended changes neither
+//! the record nor the windows, a shell that cannot be restarted leaves the record, and a
+//! program the shell left on its console keeps the terminal until it ends: Windows
 //! closes the console once nothing is attached to it (`conpty`). A program the shell started
 //! in a console of its own through another program that ended is still listed once the shell
 //! ended (the terminal's job, `procs::Job`), and two windows that ask to quit at once both get
@@ -423,7 +424,14 @@ async fn exit_code_follows_the_last_output() {
         screen.text()
     );
 
-    // 2. No new shell can be started: the client is told, and nothing is reset.
+    // 2. A smaller window asks for its size: no window is told, and the record keeps the last
+    //    screen at its size (round 20 of the PR #64 review, finding 224). No new shell can be
+    //    started: the client is told, and nothing is reset. The core answers in turn, so a
+    //    size it sent would come before the answer.
+    first
+        .send(Frame::Control(Control::Resize { cols: 59, rows: 10 }))
+        .await
+        .unwrap();
     first.send(Frame::Control(Control::Restart)).await.unwrap();
     let answer = timeout(WAIT, async {
         loop {
@@ -435,6 +443,9 @@ async fn exit_code_follows_the_last_output() {
                 }
                 Some(Ok(Frame::Output(bytes))) => {
                     panic!("output after a failed restart: {bytes:?}")
+                }
+                Some(Ok(Frame::Control(Control::Resized { rows, cols }))) => {
+                    panic!("a size once the shell ended: {rows}x{cols}")
                 }
                 Some(Ok(_)) => {}
                 other => panic!("connection ended: {other:?}"),
@@ -449,6 +460,7 @@ async fn exit_code_follows_the_last_output() {
     let mut second = open(&endpoint).await;
     let (later, ended) = attach_and_end(&mut second).await;
     assert!(later.text().contains("timo-last"), "{}", later.text());
+    assert_eq!(later.parser.screen().size(), (size(ROWS), size(COLS)));
     assert_eq!(ended, Some(Some(7)));
 
     // 4. Nothing runs: the core says so and ends. The window still attached is told that it

@@ -23,6 +23,8 @@
 //! from one locked moment, so nothing is lost or sent twice. Size changes reach every client
 //! the same way, between the output they came between (`Event::Resized`): a window changes its
 //! size only when the core tells it, so it reads every byte at the size the record has for it.
+//! Once the shell ended with all of its output, a size asked for waits for the next shell: the
+//! last screen stays at the size it was written at (`Terminal::resize`).
 //!
 //! The core answers the terminal queries it knows itself, attached window or not (see
 //! `replies`); the window leaves those to the core. So an answer never depends on a window
@@ -119,6 +121,8 @@ struct Inner {
     record: Record,
     rows: u16,
     cols: u16,
+    /// The size a window asked for once the last shell ended: the next shell starts at it.
+    wanted: Option<(u16, u16)>,
     subscribers: Vec<UnboundedSender<Event>>,
     session: Option<Session>,
     /// The OS said the shell ended, and its console is kept for the programs it left (see the
@@ -146,6 +150,7 @@ impl Inner {
             record: Record::new(rows, cols),
             rows,
             cols,
+            wanted: None,
             subscribers: Vec::new(),
             session: None,
             left: false,
@@ -438,18 +443,27 @@ impl Terminal {
     /// Once Timo took the end, a size asked for changes nothing: the console may be gone, and
     /// the record keeps the size its output was written at (round 14 of the PR #64 review,
     /// finding 170).
+    ///
+    /// Once the shell ended with all of its output, no program has the console: the size is
+    /// kept for the next shell (`restart`), and the record, the clients and the screen keep
+    /// the last screen at the size it was written at. A window changes its size when the core
+    /// says so, and xterm.js drops the lines below the cursor when it gets fewer rows: a
+    /// smaller window that attached then took the last lines of that screen from every window,
+    /// also from one that attached later (round 20 of the PR #64 review, finding 224).
     pub fn resize(&self, rows: u16, cols: u16) -> io::Result<()> {
         let mut inner = lock(&self.shared);
         if inner.quit.is_some() {
             return Ok(());
         }
         let (rows, cols) = (rows.max(1), cols.max(1));
+        let Some(session) = &inner.session else {
+            inner.wanted = Some((rows, cols));
+            return Ok(());
+        };
         if (rows, cols) == (inner.rows, inner.cols) {
             return Ok(());
         }
-        if let Some(session) = &inner.session {
-            session.pty.resize(rows, cols)?;
-        }
+        session.pty.resize(rows, cols)?;
         inner.rows = rows;
         inner.cols = cols;
         inner.screens.set_size(non_zero(rows), non_zero(cols));
@@ -469,9 +483,10 @@ impl Terminal {
         }
     }
 
-    /// Starts a new shell if the last one ended (`Inner::may_restart`), in the same job.
-    /// Attached clients get a reset and then `ShellStarted`. Returns false if a shell was
-    /// already running: then nothing is sent. If no shell can be started, nothing changes:
+    /// Starts a new shell if the last one ended (`Inner::may_restart`), in the same job, at the
+    /// size a window asked for since then, if one did (`resize`). Attached clients get a
+    /// reset, then that size if it differs (`Resized`, on an empty screen), then
+    /// `ShellStarted`. Returns false if a shell was already running: then nothing is sent. If no shell can be started, nothing changes:
     /// the record and the screen stay, and the attempt's threads, if any started, change
     /// nothing either.
     pub fn restart(&self) -> io::Result<bool> {
@@ -480,15 +495,9 @@ impl Terminal {
             return Ok(false);
         }
         let next = inner.next_generation();
+        let (rows, cols) = inner.wanted.unwrap_or((inner.rows, inner.cols));
         // The new shell's threads wait for this lock, so they start with the new generation.
-        let started = spawn_session(
-            &self.shared,
-            next,
-            inner.rows,
-            inner.cols,
-            &(self.command)(),
-            &self.job,
-        );
+        let started = spawn_session(&self.shared, next, rows, cols, &(self.command)(), &self.job);
         let session = match started {
             Ok(session) => session,
             Err(failed) => {
@@ -497,11 +506,16 @@ impl Terminal {
             }
         };
         inner.generation = next;
+        let resized = (rows, cols) != (inner.rows, inner.cols);
+        (inner.rows, inner.cols, inner.wanted) = (rows, cols, None);
         inner.reset();
         inner.session = Some(session);
-        // Clients that stay attached reset their terminal; the new record starts empty,
-        // which a client that attaches later reads as a reset terminal.
+        // Clients that stay attached reset their terminal; the new record starts empty at the
+        // new shell's size, which a client that attaches later reads as a reset terminal.
         inner.broadcast(Event::Output(Bytes::from_static(b"\x1bc")));
+        if resized {
+            inner.broadcast(Event::Resized { rows, cols });
+        }
         inner.broadcast(Event::ShellStarted);
         Ok(true)
     }

@@ -698,6 +698,80 @@ fn a_size_the_pty_refuses_changes_nothing_and_is_tried_again() {
     );
 }
 
+/// Once the shell ended with all of its output, a size asked for changes nothing a window
+/// shows: the record, the clients and the screen keep the last screen at the size it was
+/// written at, and the size waits for the next shell, also after one that could not start
+/// (round 20 of the PR #64 review, finding 224).
+#[test]
+fn a_size_asked_for_once_the_shell_ended_waits_for_the_next_shell() {
+    let terminal = ended_terminal();
+    let mut live = terminal.attach().unwrap().events;
+    terminal.resize(10, 59).unwrap();
+    assert!(events(&mut live).is_empty(), "no size is sent");
+    {
+        let inner = lock(&terminal.shared);
+        assert_eq!(
+            (inner.rows, inner.cols, inner.wanted),
+            (24, 80, Some((10, 59)))
+        );
+        let resized = inner
+            .record
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::Resize { .. }));
+        assert!(!resized, "no size is recorded");
+    }
+    let later = terminal.attach().unwrap().record;
+    assert_eq!((later.rows, later.cols), (24, 80));
+    assert!(terminal.restart().is_err());
+    assert_eq!(lock(&terminal.shared).wanted, Some((10, 59)));
+}
+
+/// The next shell starts at the size asked for once the last one ended, and a window still
+/// attached gets it on the screen the reset emptied, before `ShellStarted` (round 20 of the
+/// PR #64 review, finding 224). Real shells, in a real pseudoconsole, that end at once.
+#[test]
+fn the_next_shell_starts_at_the_size_asked_for_once_the_last_ended() {
+    let command: ShellCommand = Arc::new(|| {
+        let mut command = Command::new("cmd.exe");
+        command.args(["/d", "/c", "exit 0"]);
+        command
+    });
+    let terminal = Terminal::start(24, 80, command).unwrap();
+    let mut live = terminal.attach().unwrap().events;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if lock(&terminal.shared).ended.is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the shell did not end"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    terminal.resize(10, 59).unwrap();
+    let before = events(&mut live);
+    let resized = before
+        .iter()
+        .any(|event| matches!(event, Event::Resized { .. }));
+    assert!(!resized, "{before:?}");
+
+    assert!(terminal.restart().unwrap());
+    let told = events(&mut live);
+    assert_eq!(
+        told[..3],
+        [
+            Event::Output(Bytes::from_static(b"\x1bc")),
+            Event::Resized { rows: 10, cols: 59 },
+            Event::ShellStarted,
+        ]
+    );
+    let inner = lock(&terminal.shared);
+    let sizes = (inner.rows, inner.cols, inner.record.rows, inner.record.cols);
+    assert_eq!((sizes, inner.wanted), ((10, 59, 10, 59), None));
+}
+
 /// On a Windows that cannot release a console, no shell starts: what releases a console is
 /// found before anything starts (round 10 of the PR #64 review, finding 130).
 #[test]

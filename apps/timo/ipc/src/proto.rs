@@ -66,7 +66,13 @@ use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 /// it from the request; the number does not tell the two apart, so a window of this build
 /// refuses both (round 19, finding 215). A version 8 window is refused too: the window of
 /// `fcbe18f` skipped the last size change when its connection ended (round 18, finding 208).
-pub const PROTOCOL_VERSION: u32 = 9;
+///
+/// 10: once the shell ended with all of its output, the core keeps a size asked for for the
+/// next shell, and the last screen stays at the size it was written at. A version 9 core
+/// recorded the size and sent it to every window, which dropped the lines below the cursor
+/// (round 20, finding 224). A version 9 window writes Timo's notices into the terminal, over
+/// the lines below the cursor (finding 225); this build shows them under the terminal.
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// The message of the `Error` a core answers `Attach` with once it accepted a request to end
 /// its terminal: the window would only see the terminal end, so it is told why instead and

@@ -19,6 +19,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 vi.mock('@xterm/xterm/css/xterm.css', () => ({}));
 
+import { DROPPED } from './messages';
 import { TerminalView } from './terminal';
 
 const encoder = new TextEncoder();
@@ -36,11 +37,16 @@ const event = (event: object) => message(1, encoder.encode(JSON.stringify(event)
 
 async function attached(term: Terminal) {
   const problems: (string | null)[] = [];
-  const view = new TerminalView(null, { onProblem: (problem) => problems.push(problem) }, term);
+  let shown: readonly string[] = [];
+  const view = new TerminalView(
+    null,
+    { onProblem: (problem) => problems.push(problem), onNotices: (notices) => (shown = notices) },
+    term,
+  );
   const before = tauri.channels.length;
   await view.attach();
   const channel = tauri.channels[before];
-  return { view, problems, send: (data: ArrayBuffer) => channel.onmessage(data) };
+  return { view, problems, notices: () => shown, send: (data: ArrayBuffer) => channel.onmessage(data) };
 }
 
 function lines(term: Terminal): string[] {
@@ -81,14 +87,14 @@ describe('the end of a connection', () => {
     expect(term.cols).toBe(8);
     const shown = lines(term);
     expect(shown.slice(0, 2)).toEqual(['12345678', 'Z']);
-    expect(shown.join('')).toContain('끝');
+    expect(problems.at(-1)).toContain('끝');
   });
 });
 
 describe('a window that gets output faster than it draws', () => {
   it('draws all of it, the last bytes too, and says nothing was dropped (round 18, finding 209)', async () => {
     const term = new Terminal({ cols: 80, rows: 5, scrollback: 10, allowProposedApi: true });
-    const { problems, send } = await attached(term);
+    const { problems, notices, send } = await attached(term);
     send(event({ type: 'attached', cols: 80, rows: 5 }));
     send(event({ type: 'live' }));
     // 60 MB at once, more than xterm.js keeps in its write queue (50,000,000).
@@ -99,9 +105,8 @@ describe('a window that gets output faster than it draws', () => {
     send(event({ type: 'disconnected' }));
     await until(() => problems.some((problem) => problem !== null));
 
-    const shown = lines(term).join('\n');
-    expect(shown).toContain('timo-end-209');
-    expect(shown).not.toContain('그리지 못했습니다');
+    expect(lines(term).join('\n')).toContain('timo-end-209');
+    expect(notices()).not.toContain(DROPPED);
     expect(problems.at(-1)).not.toContain('그리지 못했습니다');
   }, 120_000);
 
@@ -113,18 +118,20 @@ describe('a window that gets output faster than it draws', () => {
       if (refuse && typeof data !== 'string') throw new Error('write data discarded');
       write(data, callback);
     }) as Terminal['write'];
-    const { problems, send } = await attached(term);
+    const { problems, notices, send } = await attached(term);
     send(event({ type: 'attached', cols: 40, rows: 6 }));
     send(event({ type: 'live' }));
     refuse = true;
     send(output('lost'));
     refuse = false;
+    expect(notices()).toEqual([DROPPED]);
     send(event({ type: 'ended', message: '모두 받았습니다.' }));
     send(event({ type: 'disconnected' }));
     await until(() => problems.some((problem) => problem !== null));
 
-    expect(lines(term).join('')).toContain('그리지 못했습니다');
+    // The warning says it again, so the notice goes.
     expect(problems.at(-1)).toContain('그리지 못했습니다');
+    expect(notices()).toEqual([]);
   });
 });
 
@@ -199,5 +206,105 @@ describe('a connection that ended', () => {
     expect(inside(view).live).toBe(false);
     expect(problems.at(-1)).toContain('모두 받았습니다.');
     expect(problems.at(-1)).toContain('그리지 못했습니다');
+  });
+});
+
+describe("Timo's notices", () => {
+  it('are said under the terminal, and every line of the last screen stays (round 20, finding 225)', async () => {
+    const term = new Terminal({ cols: 80, rows: 30, allowProposedApi: true });
+    const { problems, notices, send } = await attached(term);
+    send(event({ type: 'attached', cols: 80, rows: 30 }));
+    // KEEP-ME on line 4, the cursor on line 3.
+    send(output('\x1b[4;1HKEEP-ME\x1b[3;1H'));
+    send(event({ type: 'live' }));
+    send(event({ type: 'shell_exited', code: 0 }));
+    send(event({ type: 'ended', message: '끝났습니다.' }));
+    expect(notices()).toEqual(['셸이 끝났습니다 (종료 코드 0). Enter를 누르면 새 셸을 엽니다.', '티모: 끝났습니다.']);
+    send(event({ type: 'disconnected' }));
+    await until(() => problems.some((problem) => problem !== null));
+
+    const shown = lines(term);
+    expect(shown[3]).toBe('KEEP-ME');
+    expect(shown.join('')).not.toContain('끝났습니다');
+    expect(problems.at(-1)).toContain('끝났습니다.');
+    // Why the connection closed is in the warning; that the shell ended stays a notice.
+    expect(notices()).toEqual(['셸이 끝났습니다 (종료 코드 0). Enter를 누르면 새 셸을 엽니다.']);
+  });
+
+  it('leave the alternate screen whole, ended on its last line in a scroll region (round 20, finding 225)', async () => {
+    const term = new Terminal({ cols: 80, rows: 30, allowProposedApi: true });
+    const { problems, notices, send } = await attached(term);
+    send(event({ type: 'attached', cols: 80, rows: 30 }));
+    send(output('\x1b[?1049h\x1b[1;1HFIRST-ROW\x1b[29;30r\x1b[30;1H'));
+    send(event({ type: 'live' }));
+    send(event({ type: 'core_error', message: '문제' }));
+    send(event({ type: 'ended', message: '끝' }));
+    send(event({ type: 'disconnected' }));
+    await until(() => problems.some((problem) => problem !== null));
+
+    expect(term.buffer.active.type).toBe('alternate');
+    expect(lines(term)[0]).toBe('FIRST-ROW');
+    expect(notices()).toEqual(['티모 코어: 문제']);
+  });
+
+  it('start again with the screen: a new shell, a new record', async () => {
+    const term = new Terminal({ cols: 20, rows: 5, allowProposedApi: true });
+    const { notices, send } = await attached(term);
+    send(event({ type: 'attached', cols: 20, rows: 5 }));
+    send(event({ type: 'shell_exited', code: null }));
+    send(event({ type: 'live' }));
+    expect(notices()).toEqual(['셸이 끝났습니다. Enter를 누르면 새 셸을 엽니다.']);
+    send(output('\x1bc'));
+    send(event({ type: 'shell_started' }));
+    expect(notices()).toEqual([]);
+    send(event({ type: 'core_error', message: '문제' }));
+    send(event({ type: 'attached', cols: 20, rows: 5 }));
+    expect(notices()).toEqual([]);
+  });
+
+  it('say that the screen misses output when xterm.js refuses a step of the record (round 20, finding 226)', async () => {
+    const term = new Terminal({ cols: 20, rows: 5, allowProposedApi: true });
+    const write = term.write.bind(term);
+    let refuse = false;
+    term.write = ((data: string | Uint8Array, callback?: () => void) => {
+      if (refuse && data.length === 0) throw new Error('write data discarded');
+      write(data, callback);
+    }) as Terminal['write'];
+    const { problems, notices, send } = await attached(term);
+    send(event({ type: 'attached', cols: 20, rows: 5 }));
+    send(event({ type: 'live' }));
+    refuse = true;
+    send(event({ type: 'resized', cols: 8, rows: 5 }));
+    refuse = false;
+    expect(notices()).toEqual([DROPPED]);
+    send(event({ type: 'disconnected' }));
+    await until(() => problems.some((problem) => problem !== null));
+    expect(problems.at(-1)).toContain('그리지 못했습니다');
+  });
+});
+
+describe('the end of a connection behind a long queue', () => {
+  it('stops keys and sizes as it comes, before the output ahead of it is handed over (round 20, finding 227)', async () => {
+    const term = new Terminal({ cols: 20, rows: 5, allowProposedApi: true });
+    const { view, problems, send } = await attached(term);
+    send(event({ type: 'attached', cols: 20, rows: 5 }));
+    send(event({ type: 'live' }));
+    await until(() => inside(view).live);
+    const [keys, sizes] = [sent('send_input'), sent('resize')];
+    // 19 pieces of 64 KiB: more than the window hands xterm.js ahead, so the end waits in its
+    // queue.
+    const piece = new Uint8Array(64 * 1024).fill(0x78);
+    for (let i = 0; i < 19; i++) send(output(piece));
+    send(event({ type: 'disconnected' }));
+    expect(inside(view).live).toBe(true);
+    term.input('b');
+    const proposed = vi.spyOn(FitAddon.prototype, 'proposeDimensions').mockReturnValue({ cols: 30, rows: 8 });
+    try {
+      inside(view).fitToWindow();
+    } finally {
+      proposed.mockRestore();
+    }
+    expect([sent('send_input'), sent('resize')]).toEqual([keys, sizes]);
+    await until(() => problems.some((problem) => problem !== null));
   });
 });

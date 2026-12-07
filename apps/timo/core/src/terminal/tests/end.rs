@@ -664,18 +664,112 @@ async fn a_connection_gets_one_list_at_a_time_in_turn() {
     server.await.unwrap();
 }
 
+type Window = tokio_util::codec::Framed<tokio::io::DuplexStream, timo_ipc::FrameCodec>;
+
+/// How long a test waits for the terminal or a window: a change that stops one fails within it
+/// (round 20 of the PR #64 review, finding 228).
+const STEP: Duration = Duration::from_secs(10);
+
+/// A window connected to `terminal` through the server, which said hello and asked to attach.
+async fn window(
+    terminal: &Arc<Terminal>,
+    attached: &crate::server::Attached,
+) -> (Window, tokio::task::JoinHandle<()>) {
+    use futures_util::SinkExt;
+    use timo_ipc::{Control, Frame, FrameCodec, PROTOCOL_VERSION};
+
+    let (client, core) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(crate::server::handle(
+        Box::new(core),
+        Arc::clone(terminal),
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::clone(attached),
+    ));
+    let mut conn = tokio_util::codec::Framed::new(client, FrameCodec::new());
+    let hello = Control::Hello {
+        protocol: PROTOCOL_VERSION,
+        client: "test".into(),
+    };
+    conn.send(Frame::Control(hello)).await.unwrap();
+    conn.send(Frame::Control(Control::Attach {})).await.unwrap();
+    (conn, server)
+}
+
+/// Reads a window until `last`, within `STEP`: what it was told, and its output.
+async fn read_until(
+    conn: &mut Window,
+    last: timo_ipc::Control,
+) -> (Vec<timo_ipc::Control>, Vec<u8>) {
+    use futures_util::StreamExt;
+    use timo_ipc::Frame;
+
+    let (mut told, mut bytes) = (Vec::new(), Vec::new());
+    let read = async {
+        loop {
+            match conn.next().await {
+                Some(Ok(Frame::Output(output))) => bytes.extend_from_slice(&output),
+                Some(Ok(Frame::Control(control))) => {
+                    let done = control == last;
+                    told.push(control);
+                    if done {
+                        return;
+                    }
+                }
+                other => panic!("ended after {told:?}: {other:?}"),
+            }
+        }
+    };
+    tokio::time::timeout(STEP, read)
+        .await
+        .unwrap_or_else(|_| panic!("{last:?} did not come"));
+    (told, bytes)
+}
+
+fn has(bytes: &[u8], piece: &[u8]) -> bool {
+    bytes.windows(piece.len()).any(|window| window == piece)
+}
+
+/// Takes the end, then the shell writes `after` and its output ends, and the end lets go of the
+/// clients: output written after the end was taken.
+async fn end_then_write(
+    terminal: &Arc<Terminal>,
+    late: mpsc::Sender<Vec<u8>>,
+    output: thread::JoinHandle<bool>,
+    after: &'static [u8],
+) {
+    let ending = Arc::clone(terminal);
+    tokio::task::spawn_blocking(move || {
+        let end = ending.begin_end_with(|_| Some(Vec::new()));
+        late.send(after.to_vec()).unwrap();
+        drop(late);
+        assert!(output.join().unwrap());
+        assert!(end.finish());
+        ending.close_clients();
+    })
+    .await
+    .unwrap();
+}
+
+/// Whether the count of windows the end waits for stays above 0 for 100 ms.
+async fn still_waited_for(count: &mut tokio::sync::watch::Receiver<usize>) -> bool {
+    tokio::time::timeout(
+        Duration::from_millis(100),
+        count.wait_for(|count| *count == 0),
+    )
+    .await
+    .is_err()
+}
+
 /// A window that asks to attach as the end comes is waited for, and gets the output the shell
 /// wrote after the end was taken. The terminal attaches it and stops before `attach` returns;
 /// meanwhile the end is taken, the shell writes, and the end lets go of the clients. Counted
 /// only once `attach` returned, the window was not waited for, and got 65,536 of 1,048,589
 /// bytes (round 18 of the PR #64 review, finding 207). The attach is held by a gate, not timed
 /// with sleeps (round 19, finding 223), and the output comes only once the end was taken
-/// (finding 221).
+/// (finding 221). Each wait has a limit (round 20, finding 228).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_window_attached_as_the_end_comes_is_waited_for() {
-    use futures_util::{SinkExt, StreamExt};
-    use timo_ipc::{Control, Frame, FrameCodec, PROTOCOL_VERSION};
-    use tokio_util::codec::Framed;
+    use timo_ipc::Control;
 
     let (mut terminal, _keys, _seen) = terminal();
     let (attached_now, is_attached) = std::sync::mpsc::channel();
@@ -686,65 +780,25 @@ async fn a_window_attached_as_the_end_comes_is_waited_for() {
     let (late, reader) = mpsc::channel();
     let output = thread::spawn(move || read_output(&mut Later(reader), &shared, 0));
     let attached = crate::server::attached();
-    let (client, core) = tokio::io::duplex(64 * 1024);
-    let server = tokio::spawn(crate::server::handle(
-        Box::new(core),
-        Arc::clone(&terminal),
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::clone(&attached),
-    ));
-    let mut conn = Framed::new(client, FrameCodec::new());
-    let hello = Control::Hello {
-        protocol: PROTOCOL_VERSION,
-        client: "test".into(),
-    };
-    conn.send(Frame::Control(hello)).await.unwrap();
-    conn.send(Frame::Control(Control::Attach {})).await.unwrap();
-    tokio::task::spawn_blocking(move || is_attached.recv())
+    let (mut conn, server) = window(&terminal, &attached).await;
+    tokio::task::spawn_blocking(move || is_attached.recv_timeout(STEP))
         .await
         .unwrap()
-        .expect("the terminal attached the window");
+        .expect("the terminal did not attach the window in time");
 
     // The terminal attached the window, and `attach` has not returned yet.
-    let ending = Arc::clone(&terminal);
-    tokio::task::spawn_blocking(move || {
-        let end = ending.begin_end_with(|_| Some(Vec::new()));
-        late.send(b"timo-after-end-221\r\n".to_vec()).unwrap();
-        drop(late);
-        assert!(output.join().unwrap());
-        assert!(end.finish());
-        ending.close_clients();
-    })
-    .await
-    .unwrap();
+    end_then_write(&terminal, late, output, b"timo-after-end-221\r\n").await;
     let mut count = attached.subscribe();
-    let waited = tokio::time::timeout(
-        Duration::from_millis(100),
-        count.wait_for(|count| *count == 0),
-    )
-    .await
-    .is_ok();
-    assert!(!waited, "the end did not wait for the window");
+    assert!(
+        still_waited_for(&mut count).await,
+        "the end did not wait for the window"
+    );
 
     go_on.send(()).unwrap();
-    let (mut told, mut bytes) = (Vec::new(), Vec::new());
-    loop {
-        match conn.next().await {
-            Some(Ok(Frame::Output(output))) => bytes.extend_from_slice(&output),
-            Some(Ok(Frame::Control(control))) => {
-                let ended = control == Control::Ended;
-                told.push(control);
-                if ended {
-                    break;
-                }
-            }
-            other => panic!("ended after {told:?}: {other:?}"),
-        }
-    }
+    let (told, bytes) = read_until(&mut conn, Control::Ended).await;
     assert!(told.contains(&Control::Live), "{told:?}");
-    let after = b"timo-after-end-221";
     assert!(
-        bytes.windows(after.len()).any(|piece| piece == after),
+        has(&bytes, b"timo-after-end-221"),
         "the output after the end is missing: {:?}",
         String::from_utf8_lossy(&bytes)
     );
@@ -754,4 +808,44 @@ async fn a_window_attached_as_the_end_comes_is_waited_for() {
         .expect("let go of once the window closed")
         .unwrap();
     server.await.unwrap();
+}
+
+/// Two windows live before the end both get the output the shell wrote after the end was
+/// taken, before `Ended`; the end waits for the slow one once the fast one closed (round 20 of
+/// the PR #64 review, finding 231: the test above has one window, and the end-to-end test of
+/// two windows cannot tell output written after the end was taken).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_windows_get_the_output_written_after_the_end() {
+    use timo_ipc::Control;
+
+    let (terminal, _keys, _seen) = terminal();
+    let terminal = Arc::new(terminal);
+    let shared = Arc::clone(&terminal.shared);
+    let (late, reader) = mpsc::channel();
+    let output = thread::spawn(move || read_output(&mut Later(reader), &shared, 0));
+    let attached = crate::server::attached();
+    let (mut fast, fast_server) = window(&terminal, &attached).await;
+    let (mut slow, slow_server) = window(&terminal, &attached).await;
+    read_until(&mut fast, Control::Live).await;
+    read_until(&mut slow, Control::Live).await;
+
+    end_then_write(&terminal, late, output, b"timo-after-end-231\r\n").await;
+    let (_, bytes) = read_until(&mut fast, Control::Ended).await;
+    assert!(has(&bytes, b"timo-after-end-231"), "the fast window");
+    drop(fast);
+    fast_server.await.unwrap();
+    let mut count = attached.subscribe();
+    assert!(
+        still_waited_for(&mut count).await,
+        "the end did not wait for the slow window"
+    );
+
+    let (_, bytes) = read_until(&mut slow, Control::Ended).await;
+    assert!(has(&bytes, b"timo-after-end-231"), "the slow window");
+    drop(slow);
+    tokio::time::timeout(Duration::from_secs(5), count.wait_for(|count| *count == 0))
+        .await
+        .expect("let go of once the slow window closed")
+        .unwrap();
+    slow_server.await.unwrap();
 }

@@ -141,8 +141,8 @@ pub enum Step {
         cols: u16,
     },
     /// The shell ended here (`ShellExited`), with its exit code if the OS gave one. A window
-    /// writes its notice at this place, so a later size change wraps it the same way for a
-    /// window that stayed attached and for one that attaches later.
+    /// says so under its terminal once it read the record to this place, as a window that
+    /// stayed attached did.
     Exited(Option<u32>),
 }
 
