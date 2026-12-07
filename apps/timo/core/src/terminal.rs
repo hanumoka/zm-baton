@@ -56,7 +56,7 @@ use crate::stream::{CANCEL, Held, SevenBit};
 mod session;
 
 pub use session::Ending;
-use session::{Drained, Listing, Quit, Session, spawn_session, unknown};
+use session::{Drained, Listing, Process, Quit, Session, spawn_session, unknown};
 
 /// Lines kept above the screen. The window keeps the same number.
 pub const SCROLLBACK_LINES: usize = 2000;
@@ -467,8 +467,8 @@ impl Terminal {
 
     /// Programs running besides the shell (zm-docs DEC-0290 2): every program started in the
     /// terminal that runs, by any of its shells, and every other program attached to its
-    /// console (`procs::in_terminal`). Unknown if that cannot be read, and once an end was
-    /// taken: the end has the shell, and says what ran when it took it.
+    /// console (`list_in`). Unknown if that cannot be read, and once an end was taken: the end
+    /// has the shell, and says what ran when it took it.
     pub fn running_programs(&self) -> Programs {
         let process = {
             let inner = lock(&self.shared);
@@ -480,12 +480,7 @@ impl Terminal {
                 .as_ref()
                 .map(|session| Arc::clone(&session.process))
         };
-        let found = procs::in_terminal(
-            &self.job,
-            process.as_ref().and_then(|process| process.pid()),
-            process.as_ref().and_then(|process| process.console()),
-        );
-        programs(found.as_deref())
+        programs(list_in(&self.job, process.as_deref()).as_deref())
     }
 
     /// Starts ending the terminal (zm-docs DEC-0300): the person agreed to end everything
@@ -499,12 +494,7 @@ impl Terminal {
     pub fn begin_end(&self) -> Ending {
         let job = Arc::clone(&self.job);
         self.begin_end_with(move |session| {
-            let process = session.map(|session| &session.process);
-            procs::in_terminal(
-                &job,
-                process.and_then(|process| process.pid()),
-                process.and_then(|process| process.console()),
-            )
+            list_in(&job, session.map(|session| session.process.as_ref()))
         })
     }
 
@@ -521,7 +511,13 @@ impl Terminal {
             (inner.session.take(), Listing::new(&quit))
         };
         let found = list(session.as_ref());
-        Ending::owner(session, found, Arc::clone(&self.job), listing)
+        Ending::owner(
+            Arc::clone(&self.shared),
+            session,
+            found,
+            Arc::clone(&self.job),
+            listing,
+        )
     }
 
     /// Lets go of every client: each one gets the events it has not had yet, and then no more.
@@ -530,6 +526,19 @@ impl Terminal {
     pub fn close_clients(&self) {
         lock(&self.shared).subscribers.clear();
     }
+}
+
+/// What runs in the terminal (`procs::in_terminal`): the programs in its `job`, and those
+/// attached to the console of the shell `process` whose session still holds it. While a
+/// console is held but the core has not found it yet (`session::Process::console`), what is
+/// attached to it cannot be found out, and the answer is unknown: no console is not the same
+/// as a console not found (round 10 of the PR #64 review, finding 131).
+fn list_in(job: &Job, process: Option<&Process>) -> Option<Vec<Found>> {
+    let Some(process) = process else {
+        return procs::in_terminal(job, None, None);
+    };
+    let console = process.console()?;
+    procs::in_terminal(job, process.pid(), Some(console))
 }
 
 fn programs(found: Option<&[Found]>) -> Programs {

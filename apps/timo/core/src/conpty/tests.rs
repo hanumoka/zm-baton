@@ -48,6 +48,29 @@ fn an_argument_with_a_nul_is_refused() {
     assert!(command.command_line(Path::new("cmd.exe")).is_err());
 }
 
+/// A program is a full path or a bare name looked for in PATH; a path that names a folder
+/// but is not full, or a program with a NUL, is refused before anything starts (round 10 of
+/// the PR #64 review, finding 135).
+#[test]
+fn a_program_that_is_neither_a_full_path_nor_a_bare_name_is_refused() {
+    for program in [
+        r"tools\shell.exe",
+        r".\cmd.exe",
+        r"\Windows\System32\cmd.exe",
+        r"C:cmd.exe",
+        "cmd\0.exe",
+    ] {
+        let refused = Command::new(program).resolve();
+        assert_eq!(
+            refused.map_err(|e| e.kind()).unwrap_err(),
+            io::ErrorKind::InvalidInput,
+            "{program:?}"
+        );
+    }
+    let full = Command::new("cmd").resolve().unwrap();
+    assert_eq!(Command::new(&full).resolve().unwrap(), full);
+}
+
 /// What `released` started: kept until the test ends.
 struct Started {
     shell: Child,
@@ -75,7 +98,7 @@ fn released(line: &str) -> Started {
     let mut command = Command::new("cmd");
     command.args(["/d", "/c", line]);
     let shell = console.spawn(&command, &job).unwrap();
-    console.release().unwrap();
+    console.release(Release::find().unwrap()).unwrap();
     // The console asks where the cursor is before the shell runs; the core answers that in
     // Timo (`replies`).
     input.write_all(b"\x1b[1;1R").unwrap();

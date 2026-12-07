@@ -81,13 +81,30 @@ impl Command {
         self
     }
 
-    /// The program's path: as given if it names a folder, otherwise the first match in a
+    /// The program's path: as given if it is a full path, otherwise the first match in a
     /// folder of PATH that is a full path, as given or with `.exe`. The core's own folder and
-    /// the current one are not searched.
+    /// the current one are not searched. A path that names a folder but is not full is
+    /// refused, and so is a program that holds a NUL (round 10 of the PR #64 review, finding
+    /// 135).
     fn resolve(&self) -> io::Result<PathBuf> {
+        if self.program.encode_wide().any(|c| c == 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the program holds a NUL: {:?}", self.program),
+            ));
+        }
         let program = Path::new(&self.program);
-        if program.is_absolute() || program.components().count() > 1 {
+        if program.is_absolute() {
             return Ok(program.to_owned());
+        }
+        if program.components().count() > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} names a folder but is not a full path",
+                    program.display()
+                ),
+            ));
         }
         let with_exe = program
             .extension()
@@ -257,6 +274,29 @@ fn raw(handle: &OwnedHandle) -> HANDLE {
 
 type ReleaseFn = unsafe extern "system" fn(HPCON) -> i32;
 
+/// How this Windows releases a console (`ReleasePseudoConsole`). Found before a shell starts,
+/// so that on a Windows without it no shell starts at all (round 10 of the PR #64 review,
+/// finding 130).
+#[derive(Clone, Copy)]
+pub struct Release(ReleaseFn);
+
+impl Release {
+    /// Err if this Windows cannot release a console (before Windows 11 24H2).
+    pub fn find() -> io::Result<Self> {
+        release_fn().map(Self).ok_or_else(unsupported)
+    }
+}
+
+/// Why no shell starts on a Windows without `ReleasePseudoConsole`.
+pub fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Timo needs Windows 11 24H2 (build 26100), Windows Server 2025 or later: this Windows \
+         has no ReleasePseudoConsole, so the terminal could not close itself once nothing \
+         runs in it",
+    )
+}
+
 /// `ReleasePseudoConsole` from kernel32, if this Windows has it.
 fn release_fn() -> Option<ReleaseFn> {
     static FOUND: OnceLock<Option<ReleaseFn>> = OnceLock::new();
@@ -300,17 +340,20 @@ fn attributes<'a>(console: HPCON, jobs: &'a [HANDLE; 1]) -> io::Result<Attribute
     let mut bytes = 0usize;
     // SAFETY: asks only for the size of a list of two attributes; that call fails by design.
     unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut bytes) };
+    let mut buffer = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+    // SAFETY: a buffer of the size Windows asked for, aligned for a pointer.
+    if unsafe { InitializeProcThreadAttributeList(buffer.as_mut_ptr().cast(), 2, 0, &mut bytes) }
+        == 0
+    {
+        // The list was not set up, so there is nothing to delete; the buffer is freed as it
+        // goes out of scope (round 10 of the PR #64 review, finding 134).
+        return Err(io::Error::last_os_error());
+    }
+    // From here on the list is deleted when dropped.
     let mut attributes = Attributes {
-        buffer: vec![0usize; bytes.div_ceil(size_of::<usize>())],
+        buffer,
         _values: std::marker::PhantomData,
     };
-    // SAFETY: a buffer of the size Windows asked for, aligned for a pointer.
-    if unsafe { InitializeProcThreadAttributeList(attributes.list(), 2, 0, &mut bytes) } == 0 {
-        // Nothing to delete yet: the list was not set up.
-        let error = io::Error::last_os_error();
-        std::mem::forget(attributes);
-        return Err(error);
-    }
     // SAFETY: the pseudoconsole attribute takes the handle's value itself; the job attribute
     // points to `jobs`, which lives as long as the list (`'a`).
     let set = unsafe {
@@ -406,19 +449,10 @@ impl PseudoConsole {
         })
     }
 
-    /// Lets Windows close the console once no program is attached to it. Err if this Windows
-    /// cannot (before Windows 11 24H2).
-    pub fn release(&self) -> io::Result<()> {
-        let release = release_fn().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Timo needs Windows 11 24H2 (build 26100) or later: this Windows has no \
-                 ReleasePseudoConsole, so the terminal could not close itself once nothing \
-                 runs in it",
-            )
-        })?;
-        // SAFETY: a valid pseudoconsole handle.
-        let released = unsafe { release(self.handle) };
+    /// Lets Windows close the console once no program is attached to it.
+    pub fn release(&self, release: Release) -> io::Result<()> {
+        // SAFETY: a valid pseudoconsole handle, and the function `Release::find` found.
+        let released = unsafe { (release.0)(self.handle) };
         if released < 0 {
             return Err(failed("ReleasePseudoConsole", released));
         }

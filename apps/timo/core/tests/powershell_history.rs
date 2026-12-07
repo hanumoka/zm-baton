@@ -7,12 +7,18 @@
 //!
 //! `cargo test -p timo-core --test powershell_history -- --ignored --nocapture`
 //!
-//! Each combination prints the PSReadLine version the shell loaded, whether the command ran
-//! (a file it wrote) and whether it was kept. What it showed is in the README ("What PowerShell
-//! keeps when Timo ends it"): Timo's end closes the console first, as closing a tab of
-//! Windows Terminal does, and PowerShell then ends without running its end handlers.
+//! Each run checks that its setup took (the history style, and the history file or the end
+//! handler, read back from the shell) and that the command ran (a file it wrote). Each
+//! combination prints the PSReadLine version each of its two runs loaded and whether the
+//! command was kept. What it showed is in the README ("What PowerShell keeps when Timo ends
+//! it"): Timo's end closes the console first, as closing a tab of Windows Terminal does, and
+//! PowerShell then ends without running its end handlers.
+//!
+//! A run makes each file it uses new, in a new folder of its own, before the shell starts, and
+//! removes only the files it made (round 10 of the PR #64 review, finding 132).
 
 use std::io;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,9 +29,6 @@ use timo_core::terminal::Event;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 const WAIT: Duration = Duration::from_secs(20);
-
-/// The files a run writes in its folder; nothing else is removed.
-const FILES: [&str; 4] = ["history.txt", "exiting.txt", "ran.txt", "version.txt"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum End {
@@ -41,6 +44,17 @@ enum Keep {
     SaveAtExit,
     /// A `PowerShell.Exiting` handler writes `Get-History` to `exiting.txt`.
     ExitingHandler,
+}
+
+impl Keep {
+    /// The files a run of this kind uses in its folder. It makes each of them new before the
+    /// shell starts and removes only those it made.
+    fn files(self) -> [&'static str; 3] {
+        match self {
+            Self::SaveIncrementally | Self::SaveAtExit => ["state.txt", "ran.txt", "history.txt"],
+            Self::ExitingHandler => ["state.txt", "ran.txt", "exiting.txt"],
+        }
+    }
 }
 
 /// What one run showed.
@@ -82,9 +96,25 @@ fn new_folder(shell: &str, keep: Keep, end: End) -> PathBuf {
     panic!("no new folder for {shell} {keep:?} {end:?}");
 }
 
-/// Removes the files a run writes, then the folder if nothing else is in it.
-fn clean(folder: &Path) {
-    for name in FILES {
+/// Makes each of `names` new and empty in `folder`, adding each one made to `made`. A file
+/// that is there already fails the run and is left as it is.
+fn make(folder: &Path, names: &[&'static str], made: &mut Vec<&'static str>) {
+    for name in names {
+        let path = folder.join(name);
+        if let Err(e) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            panic!("cannot make {} new: {e}", path.display());
+        }
+        made.push(name);
+    }
+}
+
+/// Removes the files the run made, then the folder if nothing else is in it.
+fn clean(folder: &Path, made: &[&str]) {
+    for name in made {
         let _ = std::fs::remove_file(folder.join(name));
     }
     if let Err(e) = std::fs::remove_dir(folder) {
@@ -143,33 +173,70 @@ fn quoted(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "''"))
 }
 
-/// The command the shell runs at its start: how it keeps the history, and the PSReadLine
-/// version it loaded.
+/// The command the shell runs at its start: how it keeps the history; then, read back from
+/// the shell, the PSReadLine version it loaded, the history style it uses, and the history
+/// file or the number of end handlers, written to `state.txt` as `version|style|detail`. Any
+/// error stops it before it writes that.
 fn setup(keep: Keep, folder: &Path) -> String {
     let history = quoted(&folder.join("history.txt"));
-    let keeping = match keep {
-        Keep::SaveIncrementally | Keep::SaveAtExit => {
-            format!("Set-PSReadLineOption -HistorySaveStyle {keep:?} -HistorySavePath {history}")
-        }
-        Keep::ExitingHandler => format!(
-            "Set-PSReadLineOption -HistorySaveStyle SaveNothing; \
-             Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action {{ \
-             Get-History | Out-String | Set-Content -LiteralPath {} }} | Out-Null",
-            quoted(&folder.join("exiting.txt"))
+    let (keeping, detail) = match keep {
+        Keep::SaveIncrementally | Keep::SaveAtExit => (
+            format!("Set-PSReadLineOption -HistorySaveStyle {keep:?} -HistorySavePath {history}"),
+            "$o.HistorySavePath",
+        ),
+        Keep::ExitingHandler => (
+            format!(
+                "Set-PSReadLineOption -HistorySaveStyle SaveNothing; \
+                 Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action {{ \
+                 Get-History | Out-String | Set-Content -LiteralPath {} }} | Out-Null",
+                quoted(&folder.join("exiting.txt"))
+            ),
+            "@(Get-EventSubscriber -SourceIdentifier PowerShell.Exiting).Count",
         ),
     };
     format!(
-        "{keeping}; Set-Content -LiteralPath {} -Value (Get-Module PSReadLine).Version",
-        quoted(&folder.join("version.txt"))
+        "$ErrorActionPreference = 'Stop'; {keeping}; $o = Get-PSReadLineOption; \
+         Set-Content -LiteralPath {} -Value ('{{0}}|{{1}}|{{2}}' -f \
+         (Get-Module PSReadLine).Version, $o.HistorySaveStyle, {detail})",
+        quoted(&folder.join("state.txt"))
     )
 }
 
-/// Runs one combination in a new folder of its own and removes what it wrote.
+/// Checks that the setup took, from what the shell wrote to `state.txt`. The version it loaded.
+fn checked_setup(name: &str, keep: Keep, folder: &Path) -> String {
+    let state = read(&folder.join("state.txt"));
+    let fields: Vec<&str> = state.trim().split('|').collect();
+    let [version, style, detail] = fields[..] else {
+        panic!("{name}: the setup wrote {state:?}");
+    };
+    match keep {
+        Keep::SaveIncrementally | Keep::SaveAtExit => {
+            assert_eq!(style, format!("{keep:?}"), "{name}: history style");
+            let history = folder.join("history.txt");
+            assert!(
+                detail.eq_ignore_ascii_case(&history.display().to_string()),
+                "{name}: history file {detail}, not {}",
+                history.display()
+            );
+        }
+        Keep::ExitingHandler => {
+            assert_eq!(style, "SaveNothing", "{name}: history style");
+            assert_eq!(detail, "1", "{name}: end handlers");
+        }
+    }
+    version.to_owned()
+}
+
+/// Runs one combination in a new folder of its own and removes the files it made.
 fn kept(shell: &Path, keep: Keep, end: End) -> Seen {
     let name = shell.file_name().unwrap().to_string_lossy().into_owned();
     let folder = new_folder(&name, keep, end);
-    let seen = std::panic::catch_unwind(|| run(shell, keep, end, &folder));
-    clean(&folder);
+    let mut made = Vec::new();
+    let seen = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        make(&folder, &keep.files(), &mut made);
+        run(shell, keep, end, &folder)
+    }));
+    clean(&folder, &made);
     seen.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
@@ -195,9 +262,10 @@ fn run(shell: &Path, keep: Keep, end: End, folder: &Path) -> Seen {
         "{name}: no prompt"
     );
     assert!(
-        written(&folder.join("version.txt"), "."),
+        written(&folder.join("state.txt"), "|"),
         "{name}: the setup did not run"
     );
+    let version = checked_setup(&name.to_string(), keep, folder);
     std::thread::sleep(Duration::from_millis(500));
     // The command writes the marker to a file of its own: that it ran is read from there, not
     // from the screen.
@@ -223,7 +291,7 @@ fn run(shell: &Path, keep: Keep, end: End, folder: &Path) -> Seen {
         Keep::ExitingHandler => "exiting.txt",
     };
     Seen {
-        version: read(&folder.join("version.txt")).trim().to_owned(),
+        version,
         kept: read(&folder.join(evidence)).contains(&marker),
     }
 }
@@ -255,9 +323,9 @@ fn what_powershell_keeps_when_timo_ends_it_and_when_it_ends_itself() {
             let by_timo = kept(shell, keep, End::ByTimo);
             let by_exit = kept(shell, keep, End::ByExit);
             println!(
-                "{name} PSReadLine {} {keep:?}: ran both times; kept when Timo ended it {}, \
-                 after exit {}",
-                by_timo.version, by_timo.kept, by_exit.kept
+                "{name} {keep:?}: set up and ran both times; PSReadLine {} when Timo ended it, \
+                 {} with exit; kept when Timo ended it {}, after exit {}",
+                by_timo.version, by_exit.version, by_timo.kept, by_exit.kept
             );
             match keep {
                 // Written as it runs: kept however the shell ends.

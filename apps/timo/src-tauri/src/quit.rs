@@ -7,7 +7,7 @@
 //!    ends, listed or not: agreeing is agreeing to that (DEC-0300).
 //! 3. Read the processes under the core, close the window, and ask the core to end the
 //!    terminal, everything in it, and itself.
-//! 4. Wait for the core's process to end. If it has not ended within five seconds, offer
+//! 4. Wait for the core's process to end. If it has not ended within eight seconds, offer
 //!    「강제로 끝내기」, only for a core this window started (see `core_client`).
 //! 5. Name what still runs: the processes read in step 3, those the person was shown, and
 //!    those the core listed when it began to end. A process the OS does not describe is named as not checked,
@@ -36,7 +36,11 @@ use crate::procs::{self, Left};
 use crate::window;
 
 static QUITTING: AtomicBool = AtomicBool::new(false);
-const CORE_EXIT_WAIT: Duration = Duration::from_secs(5);
+/// How long the window waits for the core to end once it asked it to. The core takes up to
+/// about five seconds: listing what runs, then `timo_core::terminal::Ending::finish` (two
+/// seconds for the programs and the output, one for the job, one more for the output) and half
+/// a second for its connections.
+const CORE_EXIT_WAIT: Duration = Duration::from_secs(8);
 
 /// Whether the quit flow runs. While it does, no window opens and no core starts.
 pub fn is_quitting() -> bool {
@@ -97,21 +101,21 @@ fn run(app: &AppHandle) -> bool {
         }
         Ending::NotEnded { listed, last } => (listed, last),
     };
-    // The five seconds cover the core's own check of what runs and its end.
+    // The eight seconds cover the core's own check of what runs and its end.
     let late = match (&listed, last) {
         (Some(_), Some(Liveness::Running)) => {
-            "티모 코어가 끝내기 시작했지만 5초 안에 끝나지 않았습니다."
+            "티모 코어가 끝내기 시작했지만 8초 안에 끝나지 않았습니다."
         }
         (Some(_), None) => {
-            "티모 코어가 끝내기 시작했지만, 5초 안에 끝났는지 확인하지 못했습니다. \
+            "티모 코어가 끝내기 시작했지만, 8초 안에 끝났는지 확인하지 못했습니다. \
              코어가 연결을 닫지 않아 운영체제에 아직 묻지 않았습니다."
         }
         (Some(_), Some(_)) => {
-            "티모 코어가 끝내기 시작했지만, 5초 안에 끝났는지 확인하지 못했습니다. \
+            "티모 코어가 끝내기 시작했지만, 8초 안에 끝났는지 확인하지 못했습니다. \
              운영체제가 그 프로세스를 알려 주지 않았습니다."
         }
         (None, _) => {
-            "티모 코어가 5초 안에 답하지 않았습니다. \
+            "티모 코어가 8초 안에 답하지 않았습니다. \
              무엇이 실행 중인지 확인하던 중이었을 수 있습니다."
         }
     };

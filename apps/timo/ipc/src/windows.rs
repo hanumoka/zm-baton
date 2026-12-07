@@ -1,10 +1,17 @@
-//! Windows: a named pipe that only this user's SID may open.
+//! Windows: a named pipe that only this user's SID may open, one for each Windows session.
 //!
 //! A named pipe without an explicit access list can be opened by other users, so the core
 //! creates every pipe instance with a protected access list that allows only this user
 //! (SDDL `D:P(A;;GA;;;<SID>)`). The first instance is created with FILE_FLAG_FIRST_PIPE_INSTANCE,
 //! so a second core, or another user who created the name first, makes the bind fail instead
-//! of sharing the name. A client checks that the process behind the pipe runs as this user.
+//! of sharing the name. A client checks that the process behind the pipe runs as this user,
+//! in this Windows session.
+//!
+//! The pipe's name holds the Windows session (`TokenSessionId`), as Timo's one window per
+//! session does (the single-instance plugin's mutex is a name of the session). Where one user
+//! may be signed in twice at once (Remote Desktop on Windows Server), each session has its own
+//! core and terminal, so quitting in one session closes the only window attached to it
+//! (round 10 of the PR #64 review, finding 128).
 
 use std::io;
 use std::os::windows::io::AsRawHandle;
@@ -18,7 +25,7 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     EqualSid, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-    TOKEN_USER, TokenUser,
+    TOKEN_USER, TokenSessionId, TokenUser,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Threading::{
@@ -39,13 +46,19 @@ impl TokenUserBuf {
     }
 }
 
-fn token_user_of(process: HANDLE) -> io::Result<TokenUserBuf> {
+/// Who runs a process: its user, and the Windows session it belongs to.
+struct Runner {
+    user: TokenUserBuf,
+    session: u32,
+}
+
+fn runner_of(process: HANDLE) -> io::Result<Runner> {
     let mut token: HANDLE = ptr::null_mut();
     // SAFETY: `process` is a process handle with query access; `token` receives a new handle.
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let read = || -> io::Result<TokenUserBuf> {
+    let read = || -> io::Result<Runner> {
         let mut len = 0u32;
         // SAFETY: a size query with no buffer; it fails and sets `len`.
         unsafe { GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut len) };
@@ -59,7 +72,24 @@ fn token_user_of(process: HANDLE) -> io::Result<TokenUserBuf> {
         {
             return Err(io::Error::last_os_error());
         }
-        Ok(TokenUserBuf { buf })
+        let mut session = 0u32;
+        // SAFETY: TokenSessionId writes one u32 into `session`.
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenSessionId,
+                (&raw mut session).cast(),
+                size_of::<u32>() as u32,
+                &mut len,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Runner {
+            user: TokenUserBuf { buf },
+            session,
+        })
     };
     let result = read();
     // SAFETY: `token` was opened above and is closed once.
@@ -67,9 +97,9 @@ fn token_user_of(process: HANDLE) -> io::Result<TokenUserBuf> {
     result
 }
 
-fn current_user() -> io::Result<TokenUserBuf> {
+fn current() -> io::Result<Runner> {
     // SAFETY: GetCurrentProcess returns a pseudo handle that needs no closing.
-    token_user_of(unsafe { GetCurrentProcess() })
+    runner_of(unsafe { GetCurrentProcess() })
 }
 
 fn sid_string(sid: PSID) -> io::Result<String> {
@@ -96,10 +126,12 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub fn new(test_name: Option<&str>) -> io::Result<Self> {
-        let sid = sid_string(current_user()?.sid())?;
+        let me = current()?;
+        let sid = sid_string(me.user.sid())?;
+        let session = me.session;
         let name = match test_name {
-            None => format!(r"\\.\pipe\timo-core-{sid}"),
-            Some(test) => format!(r"\\.\pipe\timo-test-{test}-{sid}"),
+            None => format!(r"\\.\pipe\timo-core-{sid}-{session}"),
+            Some(test) => format!(r"\\.\pipe\timo-test-{test}-{sid}-{session}"),
         };
         Ok(Self { name, sid })
     }
@@ -229,7 +261,8 @@ pub async fn connect(endpoint: &Endpoint) -> Result<(BoxConn, Option<u32>), Conn
     Ok((Box::new(client), Some(pid)))
 }
 
-/// Refuses a pipe whose server process does not run as this user. Returns that process id.
+/// Refuses a pipe whose server process does not run as this user, in this Windows session.
+/// Returns that process id.
 fn check_server_is_this_user(pipe: HANDLE) -> Result<u32, ConnectError> {
     let mut pid = 0u32;
     // SAFETY: `pipe` is a connected client handle.
@@ -244,17 +277,23 @@ fn check_server_is_this_user(pipe: HANDLE) -> Result<u32, ConnectError> {
             io::Error::last_os_error()
         )));
     }
-    let server = token_user_of(process);
+    let server = runner_of(process);
     // SAFETY: opened above, closed once.
     unsafe { CloseHandle(process) };
     let server = server.map_err(|e| {
         ConnectError::NotThisUser(format!("cannot read who runs process {pid}: {e}"))
     })?;
-    let me = current_user()?;
+    let me = current()?;
     // SAFETY: both SIDs point into live TOKEN_USER buffers.
-    if unsafe { EqualSid(server.sid(), me.sid()) } == 0 {
+    if unsafe { EqualSid(server.user.sid(), me.user.sid()) } == 0 {
         return Err(ConnectError::NotThisUser(format!(
             "process {pid} behind the pipe runs as another user"
+        )));
+    }
+    if server.session != me.session {
+        return Err(ConnectError::NotThisUser(format!(
+            "process {pid} behind the pipe runs in Windows session {}, not in this one ({})",
+            server.session, me.session
         )));
     }
     Ok(pid)
@@ -322,12 +361,25 @@ mod tests {
         if unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) } == 0 {
             return false;
         }
-        let me = current_user().unwrap();
+        let me = current().unwrap();
         // SAFETY: both point to valid SIDs.
-        let same = unsafe { EqualSid(sid, me.sid()) } != 0;
+        let same = unsafe { EqualSid(sid, me.user.sid()) } != 0;
         // SAFETY: allocated by ConvertStringSidToSidW, freed once.
         unsafe { LocalFree(sid) };
         same
+    }
+
+    /// The core's pipe is this user's in this Windows session: a second sign-in of the same
+    /// user has a pipe, a core and a terminal of its own (round 10, finding 128).
+    #[test]
+    fn the_pipe_is_named_for_this_user_and_this_windows_session() {
+        let me = current().unwrap();
+        let sid = sid_string(me.user.sid()).unwrap();
+        let endpoint = Endpoint::new(None).unwrap();
+        assert_eq!(
+            endpoint.name,
+            format!(r"\\.\pipe\timo-core-{sid}-{}", me.session)
+        );
     }
 
     #[test]

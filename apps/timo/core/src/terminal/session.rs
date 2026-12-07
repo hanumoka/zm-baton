@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use timo_ipc::{ProgramInfo, Programs};
 
 use super::{Inner, lock, read_output, shell_ended};
-use crate::conpty::{self, Child, Command, Opened, PseudoConsole};
+use crate::conpty::{self, Child, Command, Opened, PseudoConsole, Release};
 use crate::procs::{self, Found, Job, Liveness};
 
 /// How long ending the terminal waits for its output to be read to the end and for what runs
@@ -19,6 +19,14 @@ const END_WAIT: Duration = Duration::from_secs(2);
 
 /// How long ending the terminal then waits for Windows to end what is left in its job.
 const JOB_WAIT: Duration = Duration::from_secs(1);
+
+/// How long ending the terminal then waits again for its output to end: once the last program
+/// attached to the console ended, Windows closes it.
+const DRAIN_WAIT: Duration = Duration::from_secs(1);
+
+/// Told to the windows when the terminal was ended before its output was read to the end.
+const NOT_READ_TO_END: &str = "Timo ended the terminal before its output could be read to the \
+     end: what it wrote last may be missing";
 
 /// What the terminal needs of its pseudoconsole. Dropping it closes the console.
 pub(super) trait Pty: Send {
@@ -152,6 +160,25 @@ pub(super) fn spawn_session(
     command: &Command,
     job: &Job,
 ) -> Result<Session, Failed> {
+    spawn_session_with(Release::find, shared, generation, rows, cols, command, job)
+}
+
+/// `spawn_session`, with `release` finding how to release the console. It is found before
+/// anything starts: on a Windows that cannot release a console, no shell starts at all
+/// (round 10 of the PR #64 review, finding 130).
+pub(super) fn spawn_session_with(
+    release: impl FnOnce() -> io::Result<Release>,
+    shared: &Arc<Mutex<Inner>>,
+    generation: u64,
+    rows: u16,
+    cols: u16,
+    command: &Command,
+    job: &Job,
+) -> Result<Session, Failed> {
+    let release = release().map_err(|error| Failed {
+        error,
+        console: None,
+    })?;
     let Opened {
         console,
         input,
@@ -169,7 +196,7 @@ pub(super) fn spawn_session(
             });
         }
     };
-    if let Err(error) = console.release() {
+    if let Err(error) = console.release(release) {
         end_child(child);
         return Err(Failed {
             error,
@@ -430,6 +457,8 @@ pub struct Ending {
 enum End {
     /// This request was accepted: it ends what it took.
     Owner {
+        /// Where a problem of the end is told, to the clients still attached.
+        shared: Arc<Mutex<Inner>>,
         session: Option<Session>,
         /// What ran in the terminal when it was taken; None if that could not be found out.
         found: Option<Vec<Found>>,
@@ -443,6 +472,7 @@ enum End {
 impl Ending {
     /// The request accepted, once it listed what runs (`found`).
     pub(super) fn owner(
+        shared: Arc<Mutex<Inner>>,
         session: Option<Session>,
         found: Option<Vec<Found>>,
         job: Arc<Job>,
@@ -453,6 +483,7 @@ impl Ending {
         Self {
             programs,
             end: End::Owner {
+                shared,
                 session,
                 found,
                 job,
@@ -470,19 +501,24 @@ impl Ending {
     }
 
     /// Ends the shell that was taken and what runs in its terminal (`end_session`), or waits
-    /// until the request accepted first did. Blocks for up to about three seconds.
+    /// until the request accepted first did. Blocks for up to about four seconds. If the
+    /// terminal's output could not be read to its end by then, the clients still attached are
+    /// told so (round 10 of the PR #64 review, finding 129).
     pub fn finish(self) {
         match self.end {
             End::Joined(quit) => {
                 let _ = quit.finished.wait();
             }
             End::Owner {
+                shared,
                 session,
                 found,
                 job,
                 done,
             } => {
-                end_session(session, found.as_deref().unwrap_or_default(), &job);
+                if !end_session(session, found.as_deref().unwrap_or_default(), &job) {
+                    lock(&shared).problem(NOT_READ_TO_END.into());
+                }
                 drop(done);
             }
         }
@@ -501,12 +537,17 @@ impl Ending {
 ///    terminal started, and what those started, whatever happened to their parents. If the
 ///    job cannot be ended, end each program listed in it and the shell, each through a handle
 ///    its start time was checked on.
+/// 4. Wait, for up to one second, until the output has been read to its end: once the last
+///    program attached to the console ended, Windows closes the console.
 ///
 /// A program found only through the console (`procs::Found::descendant` is false) is never
 /// ended directly: closing the console told it to close.
-fn end_session(session: Option<Session>, found: &[Found], job: &Job) {
+///
+/// False if the output was neither read to its end nor failed to be read by then: what the
+/// terminal wrote last may be missing, and nobody was told yet.
+fn end_session(session: Option<Session>, found: &[Found], job: &Job) -> bool {
     let deadline = Instant::now() + END_WAIT;
-    let process = match session {
+    let (process, drained) = match session {
         Some(Session {
             pty,
             input,
@@ -517,9 +558,9 @@ fn end_session(session: Option<Session>, found: &[Found], job: &Job) {
             drop(input);
             drop(pty);
             let _ = drained.wait_until(deadline);
-            Some(process)
+            (Some(process), Some(drained))
         }
-        None => None,
+        None => (None, None),
     };
     let listed: Vec<ProgramInfo> = found.iter().map(|f| f.program.clone()).collect();
     wait_until_ended(&listed, deadline);
@@ -531,8 +572,10 @@ fn end_session(session: Option<Session>, found: &[Found], job: &Job) {
             process.end();
         }
     }
+    let read = drained.is_none_or(|drained| drained.wait_until(Instant::now() + DRAIN_WAIT));
     // Until here the shell's pid is its own.
     drop(process);
+    read
 }
 
 fn wait_until_ended(programs: &[ProgramInfo], deadline: Instant) {

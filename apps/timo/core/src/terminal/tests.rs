@@ -683,3 +683,100 @@ fn a_size_the_pty_refuses_changes_nothing_and_is_tried_again() {
         }]
     );
 }
+
+/// On a Windows that cannot release a console, no shell starts: what releases a console is
+/// found before anything starts (round 10 of the PR #64 review, finding 130).
+#[test]
+fn a_windows_that_cannot_release_a_console_starts_no_shell() {
+    let shared = Arc::new(Mutex::new(Inner::new(24, 80)));
+    let job = Job::new().unwrap();
+    let mut command = Command::new("cmd");
+    command.args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"]);
+    let asked = AtomicBool::new(false);
+    let started = session::spawn_session_with(
+        || {
+            asked.store(true, Ordering::SeqCst);
+            Err(crate::conpty::unsupported())
+        },
+        &shared,
+        0,
+        24,
+        80,
+        &command,
+        &job,
+    );
+    let error = match started {
+        Ok(_) => panic!("a shell started on a Windows that cannot release its console"),
+        Err(failed) => failed.close(),
+    };
+    assert!(asked.load(Ordering::SeqCst));
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
+    assert_eq!(
+        job.pids().unwrap(),
+        Vec::<u32>::new(),
+        "nothing started in the terminal's job"
+    );
+}
+
+/// While a console is held, what is attached to it is found through it: a console the core
+/// has not found yet makes what runs unknown, in a list and in an end; no console does not
+/// (round 10 of the PR #64 review, finding 131).
+#[test]
+fn a_console_not_found_yet_makes_what_runs_unknown_and_no_console_does_not() {
+    let (terminal, _keys, _) = terminal();
+    assert_eq!(
+        terminal.running_programs(),
+        unknown(),
+        "a console is held whose members cannot be found"
+    );
+    let ending = terminal.begin_end();
+    assert_eq!(ending.programs, unknown());
+    ending.finish();
+
+    let ended = ended_terminal();
+    assert_eq!(
+        ended.running_programs(),
+        Programs {
+            known: true,
+            programs: Vec::new(),
+        },
+        "no console is held, and the job is empty"
+    );
+}
+
+/// An end whose terminal's output is not read to its end in time tells the clients still
+/// attached, before they are let go of; what comes later still goes to the record (round 10
+/// of the PR #64 review, finding 129).
+#[test]
+fn an_end_that_cannot_read_the_output_to_its_end_says_so_before_the_clients_go() {
+    let drained = Arc::new(Drained::default());
+    let (terminal, _keys, seen) = terminal_with(Arc::clone(&drained));
+    let mut live = terminal.attach().events;
+    let shared = Arc::clone(&terminal.shared);
+    let (late, output) = output_thread(&shared, &drained);
+    let ending = terminal.begin_end_with(|_| Some(Vec::new()));
+    let started = std::time::Instant::now();
+    ending.finish();
+    assert!(
+        seen.closed.load(Ordering::SeqCst),
+        "the end closed the console"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_secs(3),
+        "it waited for the output before and after the job's end"
+    );
+    terminal.close_clients();
+    let told = events(&mut live);
+    assert!(
+        matches!(
+            &told[..],
+            [Event::Problem(message)] if message.contains("before its output could be read to the end")
+        ),
+        "the client was told before it was let go of: {told:?}"
+    );
+    late.send(b"late".to_vec()).unwrap();
+    drop(late);
+    output.join().unwrap();
+    assert!(drained.wait_until(std::time::Instant::now()));
+    assert!(recorded(&lock(&shared).record).ends_with(b"late"));
+}
