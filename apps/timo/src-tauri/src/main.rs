@@ -3,13 +3,18 @@
 //!
 //! - Closing the window destroys it; the core and the tray icon stay.
 //! - The tray's 「창 열기」 opens a new window, which attaches to the same terminal.
-//! - The tray's 「완전히 종료」 (and Cmd+Q on macOS) ends the terminal, the core and the
-//!   app, asking first if a program is running in the terminal (DEC-0290 2).
+//! - The tray's 「완전히 종료」 ends the terminal, everything in it, the core and the app,
+//!   always asking first (DEC-0290 2, DEC-0300).
+//!
+//! Timo's first goal is Windows only (zm-docs DEC-0299): macOS, with its menu bar, Cmd+Q
+//! and Dock icon, comes with the port in the second goal.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+#[cfg(not(windows))]
+compile_error!("Timo's first goal is Windows only (zm-docs DEC-0299); macOS comes second.");
 
 mod commands;
 mod core_client;
-mod menu;
 mod procs;
 mod quit;
 mod tray;
@@ -38,9 +43,6 @@ fn main() {
         })
         .setup(|app| {
             tray::create(app.handle())?;
-            if cfg!(target_os = "macos") {
-                menu::install(app.handle())?;
-            }
             window::open(app.handle());
             Ok(())
         })
@@ -50,20 +52,12 @@ fn main() {
     app.run(on_run_event);
 }
 
-// `app` is used only on macOS.
-#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-fn on_run_event(app: &AppHandle, event: RunEvent) {
-    match event {
-        // The last window closed: stay in the tray. Only the quit flow's `exit` ends the app.
-        RunEvent::ExitRequested {
-            code: None, api, ..
-        } => api.prevent_exit(),
-        // macOS: a click on the Dock icon with no window open opens the window.
-        #[cfg(target_os = "macos")]
-        RunEvent::Reopen {
-            has_visible_windows: false,
-            ..
-        } => window::open(app),
-        _ => {}
+fn on_run_event(_app: &AppHandle, event: RunEvent) {
+    // The last window closed: stay in the tray. Only the quit flow's `exit` ends the app.
+    if let RunEvent::ExitRequested {
+        code: None, api, ..
+    } = event
+    {
+        api.prevent_exit();
     }
 }

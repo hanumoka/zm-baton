@@ -1,15 +1,16 @@
-//! 「완전히 종료」 (zm-docs DEC-0290 2).
+//! 「완전히 종료」 (zm-docs DEC-0290 2, DEC-0300).
 //!
 //! 1. Wait for a core that is being started, and start none until this flow ends.
-//! 2. Ask the core which programs run in the terminal besides the shell. If any, or if that
-//!    cannot be found out, ask before going on.
+//! 2. Ask the core which programs run in the terminal besides the shell, and always ask the
+//!    person before going on, also when only the shell runs. The question names what runs, or
+//!    says that it could not be found out, and says that everything that runs in the terminal
+//!    ends, listed or not: agreeing is agreeing to that (DEC-0300).
 //! 3. Read the processes under the core, close the window, and ask the core to end the
-//!    terminal and itself, naming what the person agreed to end. If something else runs by
-//!    then, the core ends nothing and says what runs: ask again with that, and repeat.
+//!    terminal, everything in it, and itself.
 //! 4. Wait for the core's process to end. If it has not ended within five seconds, offer
 //!    「강제로 끝내기」, only for a core this window started (see `core_client`).
 //! 5. Name what still runs: the processes read in step 3, those the person was shown, and
-//!    those the core listed. A process the OS does not describe is named as not checked,
+//!    those the core listed when it began to end. A process the OS does not describe is named as not checked,
 //!    never as ended. Each list that could not be read is named, with when it was read
 //!    (`Gaps`), and the check is said to be incomplete.
 //! 6. End the app, which removes the tray icon.
@@ -27,7 +28,7 @@ use tauri::AppHandle;
 use tauri::async_runtime::block_on;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use timo_core::procs::Liveness;
-use timo_ipc::{Agreed, ConnectError, ProgramInfo, Programs};
+use timo_ipc::{ConnectError, ProgramInfo, Programs};
 
 use crate::core_client::{self, Core, Ending, OwnCore, ReachError};
 use crate::procs::{self, Left};
@@ -75,34 +76,26 @@ fn run(app: &AppHandle) -> bool {
     let core_process = core.pid.and_then(procs::core_process);
 
     let programs = block_on(core.programs()).ok();
-    let mut shown = Shown::default();
-    let Some(mut agreed) = ask(app, programs.as_ref(), false, &mut shown) else {
+    let Some(shown) = ask(app, programs.as_ref()) else {
         return false;
     };
 
     let Some(core_process) = core_process else {
-        return unidentified(app, core, agreed, &mut shown);
+        return unidentified(app, core);
     };
     // Read now: a core that does not end cannot say, and a process whose parent ends is
     // moved under another and would not be found under the core afterwards.
     let under = procs::under_core(&core_process);
     window::close(app);
-    let listed = loop {
-        match block_on(core.shutdown(&agreed, CORE_EXIT_WAIT, &core_process)) {
-            Ending::Changed(programs) => match ask(app, Some(&programs), true, &mut shown) {
-                Some(again) => agreed = again,
-                None => return false,
-            },
-            Ending::Ended(listed) => {
-                let watch = watched(&under, &listed, &shown.programs);
-                let left = block_on(still_running_after(&watch));
-                report(app, &left, &gaps(&under, Some(&listed), &shown));
-                return true;
-            }
-            Ending::NotEnded { listed, last } => break (listed, last),
+    let (listed, last) = match block_on(core.shutdown(CORE_EXIT_WAIT, &core_process)) {
+        Ending::Ended(listed) => {
+            let watch = watched(&under, &listed, &shown.programs);
+            let left = block_on(still_running_after(&watch));
+            report(app, &left, &gaps(&under, Some(&listed), &shown));
+            return true;
         }
+        Ending::NotEnded { listed, last } => (listed, last),
     };
-    let (listed, last) = listed;
     // The five seconds cover the core's own check of what runs and its end.
     let late = match (&listed, last) {
         (Some(_), Some(Liveness::Running)) => {
@@ -118,7 +111,7 @@ fn run(app: &AppHandle) -> bool {
         }
         (None, _) => {
             "티모 코어가 5초 안에 답하지 않았습니다. \
-             무엇이 실행 중인지 다시 확인하던 중이었을 수 있습니다."
+             무엇이 실행 중인지 확인하던 중이었을 수 있습니다."
         }
     };
     let listed = listed.unwrap_or(Programs {
@@ -143,14 +136,9 @@ fn run(app: &AppHandle) -> bool {
 
 /// The OS did not report the process behind the channel, or it is not `timo-core`: the
 /// core can be asked to end, and whether it did cannot be checked.
-fn unidentified(app: &AppHandle, mut core: Core, mut agreed: Agreed, shown: &mut Shown) -> bool {
+fn unidentified(app: &AppHandle, mut core: Core) -> bool {
     window::close(app);
-    while let Some(programs) = block_on(core.ask_to_end_unchecked(&agreed, CORE_EXIT_WAIT)) {
-        match ask(app, Some(&programs), true, shown) {
-            Some(again) => agreed = again,
-            None => return false,
-        }
-    }
+    block_on(core.ask_to_end_unchecked(CORE_EXIT_WAIT));
     let text = "티모 코어에 끝내라고 요청했지만, 그 프로세스를 확인하지 못해 끝났는지 알 수 없습니다.\n\
                 트레이 아이콘은 남겨 둡니다. 다시 「완전히 종료」를 누르면 확인합니다.";
     inform(app, text);
@@ -214,11 +202,11 @@ fn force_end(
     true
 }
 
-/// What the person was shown, over every question of this flow.
+/// What the person was shown when asked.
 #[derive(Debug, Default)]
 struct Shown {
     programs: Vec<ProgramInfo>,
-    /// A question said that what ran could not be found out.
+    /// The question said that what ran could not be found out.
     unknown: bool,
 }
 
@@ -315,57 +303,48 @@ async fn still_running_after(programs: &[ProgramInfo]) -> Left {
     }
 }
 
-/// Asks before quitting if something runs, or if that cannot be found out. Returns what the
-/// person agreed to end, or None if they did not agree. `again`: the core found something
-/// else running after they last agreed. What they were shown is added to `shown`.
-fn ask(
-    app: &AppHandle,
-    programs: Option<&Programs>,
-    again: bool,
-    shown: &mut Shown,
-) -> Option<Agreed> {
-    let agreed = agreed_to(programs);
-    let Some(mut text) = question(programs) else {
-        return Some(agreed);
-    };
-    if again {
-        text = format!("종료를 확인한 뒤 터미널에서 실행 중인 것이 바뀌었습니다.\n{text}");
-    }
-    if !confirm(app, &text, "종료") {
+/// Asks before quitting, always (DEC-0300). Returns what the person was shown, or None if
+/// they did not agree.
+fn ask(app: &AppHandle, programs: Option<&Programs>) -> Option<Shown> {
+    if !confirm(app, &question(programs), "종료") {
         return None;
     }
-    match &agreed {
-        Agreed::Only(list) => shown.programs.extend(list.iter().cloned()),
-        // Asked because what ran could not be found out (`question`).
-        _ => shown.unknown = true,
-    }
-    Some(agreed)
+    Some(shown(programs))
 }
 
-/// What agreeing to the question about `programs` means: these programs, or anything if what
-/// runs could not be found out (the question says so).
-fn agreed_to(programs: Option<&Programs>) -> Agreed {
+/// What the question about `programs` showed.
+fn shown(programs: Option<&Programs>) -> Shown {
     match programs {
-        Some(programs) if programs.known => Agreed::Only(programs.programs.clone()),
-        _ => Agreed::Anything,
+        Some(programs) if programs.known => Shown {
+            programs: programs.programs.clone(),
+            unknown: false,
+        },
+        _ => Shown {
+            programs: Vec::new(),
+            unknown: true,
+        },
     }
 }
 
-/// The question to ask before quitting, or None to quit without asking.
-/// Unknown counts as running (DEC-0290 2-3).
-fn question(programs: Option<&Programs>) -> Option<String> {
-    match programs {
-        Some(programs) if programs.known && programs.programs.is_empty() => None,
-        Some(programs) if programs.known => Some(format!(
-            "터미널에서 {}이(가) 실행 중입니다.\n종료하면 함께 끝나고 되살릴 수 없습니다.",
-            names(&programs.programs)
-        )),
-        _ => Some(
-            "터미널에서 실행 중인 프로그램이 있는지 알아내지 못했습니다.\n\
-             종료하면 터미널에서 돌던 것이 모두 끝나고 되살릴 수 없습니다."
-                .into(),
-        ),
-    }
+/// Said in every question: agreeing ends everything that runs in the terminal (DEC-0300 2).
+const EVERYTHING_ENDS: &str = "목록에 없더라도 이 터미널에서 도는 것은 모두 끝납니다.";
+
+/// The question to ask before quitting: what runs in the terminal as far as the core could
+/// tell, and that everything in it ends.
+fn question(programs: Option<&Programs>) -> String {
+    let what = match programs {
+        Some(programs) if programs.known && programs.programs.is_empty() => {
+            "터미널에서 실행 중인 프로그램: 셸 말고는 보이지 않습니다.".to_string()
+        }
+        Some(programs) if programs.known => {
+            format!(
+                "터미널에서 실행 중인 프로그램: {}",
+                names(&programs.programs)
+            )
+        }
+        _ => "터미널에서 실행 중인 프로그램을 알아내지 못했습니다.".to_string(),
+    };
+    format!("{what}\n{EVERYTHING_ENDS}\n끝난 것은 되살릴 수 없습니다. 티모를 완전히 종료할까요?")
 }
 
 /// Distinct program names in 「」, at most five, then how many more. Native dialogs show
@@ -422,36 +401,28 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_terminal_quits_without_asking() {
-        assert_eq!(
-            question(Some(&Programs {
-                known: true,
-                programs: vec![]
-            })),
-            None
-        );
-    }
-
-    #[test]
-    fn a_running_program_is_named_in_the_question() {
-        let programs = Programs {
+    fn every_question_says_that_everything_in_the_terminal_ends() {
+        let idle = Programs {
+            known: true,
+            programs: vec![],
+        };
+        let running = Programs {
             known: true,
             programs: vec![program("claude"), program("claude")],
         };
-        let text = question(Some(&programs)).unwrap();
-        assert!(text.contains("「claude」이(가) 실행 중입니다"), "{text}");
-    }
-
-    #[test]
-    fn unknown_counts_as_running() {
-        assert!(question(None).is_some());
-        assert!(
-            question(Some(&Programs {
-                known: false,
-                programs: vec![]
-            }))
-            .is_some()
-        );
+        let unknown = Programs {
+            known: false,
+            programs: vec![],
+        };
+        for programs in [Some(&idle), Some(&running), Some(&unknown), None] {
+            let text = question(programs);
+            assert!(text.contains(EVERYTHING_ENDS), "{text}");
+        }
+        assert!(question(Some(&idle)).contains("셸 말고는 보이지 않습니다"));
+        let text = question(Some(&running));
+        assert!(text.contains("실행 중인 프로그램: 「claude」\n"), "{text}");
+        assert!(question(Some(&unknown)).contains("알아내지 못했습니다"));
+        assert!(question(None).contains("알아내지 못했습니다"));
     }
 
     #[test]
@@ -514,24 +485,21 @@ mod tests {
     }
 
     #[test]
-    fn agreeing_names_the_programs_shown_or_anything_when_unknown() {
-        let shown = Programs {
+    fn what_was_shown_is_kept_and_an_unknown_list_is_marked() {
+        let running = Programs {
             known: true,
             programs: vec![program("ping")],
         };
-        assert_eq!(agreed_to(Some(&shown)), Agreed::Only(vec![program("ping")]));
-        // Nothing ran: not asked, and only nothing is agreed.
-        let idle = Programs {
-            known: true,
-            programs: vec![],
-        };
-        assert_eq!(agreed_to(Some(&idle)), Agreed::Only(vec![]));
+        let kept = shown(Some(&running));
+        assert_eq!(kept.programs, vec![program("ping")]);
+        assert!(!kept.unknown);
         let unknown = Programs {
             known: false,
-            programs: vec![],
+            programs: vec![program("ping")],
         };
-        assert_eq!(agreed_to(Some(&unknown)), Agreed::Anything);
-        assert_eq!(agreed_to(None), Agreed::Anything);
+        assert!(shown(Some(&unknown)).unknown);
+        assert!(shown(Some(&unknown)).programs.is_empty());
+        assert!(shown(None).unknown);
     }
 
     #[test]
@@ -559,8 +527,8 @@ mod tests {
             programs: vec![],
         };
         assert!(gaps(&Some(vec![]), Some(&unknown), &shown).listed);
-        // An earlier question that could not say what ran is kept, even when every later
-        // list was read.
+        // A question that could not say what ran is kept, even when every later list was
+        // read.
         let asked = Shown {
             programs: vec![p(5)],
             unknown: true,

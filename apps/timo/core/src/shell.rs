@@ -1,6 +1,5 @@
-//! The shell the terminal starts (zm-docs DEC-0289 2-2).
-//! Windows: PowerShell 7 (`pwsh.exe`) if installed, else Windows PowerShell.
-//! macOS: the user's login shell (zsh by default), started as a login shell.
+//! The shell the terminal starts (zm-docs DEC-0289 2-2): PowerShell 7 (`pwsh.exe`) if
+//! installed, else Windows PowerShell.
 
 use std::path::PathBuf;
 
@@ -14,7 +13,6 @@ pub fn default_command() -> CommandBuilder {
     cmd
 }
 
-#[cfg(windows)]
 fn platform_command() -> CommandBuilder {
     let program = find_pwsh().unwrap_or_else(|| PathBuf::from("powershell.exe"));
     let mut cmd = CommandBuilder::new(program);
@@ -22,7 +20,6 @@ fn platform_command() -> CommandBuilder {
     cmd
 }
 
-#[cfg(windows)]
 fn find_pwsh() -> Option<PathBuf> {
     let on_path = std::env::var_os("PATH")
         .into_iter()
@@ -35,19 +32,8 @@ fn find_pwsh() -> Option<PathBuf> {
         .find(|candidate| candidate.is_absolute() && candidate.is_file())
 }
 
-#[cfg(unix)]
-fn platform_command() -> CommandBuilder {
-    // portable-pty starts $SHELL (or the passwd shell) as a login shell.
-    let mut cmd = CommandBuilder::new_default_prog();
-    // A window started from Finder has no TERM; programs need one to draw.
-    cmd.env("TERM", "xterm-256color");
-    cmd.env("COLORTERM", "truecolor");
-    cmd
-}
-
 fn home_dir() -> Option<PathBuf> {
-    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    std::env::var_os(var)
+    std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .filter(|path| path.is_dir())
 }

@@ -58,15 +58,14 @@ async fn a_client_and_the_core_exchange_frames() {
         Frame::Output("안녕".as_bytes().to_vec().into())
     );
     server.await.unwrap();
-    endpoint.remove_test_folder();
 }
 
 #[tokio::test]
 async fn a_second_core_for_the_same_endpoint_is_refused() {
     let endpoint = endpoint("second");
     let first = Listener::bind(&endpoint).await.unwrap();
-    // Unix: the first core's lock refuses the second. Windows: the second opens the first's
-    // pipe as a client to find out who holds the name; no accept is needed for that.
+    // The second opens the first's pipe as a client to find out who holds the name; no accept
+    // is needed for that.
     let second = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         Listener::bind(&endpoint),
@@ -79,7 +78,6 @@ async fn a_second_core_for_the_same_endpoint_is_refused() {
         Ok(_) => panic!("expected AlreadyRunning, got a second listener"),
     }
     drop(first);
-    endpoint.remove_test_folder();
 }
 
 #[tokio::test]
@@ -90,20 +88,4 @@ async fn connecting_with_no_core_says_not_running() {
         Err(e) => panic!("expected NotRunning, got {e}"),
         Ok(_) => panic!("expected NotRunning, got a connection"),
     }
-    endpoint.remove_test_folder();
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn a_stale_socket_file_is_replaced() {
-    let endpoint = endpoint("stale");
-    let path = std::path::PathBuf::from(endpoint.describe());
-    {
-        let _listener = Listener::bind(&endpoint).await.unwrap();
-        // Dropping a tokio UnixListener leaves the file behind, like a core that crashed.
-    }
-    assert!(path.exists());
-    let listener = Listener::bind(&endpoint).await.unwrap();
-    drop(listener);
-    endpoint.remove_test_folder();
 }

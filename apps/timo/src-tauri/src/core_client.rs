@@ -24,8 +24,8 @@ use std::time::{Duration, Instant, SystemTime};
 use futures_util::{SinkExt, StreamExt};
 use timo_core::procs as core_procs;
 use timo_ipc::{
-    Agreed, BoxConn, ConnectError, Control, Endpoint, Frame, FrameCodec, PROTOCOL_VERSION,
-    ProgramInfo, Programs,
+    BoxConn, ConnectError, Control, Endpoint, Frame, FrameCodec, PROTOCOL_VERSION, ProgramInfo,
+    Programs,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::Framed;
@@ -172,12 +172,7 @@ async fn handshake(conn: BoxConn, os_pid: Option<u32>) -> Result<Core, ReachErro
 
 /// The core is built and shipped next to the window's executable.
 fn core_path() -> io::Result<PathBuf> {
-    let name = if cfg!(windows) {
-        "timo-core.exe"
-    } else {
-        "timo-core"
-    };
-    let path = std::env::current_exe()?.with_file_name(name);
+    let path = std::env::current_exe()?.with_file_name("timo-core.exe");
     if path.is_file() {
         Ok(path)
     } else {
@@ -190,8 +185,8 @@ fn core_path() -> io::Result<PathBuf> {
 
 /// The core this window process started, from its start until the window sees it end.
 ///
-/// The window holds the child process (Windows: its handle; Unix: it is not collected), so
-/// the pid stays the core's for as long as this is kept. The core is identified by that pid
+/// The window holds the child process and its handle, so the pid stays the core's for as long
+/// as this is kept. The core is identified by that pid
 /// and the marker on its command line; its start time is not needed, so a core whose start
 /// time could not be read is still kept and can still be ended.
 struct Started {
@@ -241,14 +236,9 @@ fn start(path: &Path) -> io::Result<()> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(false);
-    #[cfg(windows)]
-    {
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-    }
-    #[cfg(unix)]
-    command.process_group(0);
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     let child = command.spawn()?;
     let Some(pid) = child.id() else {
         // Already ended and collected: there is nothing to hold.
@@ -387,12 +377,9 @@ pub async fn end_own_core(pid: u32) -> Result<(), String> {
 
 /// How asking the core to end went.
 pub enum Ending {
-    /// The core closed the connection and its process ended within the wait. What ran under
-    /// the shell when it began to end (its `ShuttingDown`; unknown if it did not say).
+    /// The core closed the connection and its process ended within the wait. What ran in the
+    /// terminal when it began to end (its `ShuttingDown`; unknown if it did not say).
     Ended(Programs),
-    /// Something runs that the person did not agree to end: nothing was ended, and the
-    /// connection is still open.
-    Changed(Programs),
     /// The core was not seen to end within the wait.
     NotEnded {
         /// What it listed when it began to end (`ShuttingDown`); None if it did not answer
@@ -433,76 +420,50 @@ impl Core {
         answer.unwrap_or_else(|_| Err(io::Error::other("the core did not answer")))
     }
 
-    /// Asks the core to end the terminal and itself if what runs is what the person agreed
-    /// to end, and waits up to `wait` for the connection to close and for `process`, the
-    /// core's process, to be gone.
-    pub async fn shutdown(
-        &mut self,
-        agreed: &Agreed,
-        wait: Duration,
-        process: &ProgramInfo,
-    ) -> Ending {
+    /// Asks the core to end the terminal, everything in it, and itself (the person agreed:
+    /// zm-docs DEC-0300), and waits up to `wait` for the connection to close and for
+    /// `process`, the core's process, to be gone.
+    pub async fn shutdown(&mut self, wait: Duration, process: &ProgramInfo) -> Ending {
         let mut listed = None;
         let mut last = None;
         let outcome = tokio::time::timeout(wait, async {
-            if let Some(changed) = self.ask_to_end(agreed, &mut listed).await {
-                return Some(changed);
-            }
+            self.ask_to_end(&mut listed).await;
             // The core closes this connection first and then exits. A process that cannot
             // be read counts as running until the wait is over, and is said to be unchecked.
             loop {
                 let now = core_procs::liveness(process);
                 last = Some(now);
                 if now == core_procs::Liveness::Ended {
-                    return None;
+                    return;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         })
         .await;
         match outcome {
-            Ok(Some(changed)) => Ending::Changed(changed),
-            Ok(None) => Ending::Ended(listed.unwrap_or_else(unknown)),
+            Ok(()) => Ending::Ended(listed.unwrap_or_else(unknown)),
             Err(_) => Ending::NotEnded { listed, last },
         }
     }
 
     /// Asks a core whose process is not known to end, as `shutdown` does, and waits up to
-    /// `wait` for it to close the connection. Whether it ended cannot be checked. Returns
-    /// what runs if the core did not end because of it.
-    pub async fn ask_to_end_unchecked(
-        &mut self,
-        agreed: &Agreed,
-        wait: Duration,
-    ) -> Option<Programs> {
+    /// `wait` for it to close the connection. Whether it ended cannot be checked.
+    pub async fn ask_to_end_unchecked(&mut self, wait: Duration) {
         let mut listed = None;
-        tokio::time::timeout(wait, self.ask_to_end(agreed, &mut listed))
-            .await
-            .ok()
-            .flatten()
+        let _ = tokio::time::timeout(wait, self.ask_to_end(&mut listed)).await;
     }
 
-    /// Sends `Shutdown` and reads the answers until the core closes the connection. Returns
-    /// what runs if the core answered `ProgramsChanged`; `listed` gets its `ShuttingDown`.
-    async fn ask_to_end(
-        &mut self,
-        agreed: &Agreed,
-        listed: &mut Option<Programs>,
-    ) -> Option<Programs> {
-        let shutdown = Control::Shutdown {
-            agreed: agreed.clone(),
-        };
-        if self.send(shutdown).await.is_err() {
-            return None;
+    /// Sends `Shutdown` and reads the answers until the core closes the connection. `listed`
+    /// gets its `ShuttingDown`.
+    async fn ask_to_end(&mut self, listed: &mut Option<Programs>) {
+        if self.send(Control::Shutdown).await.is_err() {
+            return;
         }
         while let Some(Ok(frame)) = self.conn.next().await {
-            match frame {
-                Frame::Control(Control::ShuttingDown(programs)) => *listed = Some(programs),
-                Frame::Control(Control::ProgramsChanged(programs)) => return Some(programs),
-                _ => {}
+            if let Frame::Control(Control::ShuttingDown(programs)) = frame {
+                *listed = Some(programs);
             }
         }
-        None
     }
 }
 

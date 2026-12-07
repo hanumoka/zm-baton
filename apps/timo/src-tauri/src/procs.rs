@@ -10,12 +10,7 @@ use timo_ipc::ProgramInfo;
 
 /// The running `timo-core` process with this pid, with its start time.
 pub fn core_process(pid: u32) -> Option<ProgramInfo> {
-    let name = if cfg!(windows) {
-        "timo-core.exe"
-    } else {
-        "timo-core"
-    };
-    core_procs::lookup(pid).filter(|process| process.name.eq_ignore_ascii_case(name))
+    core_procs::lookup(pid).filter(|process| process.name.eq_ignore_ascii_case("timo-core.exe"))
 }
 
 /// Every process under the core: its terminal host, the shell and what runs in it.

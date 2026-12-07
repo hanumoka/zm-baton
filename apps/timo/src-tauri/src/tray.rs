@@ -22,21 +22,19 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     if let Some(icon) = app.default_window_icon() {
         tray = tray.icon(icon.clone());
     }
-    if cfg!(windows) {
-        // Windows: a left click opens the window; the menu is on the right click.
-        tray = tray
-            .show_menu_on_left_click(false)
-            .on_tray_icon_event(|tray, event| {
-                if let TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } = event
-                {
-                    window::open(tray.app_handle());
-                }
-            });
-    }
+    // A left click opens the window; the menu is on the right click.
+    tray = tray
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                window::open(tray.app_handle());
+            }
+        });
     tray.build(app)?;
     Ok(())
 }

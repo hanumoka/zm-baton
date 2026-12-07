@@ -175,7 +175,8 @@ jobs:
       - run: node --test test/connect.test.mjs test/project.test.mjs test/ade.test.mjs
 
   timo:
-    # Timo (zm-docs DEC-0289): the Rust core and the Tauri window, on both desktop systems.
+    # Timo (zm-docs DEC-0289): the Rust core and the Tauri window. The first goal is Windows
+    # only (zm-docs DEC-0299); macOS comes back to this list with the port in the second.
     # Not a required check yet; the owner adds it to branch protection.
     name: timo (Rust and Tauri, ${{ matrix.os }})
     needs: changes
@@ -183,7 +184,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -206,7 +207,7 @@ jobs:
       - run: npm run build:web
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # The core test starts the real default shell (pwsh or the login shell).
+      # The core test starts the real default shell (pwsh, else Windows PowerShell).
       - run: cargo test --workspace --locked
       - name: optimized build (core and window)
         run: npm run build:app

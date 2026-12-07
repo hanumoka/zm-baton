@@ -62,7 +62,7 @@ fn a_pid_that_went_to_another_process_is_not_taken_as_a_child() {
         14 => running(11, 170),
         _ => Read::Ended,
     };
-    let found = tree(&root, children, table, &[]).unwrap();
+    let found = tree(&root, children, table).unwrap();
     assert_eq!(pids(&found), vec![11, 14]);
 }
 
@@ -73,12 +73,12 @@ fn a_child_that_cannot_be_read_makes_the_tree_unknown() {
         11 => Read::Ended,
         _ => Read::Unknown,
     };
-    assert_eq!(tree(&root, listed(&[(10, &[11, 12])]), table, &[]), None);
+    assert_eq!(tree(&root, listed(&[(10, &[11, 12])]), table), None);
     let table = |pid| match pid {
         11 => Read::Ended,
         _ => running(10, 120),
     };
-    let found = tree(&root, listed(&[(10, &[11, 12])]), table, &[]).unwrap();
+    let found = tree(&root, listed(&[(10, &[11, 12])]), table).unwrap();
     assert_eq!(found.len(), 1);
 }
 
@@ -88,7 +88,7 @@ fn a_list_that_cannot_be_read_makes_the_tree_unknown() {
     let table = |pid| running(if pid == 11 { 10 } else { 11 }, 150);
     // The children of 10 are known, those of 11 are not.
     let children = |parent| (parent == 10).then(|| vec![11]);
-    assert_eq!(tree(&root, children, table, &[]), None);
+    assert_eq!(tree(&root, children, table), None);
 }
 
 #[test]
@@ -108,7 +108,6 @@ fn a_process_list_cut_short_is_unknown() {
     assert!(children_from(list(vec![entry(9, 1), Listed::End])).is_none());
 }
 
-#[cfg(windows)]
 #[test]
 fn the_toolhelp_list_has_this_process_and_its_children() {
     let mut child = start_child(&[]);
@@ -119,32 +118,39 @@ fn the_toolhelp_list_has_this_process_and_its_children() {
 }
 
 #[test]
-fn what_is_under_an_agreed_program_counts_as_agreed() {
+fn what_runs_under_the_shell_is_a_descendant_and_a_console_member_only_is_not() {
     let root = program(10, 100);
-    let children = listed(&[(10, &[11, 12]), (11, &[13])]);
+    let children = listed(&[(10, &[11]), (11, &[12])]);
     let table = |pid| match pid {
-        11 | 12 => running(10, 150),
-        13 => running(11, 160),
+        11 => running(10, 150),
+        12 => running(11, 160),
         _ => Read::Ended,
     };
-    let agreed = [ProgramInfo {
-        pid: 11,
-        name: "p11".into(),
-        start_time: 150,
-    }];
-    let found = tree(&root, children, table, &agreed).unwrap();
-    let marks: Vec<(u32, bool)> = found.iter().map(|f| (f.program.pid, f.agreed)).collect();
-    assert!(marks.contains(&(11, true)), "{marks:?}");
-    assert!(marks.contains(&(13, true)), "under 11: {marks:?}");
-    assert!(marks.contains(&(12, false)), "{marks:?}");
-    // The same pid with another start time is another process.
-    let later = [ProgramInfo {
-        start_time: 151,
-        ..agreed[0].clone()
-    }];
-    let children = listed(&[(10, &[11, 12]), (11, &[13])]);
-    let found = tree(&root, children, table, &later).unwrap();
-    assert!(found.iter().all(|f| !f.agreed));
+    let found = tree(&root, children, table).unwrap();
+    assert!(found.iter().all(|f| f.descendant), "{found:?}");
+    // The console lists the shell itself, one already found, and two only it knows of. Those
+    // two are shown with the identity read through the console's handle, never read again
+    // by pid, and are not descendants.
+    let members = vec![
+        program(10, 100),
+        program(12, 160),
+        program(20, 170),
+        program(21, 30),
+    ];
+    let all = with_members(found, &root, members);
+    let marks: Vec<(u32, u64, bool)> = all
+        .iter()
+        .map(|f| (f.program.pid, f.program.start_time, f.descendant))
+        .collect();
+    assert_eq!(
+        marks,
+        [
+            (11, 150, true),
+            (12, 160, true),
+            (20, 170, false),
+            (21, 30, false)
+        ]
+    );
 }
 
 /// Not run by itself: other tests start this test binary running only this, with or
@@ -198,7 +204,6 @@ fn the_marker_is_read_from_a_running_process() {
     assert!(!has_argument(&marked_info, MARKER), "an ended process");
 }
 
-#[cfg(windows)]
 #[test]
 fn a_process_is_ended_only_with_its_own_start_time() {
     let mut child = start_child(&[]);

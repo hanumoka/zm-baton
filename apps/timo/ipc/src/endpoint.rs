@@ -5,9 +5,6 @@ use std::io;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
-#[cfg(unix)]
-use crate::unix as platform;
-#[cfg(windows)]
 use crate::windows as platform;
 
 /// One connection, on either side of the channel.
@@ -30,21 +27,13 @@ impl Endpoint {
     }
 
     /// A separate endpoint for tests, so they never meet a core that is really running.
-    /// Unix: in a folder made new for it; call `remove_test_folder` at the end.
     pub fn for_test(name: &str) -> io::Result<Self> {
         Ok(Self {
             inner: platform::Endpoint::new(Some(name))?,
         })
     }
 
-    /// Unix: removes the folder `for_test` made, with the socket and lock in it, and nothing
-    /// else. Windows: nothing to remove; a pipe goes away with its last handle.
-    pub fn remove_test_folder(&self) {
-        #[cfg(unix)]
-        self.inner.remove_test_folder();
-    }
-
-    /// Where it is: the socket path or the pipe name. For messages and logs.
+    /// Where it is: the pipe name. For messages and logs.
     pub fn describe(&self) -> String {
         self.inner.describe()
     }

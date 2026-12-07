@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
-use timo_ipc::{Agreed, BoxConn, Control, Frame, FrameCodec, PROTOCOL_VERSION, Programs};
+use timo_ipc::{BoxConn, Control, Frame, FrameCodec, PROTOCOL_VERSION, Programs};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_util::codec::Framed;
@@ -81,15 +81,10 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
                             .unwrap_or(Programs { known: false, programs: Vec::new() });
                         send(&mut conn, Control::Programs(programs)).await
                     }
-                    Frame::Control(Control::Shutdown { agreed }) => {
-                        match shutdown(&mut conn, &terminal, agreed).await {
-                            Ok(true) => {
-                                stop.notify_one();
-                                return;
-                            }
-                            Ok(false) => Ok(()),
-                            Err(e) => Err(e),
-                        }
+                    Frame::Control(Control::Shutdown) => {
+                        shutdown(&mut conn, &terminal).await;
+                        stop.notify_one();
+                        return;
                     }
                     // Unknown and unexpected messages are ignored, so newer clients still work.
                     _ => Ok(()),
@@ -175,32 +170,22 @@ async fn handshake(conn: &mut Conn) -> std::io::Result<()> {
     }
 }
 
-/// Ends the shell, the programs under it and then the core, if the person agreed to end what
-/// runs now (zm-docs DEC-0290 2). The check and the shell it ends are one step
-/// (`Terminal::begin_end`). Tells the client what runs either way: `ShuttingDown`, or
-/// `ProgramsChanged` and nothing is ended. Returns whether it ended them.
-async fn shutdown(
-    conn: &mut Conn,
-    terminal: &Arc<Terminal>,
-    agreed: Agreed,
-) -> std::io::Result<bool> {
-    let check = Arc::clone(terminal);
-    let checked = tokio::task::spawn_blocking(move || check.begin_end(&agreed))
-        .await
-        .unwrap_or_else(|_| {
-            Err(Programs {
-                known: false,
-                programs: Vec::new(),
-            })
-        });
-    let ending = match checked {
-        Ok(ending) => ending,
-        Err(programs) => {
-            send(conn, Control::ProgramsChanged(programs)).await?;
-            return Ok(false);
-        }
+/// Ends the terminal, everything that runs in it, and then the core (zm-docs DEC-0300): the
+/// window sends `Shutdown` only after the person agreed. Tells the client what ran
+/// (`ShuttingDown`) before ending it. The core stops afterwards even if taking the terminal
+/// failed: no shell can start in it any more.
+async fn shutdown(conn: &mut Conn, terminal: &Arc<Terminal>) {
+    let take = Arc::clone(terminal);
+    let ending = tokio::task::spawn_blocking(move || take.begin_end()).await;
+    let programs = match &ending {
+        Ok(ending) => ending.programs.clone(),
+        Err(_) => Programs {
+            known: false,
+            programs: Vec::new(),
+        },
     };
-    let _ = send(conn, Control::ShuttingDown(ending.programs.clone())).await;
-    let _ = tokio::task::spawn_blocking(move || ending.finish()).await;
-    Ok(true)
+    let _ = send(conn, Control::ShuttingDown(programs)).await;
+    if let Ok(ending) = ending {
+        let _ = tokio::task::spawn_blocking(move || ending.finish()).await;
+    }
 }

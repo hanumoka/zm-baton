@@ -1,16 +1,14 @@
-//! Tests of the core's own handle on a process: waiting on it, holding it still, ending it.
+//! Tests of the core's own handle on a process: waiting on it, ending it, finding its console.
 
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use timo_ipc::ProgramInfo;
-
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
 use super::*;
-use crate::procs::{self, Liveness};
+use crate::procs;
 
 /// `cmd /d /c <line>`, with nothing to read or write.
 fn cmd(line: &str) -> Child {
@@ -22,24 +20,6 @@ fn cmd(line: &str) -> Child {
         .stderr(Stdio::null())
         .spawn()
         .unwrap()
-}
-
-/// The `ping` processes under `child`, once `want` says the list is the one waited for, or
-/// when three seconds have passed.
-fn pings_under(child: &Child, want: impl Fn(usize) -> bool) -> Vec<ProgramInfo> {
-    let shell = procs::lookup(child.id()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let pings: Vec<ProgramInfo> = procs::descendants(&shell)
-            .unwrap()
-            .into_iter()
-            .filter(|p| p.name.eq_ignore_ascii_case("ping.exe"))
-            .collect();
-        if want(pings.len()) || Instant::now() >= deadline {
-            return pings;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 #[test]
@@ -59,53 +39,6 @@ fn an_exit_code_of_259_is_a_code_and_a_wait_that_fails_is_not_an_end() {
     assert!(no_wait.wait().is_err(), "a wait that failed is not an end");
     let _ = running.kill();
     running.wait().unwrap();
-}
-
-#[test]
-fn a_shell_held_still_starts_nothing_until_it_goes_on() {
-    // A shell given two programs before the check: the second starts when the first ends.
-    let mut shell = cmd("ping -n 2 127.0.0.1 >nul & ping -n 30 127.0.0.1 >nul");
-    let first = pings_under(&shell, |n| n == 1);
-    assert_eq!(first.len(), 1, "the first program runs");
-    let hold = Hold::of(shell.as_raw_handle()).unwrap();
-    let still = hold.suspend().unwrap();
-    assert!(!still.0.is_empty());
-
-    // The first program ends while the shell is held still: the second does not start.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while procs::liveness(&first[0]) != Liveness::Ended && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(
-        pings_under(&shell, |n| n == 0).is_empty(),
-        "nothing new starts"
-    );
-
-    // Once it goes on, the shell starts the second.
-    drop(still);
-    let second = pings_under(&shell, |n| n == 1);
-    assert_eq!(second.len(), 1, "the shell went on");
-    for ping in &second {
-        procs::kill(ping);
-    }
-    let _ = shell.kill();
-    shell.wait().unwrap();
-}
-
-#[test]
-fn a_process_held_still_is_ended_through_the_handle() {
-    let mut shell = cmd("ping -n 30 127.0.0.1 >nul");
-    let pings = pings_under(&shell, |n| n == 1);
-    let hold = Hold::of(shell.as_raw_handle()).unwrap();
-    let still = hold.suspend().unwrap();
-    hold.terminate();
-    assert_eq!(hold.wait().unwrap(), Some(1));
-    drop(still);
-    shell.wait().unwrap();
-    for ping in &pings {
-        procs::kill(ping);
-    }
 }
 
 /// The `ping` processes `list` gives, counted. None if it gives no list.
@@ -159,26 +92,33 @@ fn a_program_whose_parent_ended_is_found_through_the_console() {
         hold.console().is_some(),
         "Windows names the shell's console"
     );
-    while pings_in(procs::walk_in(&shell, hold.console(), &[])) != Some(2)
-        && Instant::now() < deadline
-    {
+    while pings_in(procs::walk_in(&shell, hold.console())) != Some(2) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(
-        pings_in(procs::walk_in(&shell, hold.console(), &[])),
+        pings_in(procs::walk_in(&shell, hold.console())),
         Some(2),
         "the console has both"
     );
     assert_eq!(
-        pings_in(procs::walk(&shell, &[])),
+        pings_in(procs::walk(&shell)),
         Some(1),
         "the tree misses the one whose parent ended"
     );
 
     hold.terminate();
     assert!(hold.wait().is_ok());
-    let left = procs::walk_ended_in(&shell, hold.console(), &[]).unwrap();
+    let left = procs::walk_ended_in(&shell, hold.console()).unwrap();
     assert_eq!(pings_in(Some(left.clone())), Some(2), "both are left");
+    // The one the shell started is under it; the one whose parent ended is only in the
+    // console, so the core shows it and does not end it itself.
+    let under: Vec<bool> = left.iter().map(|f| f.descendant).collect();
+    assert_eq!(under.iter().filter(|&&d| d).count(), 1, "{left:?}");
+    assert_eq!(
+        procs::under_held(&shell).map(|under| under.len()),
+        Some(1),
+        "the shell's handle keeps its pid, so what it started is still found under it"
+    );
     for found in &left {
         procs::kill(&found.program);
     }

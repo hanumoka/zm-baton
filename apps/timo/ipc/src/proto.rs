@@ -27,7 +27,12 @@ use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 /// and ended whatever ran). `ShellExited` comes only when the OS has said the shell ended and
 /// every byte the terminal gave has been sent, at its place among the output, also within the
 /// record. `Error` also tells of a shell whose output or end can no longer be read.
-pub const PROTOCOL_VERSION: u32 = 3;
+///
+/// 4: `Shutdown` carries nothing: quitting always asks first, and agreeing ends everything
+/// that runs in the terminal (zm-docs DEC-0300). The core no longer answers
+/// `ProgramsChanged`. A version 3 window would send what was agreed, which a version 4 core
+/// would not check.
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Largest frame either side accepts. Output is sent in chunks well below this.
 pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
@@ -50,28 +55,17 @@ pub enum Frame {
 pub struct ProgramInfo {
     pub pid: u32,
     pub name: String,
-    /// When the process started, as the OS records it (Windows: 100 ns steps since 1601,
-    /// macOS: microseconds since 1970), to tell it from a later process with the same pid.
+    /// When the process started, as Windows records it (100 ns steps since 1601), to tell it
+    /// from a later process with the same pid.
     pub start_time: u64,
 }
 
-/// Programs running in the terminal besides the shell (zm-docs DEC-0290 2).
+/// Programs running in the terminal besides the shell (zm-docs DEC-0290 2, DEC-0300).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Programs {
-    /// False when the core could not find out. Callers then treat the terminal as busy.
+    /// False when the core could not find out.
     pub known: bool,
     pub programs: Vec<ProgramInfo>,
-}
-
-/// What the person agreed to end when they quit (zm-docs DEC-0290 2).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Agreed {
-    /// Whatever runs: they were told that what runs could not be found out.
-    Anything,
-    /// These programs and what runs under them, and nothing else. An empty list: they were
-    /// not asked, because nothing ran.
-    Only(Vec<ProgramInfo>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -110,14 +104,11 @@ pub enum Control {
     QueryPrograms,
     /// Core to client, answer to `QueryPrograms`.
     Programs(Programs),
-    /// Client to core: end the terminal and the core, if what runs is what the person agreed
-    /// to end. Otherwise the core answers `ProgramsChanged` and keeps running.
-    Shutdown { agreed: Agreed },
-    /// Core to client, answer to `Shutdown`: what ran under the shell when it began to end.
+    /// Client to core: end the terminal, everything that runs in it, and the core. The window
+    /// sends it only after the person agreed (zm-docs DEC-0300).
+    Shutdown,
+    /// Core to client, answer to `Shutdown`: what ran in the terminal when it began to end.
     ShuttingDown(Programs),
-    /// Core to client, answer to `Shutdown`: something runs that the person did not agree to
-    /// end, or what runs could not be found out. Nothing was ended; ask again with this.
-    ProgramsChanged(Programs),
     /// Core to client: a request failed, or something went wrong with the shell that the core
     /// cannot repair: the terminal's output can no longer be read, or whether the shell ended
     /// cannot be found out. A client that attaches later gets the latter right after `Live`.
@@ -227,18 +218,9 @@ mod tests {
                 }],
             })),
             Frame::Control(Control::ShellExited { code: None }),
-            Frame::Control(Control::Shutdown {
-                agreed: Agreed::Only(vec![]),
-            }),
-            Frame::Control(Control::Shutdown {
-                agreed: Agreed::Anything,
-            }),
+            Frame::Control(Control::Shutdown),
             Frame::Control(Control::ShuttingDown(Programs {
                 known: false,
-                programs: vec![],
-            })),
-            Frame::Control(Control::ProgramsChanged(Programs {
-                known: true,
                 programs: vec![],
             })),
             Frame::Control(Control::ShellStarted),
@@ -283,16 +265,15 @@ mod tests {
     }
 
     #[test]
-    fn a_shutdown_that_does_not_say_what_was_agreed_is_refused() {
+    fn a_shutdown_is_its_type_alone() {
         let mut codec = FrameCodec::new();
         let mut buf = BytesMut::new();
-        let mut body = BytesMut::new();
-        body.put_u8(KIND_CONTROL);
-        body.extend_from_slice(br#"{"type":"shutdown"}"#);
-        LengthDelimitedCodec::new()
-            .encode(body.freeze(), &mut buf)
+        codec
+            .encode(Frame::Control(Control::Shutdown), &mut buf)
             .unwrap();
-        assert!(codec.decode(&mut buf).is_err());
+        let mut expected = vec![KIND_CONTROL];
+        expected.extend_from_slice(br#"{"type":"shutdown"}"#);
+        assert_eq!(&buf[4..], expected.as_slice());
     }
 
     #[test]

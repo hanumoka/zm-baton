@@ -22,19 +22,14 @@ vt100 = "0.18"
 # The same parser vt100 reads with, to find where the PTY output may be cut (src/stream.rs).
 vte = { version = "0.15", default-features = false }
 
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
-
 [target.'cfg(windows)'.dependencies]
 # Wdk_System_Threading: a process's parent, read through the same handle as its start time.
-# Win32_System_Diagnostics_ToolHelp: the list of every process and every thread, which says
-# where it ends.
-# Win32_System_Diagnostics_Debug and Win32_System_Kernel: a thread's context, read to know that
-# a thread asked to hold still did (src/procs/hold.rs).
+# Win32_System_Diagnostics_ToolHelp: the list of every process, which says where it ends.
+# Win32_System_Console: the processes attached to a terminal's console, counted from inside it
+# (src/console_clients.rs).
 windows-sys = { workspace = true, features = [
   "Win32_System_LibraryLoader",
   "Wdk_System_Threading",
   "Win32_System_Diagnostics_ToolHelp",
-  "Win32_System_Diagnostics_Debug",
-  "Win32_System_Kernel",
+  "Win32_System_Console",
 ] }

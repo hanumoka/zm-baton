@@ -1,14 +1,16 @@
-//! The core end to end, with this OS's real default shell, over the real channel:
-//! attach and see output, find a running program, attach again and read the record of the
-//! output, then shut down and check the program is gone (zm-docs DEC-0289 2, DEC-0290 1·2).
-//! Also: a window of another protocol version is refused before it can ask for anything, the
-//! shell's last output comes before the news that it ended, a client that attaches later gets
-//! its exit code at the same place in the record, and a shell that cannot be restarted leaves
-//! the record.
+//! The core end to end, with the real default shell, over the real channel: attach and see
+//! output, find a running program, attach again and read the record of the output, then shut
+//! down and check the program is gone (zm-docs DEC-0289 2, DEC-0290 1, DEC-0300). Also: a
+//! window of another protocol version is refused before it can ask for anything, the shell's
+//! last output comes before the news that it ended, a client that attaches later gets its exit
+//! code at the same place in the record, a shell that cannot be restarted leaves the record,
+//! and a program the shell left on its console keeps the terminal until it ends, as Windows
+//! itself counts the console's processes (`console_clients`).
 
 use std::future::Future;
 use std::num::NonZeroU16;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -17,8 +19,8 @@ use futures_util::{SinkExt, StreamExt};
 use portable_pty::CommandBuilder;
 use timo_core::{default_shell, serve};
 use timo_ipc::{
-    Agreed, BoxConn, ConnectError, Control, Endpoint, Frame, FrameCodec, PROTOCOL_VERSION,
-    Programs, connect,
+    BoxConn, ConnectError, Control, Endpoint, Frame, FrameCodec, PROTOCOL_VERSION, Programs,
+    connect,
 };
 use tokio::time::timeout;
 use tokio_util::codec::Framed;
@@ -29,14 +31,13 @@ const ROWS: u16 = 30;
 const COLS: u16 = 100;
 const WAIT: Duration = Duration::from_secs(30);
 
-#[cfg(windows)]
 const LONG_COMMAND: &str = "ping -n 120 127.0.0.1\r";
-#[cfg(windows)]
 const LONG_PROGRAM: &str = "ping";
-#[cfg(unix)]
-const LONG_COMMAND: &str = "sleep 120\r";
-#[cfg(unix)]
-const LONG_PROGRAM: &str = "sleep";
+
+/// The `timo-core` that counts what is attached to a console (`console_clients`).
+fn counter() -> Option<PathBuf> {
+    Some(PathBuf::from(env!("CARGO_BIN_EXE_timo-core")))
+}
 
 async fn open(endpoint: &Endpoint) -> Conn {
     let deadline = Instant::now() + WAIT;
@@ -148,21 +149,17 @@ async fn attach_and_end(conn: &mut Conn) -> (Screen, Option<Option<u32>>) {
 }
 
 /// A window of another protocol version is refused in the handshake: the core reads nothing
-/// it sends after its `Hello`, so its `Shutdown` ends nothing.
+/// it sends after its `Hello`, so its `Shutdown` ends nothing. The core may close the
+/// connection before the `Shutdown` is written, so that write may fail; the `Hello` may not.
 async fn another_version_is_refused(endpoint: &Endpoint) {
     let conn = connect(endpoint).await.unwrap();
     let mut conn = Framed::new(conn, FrameCodec::new());
-    for frame in [
-        Frame::Control(Control::Hello {
-            protocol: PROTOCOL_VERSION - 1,
-            client: "an older window".into(),
-        }),
-        Frame::Control(Control::Shutdown {
-            agreed: Agreed::Anything,
-        }),
-    ] {
-        conn.send(frame).await.unwrap();
-    }
+    let hello = Frame::Control(Control::Hello {
+        protocol: PROTOCOL_VERSION - 1,
+        client: "an older window".into(),
+    });
+    conn.send(hello).await.unwrap();
+    let _ = conn.send(Frame::Control(Control::Shutdown)).await;
     let mut answers = Vec::new();
     timeout(WAIT, async {
         while let Some(Ok(frame)) = conn.next().await {
@@ -177,17 +174,13 @@ async fn another_version_is_refused(endpoint: &Endpoint) {
     );
 }
 
-/// Sends `Shutdown` and returns the core's answer.
-async fn shut_down(conn: &mut Conn, agreed: Agreed) -> Control {
-    conn.send(Frame::Control(Control::Shutdown { agreed }))
-        .await
-        .unwrap();
+/// Sends `Shutdown` and returns what the core says ran (`ShuttingDown`).
+async fn shut_down(conn: &mut Conn) -> Programs {
+    conn.send(Frame::Control(Control::Shutdown)).await.unwrap();
     timeout(WAIT, async {
         loop {
             match conn.next().await {
-                Some(Ok(Frame::Control(
-                    answer @ (Control::ShuttingDown(_) | Control::ProgramsChanged(_)),
-                ))) => return answer,
+                Some(Ok(Frame::Control(Control::ShuttingDown(programs)))) => return programs,
                 Some(Ok(_)) => {}
                 other => panic!("expected an answer to Shutdown, got {other:?}"),
             }
@@ -249,7 +242,7 @@ async fn survives_detach_and_ends_on_shutdown() {
     let endpoint = Endpoint::for_test(&format!("e2e-{}", std::process::id())).unwrap();
     let core = {
         let endpoint = endpoint.clone();
-        tokio::spawn(async move { serve(&endpoint, default_shell()).await })
+        tokio::spawn(async move { serve(&endpoint, default_shell(), counter()).await })
     };
 
     // 1. Attach and run a command. The size this client asked for comes back as `Resized`,
@@ -328,25 +321,10 @@ async fn survives_detach_and_ends_on_shutdown() {
         "{LONG_PROGRAM} should still run after the client left"
     );
 
-    eprintln!("step 5: shut down, agreed to nothing");
-    // 5. A shutdown agreed while nothing ran ends nothing: the program started since.
-    let changed = match shut_down(&mut second, Agreed::Only(Vec::new())).await {
-        Control::ProgramsChanged(programs) => programs,
-        other => panic!("expected ProgramsChanged, got {other:?}"),
-    };
-    assert!(changed.known, "{changed:?}");
-    assert!(
-        changed.programs.iter().any(|p| p.pid == running.pid),
-        "{changed:?}"
-    );
-    assert!(is_running(running.pid), "{LONG_PROGRAM} must still run");
-
-    eprintln!("step 6: shut down, agreed to what runs");
-    // 6. Agreed to what runs: the core reports the program, ends it and stops serving.
-    let reported: Programs = match shut_down(&mut second, Agreed::Only(changed.programs)).await {
-        Control::ShuttingDown(programs) => programs,
-        other => panic!("expected ShuttingDown, got {other:?}"),
-    };
+    eprintln!("step 5: shut down");
+    // 5. The window asked and the person agreed: the core reports the program, ends it with
+    //    everything else in the terminal, and stops serving.
+    let reported = shut_down(&mut second).await;
     assert!(reported.known, "{reported:?}");
     assert!(
         reported.programs.iter().any(|p| p.pid == running.pid),
@@ -357,7 +335,7 @@ async fn survives_detach_and_ends_on_shutdown() {
         .expect("the core did not stop")
         .unwrap()
         .unwrap();
-    eprintln!("step 7: the core stopped; wait for {LONG_PROGRAM} to end");
+    eprintln!("step 6: the core stopped; wait for {LONG_PROGRAM} to end");
     let deadline = Instant::now() + Duration::from_secs(10);
     while is_running(running.pid) {
         assert!(
@@ -366,7 +344,6 @@ async fn survives_detach_and_ends_on_shutdown() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    endpoint.remove_test_folder();
 }
 
 #[test]
@@ -387,7 +364,7 @@ async fn exit_code_follows_the_last_output() {
     });
     let core = {
         let endpoint = endpoint.clone();
-        tokio::spawn(async move { serve(&endpoint, command).await })
+        tokio::spawn(async move { serve(&endpoint, command, counter()).await })
     };
 
     // 0. A window of another protocol version asks to shut down: it is refused, and the
@@ -452,15 +429,119 @@ async fn exit_code_follows_the_last_output() {
     assert!(later.text().contains("timo-last"), "{}", later.text());
     assert_eq!(ended, Some(Some(7)));
 
-    // 4. Nothing runs: the core ends.
-    assert!(matches!(
-        shut_down(&mut second, Agreed::Only(Vec::new())).await,
-        Control::ShuttingDown(_)
-    ));
+    // 4. Nothing runs: the core says so and ends.
+    let reported = shut_down(&mut second).await;
+    assert!(
+        reported.known && reported.programs.is_empty(),
+        "{reported:?}"
+    );
     timeout(WAIT, core)
         .await
         .expect("the core did not stop")
         .unwrap()
         .unwrap();
-    endpoint.remove_test_folder();
+}
+
+#[test]
+fn a_program_the_shell_left_on_its_console_keeps_the_terminal_until_it_ends() {
+    within_two_minutes(a_program_left_keeps_the_terminal());
+}
+
+async fn a_program_left_keeps_the_terminal() {
+    let endpoint = Endpoint::for_test(&format!("e2e-left-{}", std::process::id())).unwrap();
+    // The shell starts a program on its console that outlives it, by about three seconds,
+    // and ends.
+    let command: timo_core::ShellCommand = Arc::new(|| {
+        let mut command = CommandBuilder::new("cmd");
+        command.args(["/d", "/c", "start /b ping -n 4 127.0.0.1 >nul & exit 3"]);
+        command
+    });
+    let core = {
+        let endpoint = endpoint.clone();
+        tokio::spawn(async move { serve(&endpoint, command, counter()).await })
+    };
+    let mut conn = open(&endpoint).await;
+    let started = Instant::now();
+    let _ = attach(&mut conn).await;
+    let code = timeout(WAIT, async {
+        loop {
+            match conn.next().await {
+                Some(Ok(Frame::Control(Control::ShellExited { code }))) => return code,
+                Some(Ok(_)) => {}
+                other => panic!("connection ended: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the end was never told");
+    assert_eq!(code, Some(3));
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "the end was told while the program it left was still attached: {:?}",
+        started.elapsed()
+    );
+    // Then a new shell may start.
+    conn.send(Frame::Control(Control::Restart)).await.unwrap();
+    let answer = timeout(WAIT, async {
+        loop {
+            match conn.next().await {
+                Some(Ok(Frame::Control(
+                    control @ (Control::Error { .. } | Control::ShellStarted),
+                ))) => return control,
+                Some(Ok(_)) => {}
+                other => panic!("connection ended: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("no answer to Restart");
+    assert!(matches!(answer, Control::ShellStarted), "{answer:?}");
+    shut_down(&mut conn).await;
+    timeout(WAIT, core)
+        .await
+        .expect("the core did not stop")
+        .unwrap()
+        .unwrap();
+}
+
+/// Windows' own count of a console's processes (`console_clients`), from inside a real
+/// pseudoconsole: a program attached to it is counted, and none once it ended.
+#[test]
+fn windows_counts_what_is_attached_to_the_console() {
+    use portable_pty::{PtySize, native_pty_system};
+    use timo_core::console_clients;
+
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while matches!(std::io::Read::read(&mut reader, &mut buf), Ok(n) if n > 0) {}
+    });
+    let mut ping = CommandBuilder::new("ping");
+    ping.args(["-n", "60", "127.0.0.1"]);
+    let mut child = pair.slave.spawn_command(ping).unwrap();
+    // The console asks where the cursor is before its first program runs; the core answers
+    // that in Timo (`replies`).
+    let mut writer = pair.master.take_writer().unwrap();
+    std::io::Write::write_all(&mut writer, b"\x1b[1;1R").unwrap();
+    let counter = counter().unwrap();
+    let count = || {
+        console_clients::count(&counter, |command| {
+            pair.slave
+                .spawn_command(command)
+                .map_err(|e| std::io::Error::other(e.to_string()))
+        })
+    };
+    assert_eq!(count(), Some(1), "the program is attached");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(count(), Some(0), "nothing is attached once it ended");
+    drop(pair);
 }

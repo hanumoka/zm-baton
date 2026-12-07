@@ -3,6 +3,10 @@
 //! Windows come and go; the core keeps the shell and its screen state. It listens only on
 //! the private channel of `timo-ipc` (DEC-0290 1) and ends when a client sends `Shutdown`.
 
+#[cfg(not(windows))]
+compile_error!("Timo's first goal is Windows only (zm-docs DEC-0299); macOS comes second.");
+
+pub mod console_clients;
 pub mod procs;
 mod replies;
 pub mod restore;
@@ -12,6 +16,7 @@ mod stream;
 pub mod terminal;
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -55,10 +60,17 @@ impl fmt::Display for ServeError {
 impl std::error::Error for ServeError {}
 
 /// Listens on `endpoint`, starts the shell and serves clients until one sends `Shutdown`.
-pub async fn serve(endpoint: &Endpoint, command: ShellCommand) -> Result<(), ServeError> {
+/// `counter` is the `timo-core` executable that counts what is attached to the terminal's
+/// console (`console_clients`): the core's own, `std::env::current_exe`.
+pub async fn serve(
+    endpoint: &Endpoint,
+    command: ShellCommand,
+    counter: Option<PathBuf>,
+) -> Result<(), ServeError> {
     let mut listener = Listener::bind(endpoint).await.map_err(ServeError::Bind)?;
-    let terminal =
-        Arc::new(Terminal::start(START_ROWS, START_COLS, command).map_err(ServeError::Shell)?);
+    let terminal = Arc::new(
+        Terminal::start(START_ROWS, START_COLS, command, counter).map_err(ServeError::Shell)?,
+    );
     let stop = Arc::new(Notify::new());
     loop {
         tokio::select! {

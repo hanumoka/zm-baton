@@ -3843,7 +3843,6 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
- "libc",
  "portable-pty",
  "sysinfo",
  "timo-ipc",
@@ -3860,7 +3859,6 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
- "libc",
  "serde",
  "serde_json",
  "tokio",
