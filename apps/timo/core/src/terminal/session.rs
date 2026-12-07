@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use timo_ipc::{ProgramInfo, Programs};
 
-use super::{Inner, lock, read_output, shell_ended};
+use super::{Inner, Source, lock, read_output, shell_ended};
 use crate::conpty::{self, Child, Command, Opened, PseudoConsole, Release};
+use crate::pipe::Output;
 use crate::procs::{self, Found, Job, Liveness};
 
 /// How long ending the terminal waits for its output to be read to the end and for what runs
@@ -43,6 +44,9 @@ pub(super) struct Session {
     pub(super) process: Arc<Process>,
     /// Set once the output thread has read the console to its end.
     pub(super) drained: Arc<Drained>,
+    /// The pipe the console writes to, which a size takes what is left in from first
+    /// (`terminal::catch_up`). None in tests whose session has no console.
+    pub(super) output: Option<Arc<Output>>,
 }
 
 /// What `Process::hold_still` stopped, and what it found. Dropping it lets all of it go on.
@@ -282,6 +286,7 @@ pub(super) fn spawn_session_with(
             input: served.input,
             process: served.process,
             drained: served.drained,
+            output: Some(served.output),
         }),
         Err((error, child)) => {
             if let Some(child) = child {
@@ -354,6 +359,7 @@ struct Served {
     input: mpsc::Sender<Vec<u8>>,
     process: Arc<Process>,
     drained: Arc<Drained>,
+    output: Arc<Output>,
 }
 
 /// Starts the threads of one shell (see the module comment of `terminal`). On failure the
@@ -362,7 +368,7 @@ fn serve_session(
     shared: &Arc<Mutex<Inner>>,
     generation: u64,
     mut writer: File,
-    mut reader: File,
+    output: Output,
     child: Child,
 ) -> Result<Served, (io::Error, Option<Child>)> {
     let process = match procs::Hold::of(child.process.as_raw_handle()) {
@@ -389,7 +395,8 @@ fn serve_session(
         return Err((e, Some(child)));
     }
 
-    let output_shared = Arc::clone(shared);
+    let output = Arc::new(output);
+    let (output_shared, mut reader) = (Arc::clone(shared), Arc::clone(&output));
     let output_drained = Arc::clone(&drained);
     let started = thread::Builder::new()
         .name("timo-pty-output".into())
@@ -412,6 +419,7 @@ fn serve_session(
         input,
         process,
         drained,
+        output,
     })
 }
 
@@ -678,7 +686,7 @@ fn end_session(session: Option<Session>, found: &[Found], job: &Job) -> bool {
 ///
 /// A panic in the first step is caught too, so the second always happens.
 pub(super) fn drain(
-    reader: &mut dyn io::Read,
+    reader: &mut dyn Source,
     shared: &Mutex<Inner>,
     generation: u64,
     drained: &Drained,

@@ -202,8 +202,9 @@ pub struct Opened {
     pub console: PseudoConsole,
     /// Keys for the programs in the console.
     pub input: File,
-    /// What the console writes; it ends once the console closed.
-    pub output: File,
+    /// What the console writes; it ends once the console closed. The core waits for it without
+    /// taking it, and takes it under the terminal's lock (`crate::pipe`).
+    pub output: crate::pipe::Output,
 }
 
 /// A process started in a pseudoconsole: the core's handle on it, closed when dropped.
@@ -239,7 +240,7 @@ fn size(rows: u16, cols: u16) -> COORD {
 /// Makes a pseudoconsole of this size.
 pub fn open(rows: u16, cols: u16) -> io::Result<Opened> {
     let (input_read, input_write) = pipe()?;
-    let (output_read, output_write) = pipe()?;
+    let (output, output_write) = crate::pipe::output()?;
     let mut handle: HPCON = 0;
     // SAFETY: two valid pipe ends and an out pointer. The console takes copies of the ends it
     // is given, so the core's are closed below.
@@ -259,7 +260,7 @@ pub fn open(rows: u16, cols: u16) -> io::Result<Opened> {
     Ok(Opened {
         console: PseudoConsole { handle },
         input: File::from(input_write),
-        output: File::from(output_read),
+        output,
     })
 }
 

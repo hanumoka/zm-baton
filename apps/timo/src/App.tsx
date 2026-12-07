@@ -198,6 +198,9 @@ export function App() {
           });
         }}
         onKeyDown={(event) => {
+          // A key the input method has does nothing here, as before the task that moves the
+          // keyboard here (`keyBeforeTask`; round 26, finding 284).
+          if (composing(event.nativeEvent)) return;
           if (event.key === 'Escape') {
             event.preventDefault();
             view.current?.focus();

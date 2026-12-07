@@ -8,7 +8,10 @@
 //! else, is left as it is (round 24, finding 259; round 25, finding 268: the folder was told
 //! by a number read through its path after Windows made it, so a folder or file put in its
 //! place in between was taken for it). What cannot be removed is left and named on the test's
-//! error output, with no panic while a test is dropped (finding 275).
+//! error output, with no panic while a test is dropped (finding 275), also if that output
+//! cannot be written (round 26, finding 285). The test of this module moves and makes what
+//! stands in for another's the same way: through handles, never by a path, so it writes over
+//! and removes nothing of anyone else's either (finding 280).
 //!
 //! The handle kept on the folder has no right to remove it: a shell started in the folder opens
 //! it without letting others remove it, and Windows would refuse that shell its folder. A
@@ -34,8 +37,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ACCESS_RIGHTS, FILE_DISPOSITION_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, SYNCHRONIZE,
-    SetFileInformationByHandle,
+    FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
+    FileRenameInfo, SYNCHRONIZE, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -56,17 +59,9 @@ fn nt_path(path: &Path) -> Vec<u16> {
     };
     let mut out: Vec<u16> = r"\??\".encode_utf16().collect();
     match start.kind() {
-        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {
-            out.extend(
-                start
-                    .as_os_str()
-                    .encode_wide()
-                    .skip_while(|&c| c == u16::from(b'\\')),
-            );
-            if let Prefix::VerbatimDisk(_) = start.kind() {
-                // `\\?\C:` → `C:`
-                out.drain(4..8);
-            }
+        // `C:` of `C:\…` and of `\\?\C:\…` alike (round 26, finding 286).
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+            out.extend([u16::from(drive), u16::from(b':')]);
         }
         Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
             out.extend("UNC\\".encode_utf16());
@@ -192,6 +187,48 @@ fn remove(held: &impl AsRawHandle) -> io::Result<()> {
     Ok(())
 }
 
+/// Moves what `held` is open on to `to`, opened again through `held`, not by a path. Fails if
+/// something is at `to` already.
+fn rename(held: &impl AsRawHandle, to: &Path) -> io::Result<()> {
+    let opened = nt_open(
+        held.as_raw_handle(),
+        &[],
+        0,
+        DELETE,
+        FILE_OPEN,
+        FILE_OPEN_REPARSE_POINT,
+    )
+    .map_err(error_of)?;
+    let name: Vec<u16> = to.as_os_str().encode_wide().collect();
+    let size = size_of::<FILE_RENAME_INFO>() + name.len() * 2;
+    // Room for the name after the struct, aligned as the struct is.
+    let mut room = vec![0u64; size.div_ceil(8)];
+    let info = room.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: `room` holds the struct and the name after it; zero is a valid struct, and
+    // `ReplaceIfExists` stays false.
+    unsafe {
+        (*info).FileNameLength = u32::try_from(name.len() * 2).unwrap();
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            (&raw mut (*info).FileName).cast::<u16>(),
+            name.len(),
+        );
+    }
+    // SAFETY: a valid handle opened with DELETE, and the information of this class in `room`.
+    let set = unsafe {
+        SetFileInformationByHandle(
+            opened.as_raw_handle(),
+            FileRenameInfo,
+            info.cast(),
+            u32::try_from(size).unwrap(),
+        )
+    };
+    if set == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// A folder of a test's own, new and empty when made, and the files the test made in it, each
 /// with the handle it came with: they are removed when this is dropped (`remove`). Dropped also
 /// when the test fails by a panic; a test binary that ends at once (`std::process::exit`)
@@ -245,6 +282,12 @@ impl Own {
         let (_, file) = self.files.last_mut().unwrap();
         file.write_all(contents).unwrap();
     }
+
+    /// The handle the file `name` came with.
+    fn file(&self, name: &str) -> &File {
+        let path = self.dir.join(name);
+        &self.files.iter().find(|(made, _)| *made == path).unwrap().1
+    }
 }
 
 impl Drop for Own {
@@ -254,7 +297,7 @@ impl Drop for Own {
     fn drop(&mut self) {
         for (path, file) in &self.files {
             if let Err(e) = remove(file) {
-                eprintln!("the test left {}: {e}", path.display());
+                left(path, &e.to_string());
             }
         }
         self.files.clear();
@@ -265,13 +308,19 @@ impl Drop for Own {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(e) => {
-                    eprintln!("the test left {}: {e}", self.dir.display());
+                    left(&self.dir, &e.to_string());
                     return;
                 }
             }
         }
-        eprintln!("the test left {}: still in use", self.dir.display());
+        left(&self.dir, "still in use");
     }
+}
+
+/// Names on the test's error output what it left, if that output can be written: a drop does
+/// not panic for it (round 26, finding 285).
+fn left(path: &Path, why: &str) {
+    let _ = writeln!(io::stderr(), "the test left {}: {why}", path.display());
 }
 
 /// A folder there already, with a file the test did not make, is left as it is, file and all
@@ -293,14 +342,22 @@ fn what_is_not_the_tests_own_is_left_as_it_is() {
     assert_eq!(std::fs::read(theirs.dir.join(MARK)).unwrap(), b"theirs");
 
     // The test's file moved away, and a file of another's in its place: that one stays, and so
-    // does the folder it is in, without a panic.
+    // does the folder it is in, without a panic. What stands in for another's is made new and
+    // moved, written and removed through its handles, never by a path (finding 280).
     let mut ours = Own::new(name);
     ours.make(MARK, b"");
     let dir = ours.dir.clone();
     let file = dir.join(MARK);
     let moved = dir.join("timo-e2e-moved");
-    std::fs::rename(&file, &moved).unwrap();
-    std::fs::write(&file, b"another's").unwrap();
+    rename(ours.file(MARK), &moved).unwrap();
+    let mut another = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(SHARE_ALL)
+        .open(&file)
+        .unwrap();
+    another.write_all(b"another's").unwrap();
+    let folder = ours.folder.try_clone().unwrap();
     drop(ours);
     assert!(!moved.exists(), "the test's own file stays");
     assert_eq!(std::fs::read(&file).unwrap(), b"another's");
@@ -308,18 +365,32 @@ fn what_is_not_the_tests_own_is_left_as_it_is() {
         dir.exists(),
         "a folder with another's file in it was removed"
     );
-    // What stood in for another's goes.
-    std::fs::remove_file(&file).unwrap();
-    std::fs::remove_dir(&dir).unwrap();
+    // What stood in for another's goes, then the folder, through the handles they came with.
+    remove(&another).unwrap();
+    drop(another);
+    remove(&folder).unwrap();
+    drop(folder);
+    assert!(!dir.exists(), "the test's own folder stays");
 
     // The test's folder moved away, and a folder of another's in its place: that one stays.
     let ours = Own::new(name);
     let moved = ours.dir.with_extension("moved");
-    std::fs::rename(&ours.dir, &moved).unwrap();
+    rename(&ours.folder, &moved).unwrap();
     let another = Own::at(&ours.dir).unwrap();
     drop(ours);
     assert!(!moved.exists(), "the test's own folder stays");
     assert!(another.dir.exists(), "a folder of another's was removed");
     drop(another);
     drop(theirs);
+}
+
+/// A path with the long-path prefix names the same drive as one without (round 26, finding
+/// 286); so do the two forms of a UNC path.
+#[test]
+fn both_forms_of_a_path_name_the_same_place() {
+    let nt = |path: &str| String::from_utf16(&nt_path(Path::new(path))).unwrap();
+    assert_eq!(nt(r"C:\Users\timo\x"), r"\??\C:\Users\timo\x");
+    assert_eq!(nt(r"\\?\C:\Users\timo\x"), r"\??\C:\Users\timo\x");
+    assert_eq!(nt(r"\\server\share\x"), r"\??\UNC\server\share\x");
+    assert_eq!(nt(r"\\?\UNC\server\share\x"), r"\??\UNC\server\share\x");
 }

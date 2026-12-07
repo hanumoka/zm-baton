@@ -7,6 +7,7 @@
 compile_error!("Timo's first goal is Windows only (zm-docs DEC-0299); macOS comes second.");
 
 pub mod conpty;
+mod pipe;
 pub mod procs;
 mod replies;
 pub mod restore;

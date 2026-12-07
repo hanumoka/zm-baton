@@ -74,27 +74,50 @@ impl<CB: vt100::Callbacks> Screens<CB> {
         }
     }
 
-    /// Whether a terminal of `rows` rows would lose a line of the normal screen, also while the
-    /// alternate one is up: a line with text below the cursor, at row `rows` or further down.
-    /// Given fewer rows, xterm.js drops the lines below the cursor that no longer fit, and
-    /// Windows' console drops them too, or keeps them and moves the screen up where xterm.js
-    /// does not (measured on Windows 26300; round 25 of the PR #64 review, finding 267). A
-    /// program on the alternate screen draws it again at a new size, so its lines do not count.
-    pub fn would_cut(&self, rows: u16) -> bool {
+    /// The size a terminal asked for `rows` and `cols` can take without losing text: each as
+    /// asked for, or as it is now where fewer would cut text. Given fewer rows or columns,
+    /// Windows' console and xterm.js do not keep the same text, and the console then writes its
+    /// own screen over the window's, so that text cannot be read in any window again (measured
+    /// on Windows 26300):
+    /// - fewer rows cut, on the normal screen, also while the alternate one is up, a line with
+    ///   text below the cursor at row `rows` or further down (round 25 of the PR #64 review,
+    ///   finding 267); on the alternate screen, which keeps no lines above it, a line with text
+    ///   at row `rows` or further down, and the top lines if the cursor is there (round 26,
+    ///   finding 279);
+    /// - fewer columns cut, on either screen, text at column `cols` or further right, and a
+    ///   line that goes on in the next one: the console wraps such lines again, and takes the
+    ///   lines that no longer fit from the top, where xterm.js keeps them (round 26, finding
+    ///   277).
+    ///
+    /// A program that draws its screen again at a new size would do without what is kept back
+    /// here, but a program that ended does not draw again.
+    pub fn fitting(&self, rows: u16, cols: u16) -> (u16, u16) {
         let screen = self.parser.screen();
-        let normal = if screen.alternate_screen() {
-            match &self.normal {
-                Some(normal) => normal,
-                None => return false,
-            }
+        let (now_rows, now_cols) = (screen.size().0.get(), screen.size().1.get());
+        let (normal, alternate) = if screen.alternate_screen() {
+            (self.normal.as_ref(), Some(screen))
         } else {
-            screen
+            (Some(screen), None)
         };
-        let (cursor, _) = normal.cursor_position();
-        let cols = normal.size().1.get();
-        normal.rows(0, cols).zip(0u16..).any(|(text, row)| {
-            row > cursor && row >= rows && text.chars().any(|c| !c.is_whitespace())
-        })
+        let rows = if rows < now_rows
+            && (normal.is_some_and(|normal| cuts_below_cursor(normal, rows))
+                || alternate.is_some_and(|alternate| cuts_rows(alternate, rows)))
+        {
+            now_rows
+        } else {
+            rows
+        };
+        let cols = if cols < now_cols
+            && normal
+                .into_iter()
+                .chain(alternate)
+                .any(|screen| cuts_columns(screen, cols))
+        {
+            now_cols
+        } else {
+            cols
+        };
+        (rows, cols)
     }
 
     /// Bytes that draw the parser's screens on a reset terminal of the same size: the
@@ -116,6 +139,33 @@ impl<CB: vt100::Callbacks> Screens<CB> {
         out.extend_from_slice(screen.input_mode_formatted().as_bytes());
         out
     }
+}
+
+/// Whether `row` of `screen` has text at column `from` or further right; the second half of a
+/// wide character counts, as its first half does not fit before `from`.
+fn has_text(screen: &vt100::Screen, row: u16, from: u16) -> bool {
+    (from..screen.size().1.get()).any(|col| {
+        screen.cell(row, col).is_some_and(|cell| {
+            cell.is_wide_continuation() || cell.contents().chars().any(|c| !c.is_whitespace())
+        })
+    })
+}
+
+/// A line with text below the cursor, at row `rows` or further down.
+fn cuts_below_cursor(screen: &vt100::Screen, rows: u16) -> bool {
+    let (cursor, _) = screen.cursor_position();
+    (rows.max(cursor.saturating_add(1))..screen.size().0.get()).any(|row| has_text(screen, row, 0))
+}
+
+/// A line with text at row `rows` or further down, or the cursor there.
+fn cuts_rows(screen: &vt100::Screen, rows: u16) -> bool {
+    screen.cursor_position().0 >= rows
+        || (rows..screen.size().0.get()).any(|row| has_text(screen, row, 0))
+}
+
+/// Text at column `cols` or further right, or a line that goes on in the next one.
+fn cuts_columns(screen: &vt100::Screen, cols: u16) -> bool {
+    (0..screen.size().0.get()).any(|row| screen.row_wrapped(row) || has_text(screen, row, cols))
 }
 
 /// A reset, the scrollback and the screen with its cursor.

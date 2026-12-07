@@ -126,7 +126,7 @@ fn a_program_the_shell_left_is_held_still_while_its_console_changes_size() {
         let shown = Arc::clone(&shown);
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
-            while let Ok(n @ 1..) = Read::read(&mut output, &mut buf) {
+            while let Ok(n @ 1..) = std::io::Read::read(&mut output, &mut buf) {
                 lock(&shown).extend_from_slice(&buf[..n]);
             }
         });

@@ -188,21 +188,66 @@ export class TerminalView {
       this.composed = composed;
       box.addEventListener('compositionstart', () => composed.start());
       box.addEventListener('compositionend', () => composed.end());
-      const emptying = (event: Event) => {
+      const left = (event: Event) => {
         if (event.target === box) composed.emptying();
+      };
+      // xterm.js pastes only what comes with clipboard data, whether the box or its own element
+      // got it, and then empties the box (round 26, finding 283).
+      const pasted = (event: Event) => {
+        if (!(event as ClipboardEvent).clipboardData) return;
+        if (event.target instanceof Node && this.term.element?.contains(event.target)) {
+          composed.emptying();
+        }
       };
       // A right click puts the output selected in the box, selected: a syllable composed then
       // took the place of that text, and xterm.js, which reads the syllable from the end of what
       // was in the box, sent nothing of it. Before xterm.js's listener, the selection goes to
-      // its end, and the syllable comes after that text (round 25, finding 269).
+      // its end, and the syllable comes after that text (round 25, finding 269); so does a
+      // cursor in the middle of that text (round 26, finding 282).
       const unselect = (event: Event) => {
-        if (event.target !== box || box.selectionStart === box.selectionEnd) return;
-        box.setSelectionRange(box.value.length, box.value.length);
+        const end = box.value.length;
+        if (event.target !== box || (box.selectionStart === end && box.selectionEnd === end)) {
+          return;
+        }
+        box.setSelectionRange(end, end);
+      };
+      // A right click while xterm.js has yet to read a syllable from the box waits until it
+      // read it: xterm.js would put the output selected in the box first, and read that as the
+      // syllable (round 26, finding 281). The browser's menu still opens at once; what it copies
+      // is put in the box when the click comes to xterm.js, before anyone can choose Copy.
+      // xterm.js clears its selection as it sends the syllable: the box then gets what was
+      // selected at the click.
+      const again = new WeakSet<Event>();
+      const rightClick = (event: Event) => {
+        if (again.has(event) || !(event instanceof MouseEvent) || !composed.busy) return;
+        event.stopPropagation();
+        const target = event.target;
+        const chosen = this.term.getSelection();
+        const init: MouseEventInit = {
+          bubbles: true,
+          cancelable: true,
+          button: event.button,
+          buttons: event.buttons,
+          clientX: event.clientX,
+          clientY: event.clientY,
+          screenX: event.screenX,
+          screenY: event.screenY,
+        };
+        composed.afterRead(() => {
+          const later = new MouseEvent('contextmenu', init);
+          again.add(later);
+          target?.dispatchEvent(later);
+          if (chosen.length > 0 && !this.term.hasSelection()) {
+            box.value = chosen;
+            box.select();
+          }
+        });
       };
       const listened: [string, (event: Event) => void][] = [
-        ['blur', emptying],
-        ['paste', emptying],
+        ['blur', left],
+        ['paste', pasted],
         ['compositionstart', unselect],
+        ['contextmenu', rightClick],
       ];
       for (const [type, listener] of listened) host.addEventListener(type, listener, true);
       this.unlisten = () => {

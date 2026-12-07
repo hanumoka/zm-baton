@@ -187,12 +187,16 @@ async fn the_request_to_quit_is_told_whether_the_output_was_read_to_its_end() {
 /// A reader whose thread stops in the middle of a read.
 struct Panics(Option<Vec<u8>>);
 
-impl io::Read for Panics {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+impl Source for Panics {
+    fn wait(&mut self) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    fn take(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
         match self.0.take() {
             Some(bytes) => {
                 buf[..bytes.len()].copy_from_slice(&bytes);
-                Ok(bytes.len())
+                Ok(Some(bytes.len()))
             }
             None => panic!("the reading stopped"),
         }
@@ -794,7 +798,7 @@ async fn a_window_attached_as_the_end_comes_is_waited_for() {
     let terminal = Arc::new(terminal);
     let shared = Arc::clone(&terminal.shared);
     let (late, reader) = mpsc::channel();
-    let output = thread::spawn(move || read_output(&mut Later(reader), &shared, 0));
+    let output = thread::spawn(move || read_output(&mut Later::new(reader), &shared, 0));
     let attached = crate::server::attached();
     let (mut conn, server) = window(&terminal, &attached).await;
     tokio::task::spawn_blocking(move || is_attached.recv_timeout(STEP))
@@ -839,7 +843,7 @@ async fn both_windows_get_the_output_written_after_the_end() {
     let terminal = Arc::new(terminal);
     let shared = Arc::clone(&terminal.shared);
     let (late, reader) = mpsc::channel();
-    let output = thread::spawn(move || read_output(&mut Later(reader), &shared, 0));
+    let output = thread::spawn(move || read_output(&mut Later::new(reader), &shared, 0));
     let attached = crate::server::attached();
     let (mut fast, fast_server) = window(&terminal, &attached).await;
     let (mut slow, slow_server) = window(&terminal, &attached).await;

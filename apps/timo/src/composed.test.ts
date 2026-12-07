@@ -116,6 +116,39 @@ describe('a syllable the input method gave up (round 24, findings 260 and 261)',
     expect(shell).toEqual(['한', '한', '글', '추가']);
   });
 
+  it('holds a right click back until xterm.js read the syllable (round 26, finding 281)', () => {
+    const { box, shell, composed, xtermSends } = setUp();
+    /** As xterm.js does with a right click: puts the output selected in the box. */
+    const rightClick = () => {
+      box.value = 'ABCD';
+    };
+    /** The input method gives the syllable up: xterm.js's listener asks for its task first. */
+    const end = () => {
+      setTimeout(() => xtermSends(0), 0);
+      composed.end();
+    };
+    // A click while the syllable is composed.
+    composed.start();
+    box.value = '한';
+    expect(composed.afterRead(rightClick)).toBe(true);
+    end();
+    vi.runAllTimers();
+    expect(shell).toEqual(['한']);
+    expect(box.value).toBe('ABCD');
+    // A click after it was given up, before xterm.js read it.
+    box.value = '';
+    composed.start();
+    box.value = '글';
+    end();
+    expect(composed.afterRead(rightClick)).toBe(true);
+    vi.runAllTimers();
+    expect(shell).toEqual(['한', '글']);
+    // With nothing to read, a click goes at once.
+    const clicked = vi.fn();
+    expect(composed.afterRead(clicked)).toBe(false);
+    expect(clicked).toHaveBeenCalledOnce();
+  });
+
   it('sends nothing while nothing was given up', () => {
     const { box, shell, composed, blur } = setUp();
     box.value = 'abc';

@@ -6,11 +6,12 @@
 //!
 //! Three threads serve each shell (`session`):
 //! - input: writes keyboard bytes to the console, so a full pipe never blocks the core;
-//! - output (`read_output`): reads the console, rewrites C1 controls (`stream::SevenBit`),
-//!   passes the bytes to the clients and the record at once, and lets the screen parser read
-//!   what is finished. When the console has no more output, what `SevenBit` still holds goes
-//!   on as it is. A read that was interrupted is tried again; one that fails otherwise ends
-//!   the reading, and the clients are told that output from there on is not shown;
+//! - output (`read_output`): waits until the console wrote something, then takes it under the
+//!   lock (`Source`), rewrites C1 controls (`stream::SevenBit`), passes the bytes to the
+//!   clients and the record at once, and lets the screen parser read what is finished. When
+//!   the console has no more output, what `SevenBit` still holds goes on as it is. A read that
+//!   was interrupted is tried again; one that fails otherwise ends the reading, and the clients
+//!   are told that output from there on is not shown;
 //! - wait (`shell_ended`): waits for the shell to end. Once Windows has said so, the terminal
 //!   stays as it is for the programs the shell left on its console, which still get keys; a
 //!   size asked for from then on waits for the next shell (`Terminal::resize`). Windows closes the console once no program is attached to it (`conpty`), and
@@ -42,7 +43,7 @@
 //! the terminal writes to the clients and the record until the console's output ends, which
 //! the end waits for, so they get the last of it.
 
-use std::io::{self, Read};
+use std::io;
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -51,6 +52,7 @@ use timo_ipc::Programs;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::conpty::Command;
+use crate::pipe::Output;
 use crate::procs::{self, Found, Job};
 use crate::replies::Replies;
 use crate::restore::{Record, Screens};
@@ -294,25 +296,64 @@ fn new_screens(rows: u16, cols: u16) -> Screens<Replies> {
     ))
 }
 
-/// The output thread: reads the console until it has no more output, and passes what it
-/// reads on; then sends on what `SevenBit` held. A read that was interrupted is tried again.
-/// A read that fails otherwise ends the reading, and the clients are told that output from
-/// there on is not shown. (A console that closed reads as a broken pipe, which Rust's `File`
-/// gives as no more output.) Returns true if the console had no more output, false if reading
-/// it failed.
-fn read_output(reader: &mut dyn Read, shared: &Mutex<Inner>, generation: u64) -> bool {
+/// Where the output thread reads the console's output: for a console, the pipe it writes to
+/// (`pipe::Output`). Output leaves it only under the terminal's lock (`take`), so no output is
+/// out of it and not yet on the screen while the lock is free: a size is judged on all the
+/// console wrote (round 26 of the PR #64 review, finding 278; `Terminal::resize`).
+pub(super) trait Source {
+    /// Waits until there is output to take, and takes none. False once there is none left and
+    /// no more comes.
+    fn wait(&mut self) -> io::Result<bool>;
+    /// Takes what there is now, up to `buf`'s length, without waiting for more: `Some(0)` if
+    /// there is nothing now, `None` once there is nothing left and no more comes.
+    fn take(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>>;
+}
+
+impl Source for Arc<Output> {
+    fn wait(&mut self) -> io::Result<bool> {
+        Output::wait(self)
+    }
+
+    fn take(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        Output::take(self, buf)
+    }
+}
+
+/// Reads taken onto the screen at most, before a size is judged (`catch_up`): the programs are
+/// held still then, and the console writes only what they wrote before.
+const CATCH_UP_READS: usize = 256;
+
+/// How long fewer rows or columns wait, once the programs are held still, for the console to
+/// write to its pipe what they wrote before: it wrote each of 100 lines within 3.1 ms, half of
+/// them within 0.14 ms (measured on Windows 26300).
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// The output thread: waits until the console wrote something, takes it under the lock and
+/// passes it on, until the console has no more output; then sends on what `SevenBit` held. A
+/// read that was interrupted is tried again. A read that fails otherwise ends the reading, and
+/// the clients are told that output from there on is not shown. Returns true if the console
+/// had no more output, false if reading it failed.
+fn read_output(source: &mut dyn Source, shared: &Mutex<Inner>, generation: u64) -> bool {
     let mut buf = vec![0u8; 64 * 1024];
     let failed = loop {
-        let n = match reader.read(&mut buf) {
-            Ok(0) => break None,
-            Ok(n) => n,
+        match source.wait() {
+            Ok(true) => {}
+            Ok(false) => break None,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => break Some(e),
-        };
+        }
         let mut inner = lock(shared);
-        if inner.generation == generation {
-            let replies = inner.output(&buf[..n]);
-            inner.reply(replies);
+        match source.take(&mut buf) {
+            Ok(Some(0)) => {}
+            Ok(Some(n)) => {
+                if inner.generation == generation {
+                    let replies = inner.output(&buf[..n]);
+                    inner.reply(replies);
+                }
+            }
+            Ok(None) => break None,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => break Some(e),
         }
     };
     let ended = failed.is_none();
@@ -329,6 +370,31 @@ fn read_output(reader: &mut dyn Read, shared: &Mutex<Inner>, generation: u64) ->
         ));
     }
     ended
+}
+
+/// Takes onto the screen what the console wrote and the output thread did not take yet, so a
+/// size is judged on all of it (round 26 of the PR #64 review, finding 278). The output thread
+/// takes output only under the terminal's lock too (`read_output`): once this returns, the
+/// screen has all the console wrote. An error stops it; the output thread meets that too, and
+/// tells it.
+fn catch_up(inner: &mut Inner) {
+    let Some(output) = inner
+        .session
+        .as_ref()
+        .and_then(|session| session.output.clone())
+    else {
+        return;
+    };
+    let mut buf = vec![0u8; 64 * 1024];
+    for _ in 0..CATCH_UP_READS {
+        match Output::take(&output, &mut buf) {
+            Ok(Some(n)) if n > 0 => {
+                let replies = inner.output(&buf[..n]);
+                inner.reply(replies);
+            }
+            _ => return,
+        }
+    }
 }
 
 /// The wait thread, once the wait for the shell returned (see the module comment).
@@ -471,15 +537,19 @@ impl Terminal {
     /// 266): the size is handed over all the same. The console applies it on a thread of its
     /// own; where a program can still read the old size is in the hardening backlog (H-153).
     ///
-    /// Fewer rows than a line with text below the cursor needs are not handed over
-    /// (`Screens::would_cut`), whether the shell runs or not: the console and xterm.js would
-    /// both take that line away, and not the same way. Another process could still end the
-    /// shell between the question whether it ended and the change, and the line a program it
-    /// left wrote at the old size was gone from every window (round 25 of the PR #64 review,
-    /// finding 267). The columns asked for are handed over all the same, at the rows the
-    /// terminal has. The terminal then stays taller than the window, which scrolls, until the
-    /// rows asked for last no longer cut a line: they are handed over at the next size asked
-    /// for, or at the next keys a window sends (`input`).
+    /// Fewer rows or columns than the text on the screen needs are not handed over
+    /// (`Screens::fitting`), whether the shell runs or not: the console and xterm.js would both
+    /// take text away, and not the same text. Another process could still end the shell
+    /// between the question whether it ended and the change, and the line a program it left
+    /// wrote at the old size was gone from every window (round 25 of the PR #64 review,
+    /// finding 267); fewer columns took the top line away with no program ended (round 26,
+    /// finding 277), and fewer rows the alternate screen's lines (finding 279). What does not
+    /// cut text is handed over all the same: the rows, or the columns. The terminal then stays
+    /// taller or wider than the window, which scrolls, until what was asked for last no longer
+    /// cuts text: it is handed over at the next size asked for, or at the next keys a window
+    /// sends (`input`). It is judged on all the console wrote until the programs were held
+    /// still: output is taken from the console's pipe only under the terminal's lock
+    /// (`Source`), and what is still in the pipe is taken first (finding 278).
     ///
     /// The size asked for last is kept for the next shell whatever happens here: a console
     /// that is closing refuses it, and the next shell started at the old size (round 21,
@@ -493,26 +563,39 @@ impl Terminal {
         self.hand_over(&mut inner)
     }
 
-    /// Hands the size asked for last (`wanted`) to the console, as `resize` says: rows that
-    /// would cut a line are kept back.
+    /// Hands the size asked for last (`wanted`) to the console, as `resize` says: rows or
+    /// columns that would cut text are kept back. Judged first on all the console wrote by now
+    /// (`catch_up`), so keys stop nothing while what was asked for would cut text; then again
+    /// on all it wrote until the programs were held still, and, for fewer rows or columns, a
+    /// moment after (`SETTLE`).
     fn hand_over(&self, inner: &mut Inner) -> io::Result<()> {
         let Some((rows, cols)) = inner.wanted else {
             return Ok(());
         };
-        let session = match &inner.session {
-            Some(session) if !inner.left => session,
+        let process = match &inner.session {
+            Some(session) if !inner.left => Arc::clone(&session.process),
             _ => return Ok(()),
         };
-        let rows = if rows < inner.rows && inner.screens.would_cut(rows) {
-            inner.rows
-        } else {
-            rows
-        };
-        if (rows, cols) == (inner.rows, inner.cols) {
+        catch_up(inner);
+        let fits = inner.screens.fitting(rows, cols);
+        if fits == (inner.rows, inner.cols) {
             return Ok(());
         }
-        let mut still = session.process.hold_still(&self.job);
-        let resized = (!still.ended).then(|| session.pty.resize(rows, cols));
+        let mut still = process.hold_still(&self.job);
+        // Only fewer rows or columns can cut text.
+        if fits.0 < inner.rows || fits.1 < inner.cols {
+            std::thread::sleep(SETTLE);
+        }
+        catch_up(inner);
+        let (rows, cols) = inner.screens.fitting(rows, cols);
+        let resized = if (rows, cols) != (inner.rows, inner.cols) && !still.ended {
+            inner
+                .session
+                .as_ref()
+                .map(|session| session.pty.resize(rows, cols))
+        } else {
+            None
+        };
         let mut problems = std::mem::take(&mut still.refused);
         problems.extend(still.go_on());
         drop(still);
@@ -534,9 +617,9 @@ impl Terminal {
     }
 
     /// Keys for the shell, or for what it left. Once Timo took the end, they are dropped.
-    /// Rows asked for and kept back because they would cut a line are handed over first, if
-    /// they no longer do (`resize`; round 25 of the PR #64 review, finding 267); so is a size
-    /// the console refused.
+    /// Rows or columns asked for and kept back because they would cut text are handed over
+    /// first, if they no longer do (`resize`; round 25 of the PR #64 review, finding 267;
+    /// round 26, finding 277); so is a size the console refused.
     pub fn input(&self, bytes: &[u8]) {
         let mut inner = lock(&self.shared);
         if inner.quit.is_some() {

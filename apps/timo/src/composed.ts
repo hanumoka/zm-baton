@@ -9,9 +9,14 @@
  * after it (round 25, finding 270). Told that xterm.js is about to empty the box (`emptying`),
  * this sends what xterm.js did not send yet; xterm.js then finds the box empty and sends nothing.
  *
+ * xterm.js's right click puts the output selected in the box, to copy it from the menu: while
+ * xterm.js still has a syllable to read from the box, it read that output as the syllable and
+ * sent it to the shell (round 26, finding 281). The page holds the click back until xterm.js
+ * read the box (`afterRead`).
+ *
  * The page calls `start` and `end` from listeners on the box added after xterm.js's own,
- * `sent` with all that xterm.js sends, and `emptying` from listeners that come before
- * xterm.js's own (`TerminalView`).
+ * `sent` with all that xterm.js sends, and `emptying` and `afterRead` from listeners that come
+ * before xterm.js's own (`TerminalView`).
  */
 export class Composed {
   /** Where the text xterm.js has yet to send begins in the box; null while there is none. */
@@ -20,6 +25,12 @@ export class Composed {
   private began = 0;
   /** How many syllables were given up: a task of xterm.js's is for the last one. */
   private given = 0;
+  /** Whether the input method is composing a syllable now. */
+  private composing = false;
+  /** xterm.js's tasks that have yet to read the box, one for each syllable given up. */
+  private tasks = 0;
+  /** What waits until xterm.js read the box (`afterRead`). */
+  private waiting: (() => void)[] = [];
 
   constructor(
     private readonly box: { readonly value: string },
@@ -28,6 +39,7 @@ export class Composed {
 
   /** The input method begins a syllable (`compositionstart`). */
   start(): void {
+    this.composing = true;
     this.began = this.box.value.length;
   }
 
@@ -37,12 +49,40 @@ export class Composed {
    * unsent, from where that one began.
    */
   end(): void {
+    this.composing = false;
     this.from ??= this.began;
     const given = ++this.given;
+    this.tasks += 1;
     // After xterm.js's task, asked for first: by then it sent the text, or found none.
     setTimeout(() => {
+      this.tasks -= 1;
       if (this.given === given) this.from = null;
+      this.goOn();
     }, 0);
+  }
+
+  /** Whether xterm.js may still read a syllable from the box: one is composed, or one was given
+   *  up and xterm.js's task has yet to read it. */
+  get busy(): boolean {
+    return this.composing || this.tasks > 0;
+  }
+
+  /** Calls `then` once xterm.js read every syllable given up from the box, and none is composed:
+   *  now if that is so already. True if it waits. */
+  afterRead(then: () => void): boolean {
+    if (!this.busy) {
+      then();
+      return false;
+    }
+    this.waiting.push(then);
+    return true;
+  }
+
+  private goOn(): void {
+    if (this.busy) return;
+    const waiting = this.waiting;
+    this.waiting = [];
+    for (const then of waiting) then();
   }
 
   /** xterm.js sent `data`: what it sent of the box's text is not sent again. */

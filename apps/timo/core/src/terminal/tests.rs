@@ -15,6 +15,7 @@ use super::*;
 use crate::restore::Step;
 
 mod end;
+mod fit;
 mod still;
 
 /// Reads what the test gives it, one answer per read; then no more output.
@@ -26,31 +27,47 @@ impl Reads {
     }
 }
 
-impl Read for Reads {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+impl Source for Reads {
+    fn wait(&mut self) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    fn take(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
         match self.0.pop_front() {
-            None => Ok(0),
+            None => Ok(None),
+            Some(Ok(bytes)) if bytes.is_empty() => Ok(None),
             Some(Ok(bytes)) => {
                 buf[..bytes.len()].copy_from_slice(&bytes);
-                Ok(bytes.len())
+                Ok(Some(bytes.len()))
             }
             Some(Err(e)) => Err(e),
         }
     }
 }
 
-/// Reads what a sender sends, when it sends it; no more output once the sender is gone.
-struct Later(mpsc::Receiver<Vec<u8>>);
+/// Reads what a sender sends, when it sends it; no more output once the sender is gone. Waits
+/// for it outside the terminal's lock, as a console's pipe does.
+struct Later(mpsc::Receiver<Vec<u8>>, Option<Vec<u8>>);
 
-impl Read for Later {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self.0.recv() {
-            Ok(bytes) => {
-                buf[..bytes.len()].copy_from_slice(&bytes);
-                Ok(bytes.len())
-            }
-            Err(_) => Ok(0),
+impl Later {
+    fn new(sent: mpsc::Receiver<Vec<u8>>) -> Self {
+        Self(sent, None)
+    }
+}
+
+impl Source for Later {
+    fn wait(&mut self) -> io::Result<bool> {
+        if self.1.is_none() {
+            self.1 = self.0.recv().ok().filter(|bytes| !bytes.is_empty());
         }
+        Ok(self.1.is_some())
+    }
+
+    fn take(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        Ok(self.1.take().map(|bytes| {
+            buf[..bytes.len()].copy_from_slice(&bytes);
+            bytes.len()
+        }))
     }
 }
 
@@ -90,6 +107,7 @@ fn session_with(seen: &PtySeen, drained: Arc<Drained>) -> (Session, mpsc::Receiv
         input,
         process: Process::none(),
         drained,
+        output: None,
     };
     (session, keys)
 }
@@ -250,7 +268,7 @@ fn output_thread(
     let (late, reader) = mpsc::channel();
     let (shared, drained) = (Arc::clone(shared), Arc::clone(drained));
     let output = thread::spawn(move || {
-        if read_output(&mut Later(reader), &shared, 0) {
+        if read_output(&mut Later::new(reader), &shared, 0) {
             drained.set();
         } else {
             drained.set_failed();
@@ -654,7 +672,7 @@ fn what_the_terminal_writes_while_it_is_ended_reaches_every_window_and_the_recor
     let (late, reader) = mpsc::channel();
     let output = {
         let shared = Arc::clone(&shared);
-        thread::spawn(move || read_output(&mut Later(reader), &shared, 0))
+        thread::spawn(move || read_output(&mut Later::new(reader), &shared, 0))
     };
     late.send(b"before\r\n".to_vec()).unwrap();
     assert!(eventually(
