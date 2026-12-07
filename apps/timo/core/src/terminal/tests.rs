@@ -363,6 +363,35 @@ fn what_the_shell_left_keeps_the_terminal_and_its_keys_and_a_size_waits() {
     assert_eq!(inner.wanted, Some((30, 100)), "the next shell starts at it");
 }
 
+/// Windows says the shell ended, and the wait thread has not said so yet: a size asked for then
+/// waits for the next shell too. It reached the console, which drew the screen again smaller,
+/// and the last line a program the shell left wrote was gone from a larger window that
+/// attached later (round 22 of the PR #64 review, finding 240). A real process that ended.
+#[test]
+fn a_size_asked_for_once_windows_said_the_shell_ended_waits_before_the_core_knows() {
+    use std::os::windows::io::AsRawHandle;
+
+    let mut ended = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "exit 0"])
+        .spawn()
+        .unwrap();
+    ended.wait().unwrap();
+    let hold = crate::procs::Hold::of(ended.as_raw_handle()).unwrap();
+    let (terminal, _keys, seen) = terminal();
+    lock(&terminal.shared).session.as_mut().unwrap().process =
+        Arc::new(Process { hold: Some(hold) });
+    let mut live = terminal.attach().unwrap().events;
+    terminal.resize(10, 59).unwrap();
+    assert!(lock(&seen.sizes).is_empty(), "the console keeps its size");
+    assert!(events(&mut live).is_empty(), "no size is sent");
+    let inner = lock(&terminal.shared);
+    assert_eq!(
+        (inner.rows, inner.cols, inner.wanted, inner.left),
+        (24, 80, Some((10, 59)), false)
+    );
+    assert!(inner.record.steps.is_empty(), "no size is recorded");
+}
+
 #[test]
 fn an_output_that_cannot_be_read_keeps_the_console_and_this_is_told() {
     let drained = Arc::new(Drained::default());

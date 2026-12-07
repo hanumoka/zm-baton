@@ -451,7 +451,11 @@ impl Terminal {
     /// the last lines of that screen from every window, also from one that attached later
     /// (round 20 of the PR #64 review, finding 224). Also while a program the shell left holds
     /// the console (`left`): that program keeps the size too, so it and the windows still see
-    /// one size, and no program redraws what the shell wrote (round 21, finding 232).
+    /// one size, and no program redraws what the shell wrote (round 21, finding 232). Also once
+    /// Windows said the shell ended and the wait thread did not say so yet (`left` comes after
+    /// its wait returned): in that gap the size reached the console (round 22, finding 240).
+    /// That is asked of Windows under the terminal's lock, before the size changes: a shell
+    /// that ends between the two ends after the size changed, as one that ends just after.
     ///
     /// The size asked for last is kept for the next shell whatever happens here: a console
     /// that is closing refuses it, and the next shell started at the old size (round 21,
@@ -464,7 +468,7 @@ impl Terminal {
         let (rows, cols) = (rows.max(1), cols.max(1));
         inner.wanted = Some((rows, cols));
         let session = match &inner.session {
-            Some(session) if !inner.left => session,
+            Some(session) if !inner.left && !session.process.has_ended() => session,
             _ => return Ok(()),
         };
         if (rows, cols) == (inner.rows, inner.cols) {

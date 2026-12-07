@@ -671,11 +671,18 @@ type Window = tokio_util::codec::Framed<tokio::io::DuplexStream, timo_ipc::Frame
 const STEP: Duration = Duration::from_secs(10);
 
 /// Waits for `future` within `STEP`: a change that stops it fails here, not by hanging the run
-/// (round 21 of the PR #64 review, finding 238).
+/// (round 21 of the PR #64 review, finding 238). Past `STEP` it ends the test run too: a task
+/// left on a thread of its own (`spawn_blocking`) cannot be stopped, and the test's runtime
+/// waits for it when it is dropped, so a failure only told ended the run when that task ended,
+/// if ever (round 22, finding 246). Told on the run's own error output: what a test prints is
+/// shown only once the test ended.
 async fn in_time<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(STEP, future)
-        .await
-        .unwrap_or_else(|_| panic!("{what} did not finish within {STEP:?}"))
+    if let Ok(value) = tokio::time::timeout(STEP, future).await {
+        return value;
+    }
+    let told = format!("{what} did not finish within {STEP:?}: the test run ends here\n");
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), told.as_bytes());
+    std::process::exit(101)
 }
 
 /// A window connected to `terminal` through the server, which said hello and asked to attach.

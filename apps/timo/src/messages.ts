@@ -11,6 +11,7 @@ export type CoreEvent =
   | { type: 'live' }
   | { type: 'shell_exited'; code: number | null }
   | { type: 'shell_started' }
+  | { type: 'restart_failed'; message: string }
   | { type: 'disconnected' }
   | { type: 'core_error'; message: string }
   | { type: 'refused'; message: string }

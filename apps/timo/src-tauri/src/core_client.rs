@@ -824,7 +824,7 @@ mod tests {
     /// holds the console (round 21, finding 232).
     #[tokio::test]
     async fn a_core_of_another_version_is_refused_and_asked_nothing() {
-        for protocol in [5, 6, 7, 8, 9, 10, PROTOCOL_VERSION + 1] {
+        for protocol in [5, 6, 7, 8, 9, 10, 11, PROTOCOL_VERSION + 1] {
             refused_and_asked_nothing(protocol).await;
         }
     }

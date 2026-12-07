@@ -37,16 +37,27 @@ const event = (event: object) => message(1, encoder.encode(JSON.stringify(event)
 
 async function attached(term: Terminal) {
   const problems: (string | null)[] = [];
+  const retrying: boolean[] = [];
   let shown: readonly string[] = [];
   const view = new TerminalView(
     null,
-    { onProblem: (problem) => problems.push(problem), onNotices: (notices) => (shown = notices) },
+    {
+      onProblem: (problem) => problems.push(problem),
+      onRetrying: (now) => retrying.push(now),
+      onNotices: (notices) => (shown = notices),
+    },
     term,
   );
   const before = tauri.channels.length;
   await view.attach();
   const channel = tauri.channels[before];
-  return { view, problems, notices: () => shown, send: (data: ArrayBuffer) => channel.onmessage(data) };
+  return {
+    view,
+    problems,
+    retrying,
+    notices: () => shown,
+    send: (data: ArrayBuffer) => channel.onmessage(data),
+  };
 }
 
 function lines(term: Terminal): string[] {
@@ -254,11 +265,11 @@ describe("Timo's notices", () => {
 
   it('start again with the screen: a new shell, a new record', async () => {
     const term = new Terminal({ cols: 20, rows: 5, allowProposedApi: true });
-    const { notices, send } = await attached(term);
+    const { view, notices, send } = await attached(term);
     send(event({ type: 'attached', cols: 20, rows: 5 }));
     send(event({ type: 'shell_exited', code: null }));
     send(event({ type: 'live' }));
-    await until(() => notices().length > 0);
+    await until(() => inside(view).live && notices().length > 0);
     expect(notices()).toEqual(['셸이 끝났습니다. Enter를 누르면 새 셸을 엽니다.']);
     send(output('\x1bc'));
     send(event({ type: 'shell_started' }));
@@ -373,13 +384,86 @@ describe('a retry that fails', () => {
 
     // A new record replaces the screen: its own end says only its own.
     await view.attach();
+    const from = problems.length;
     channel = tauri.channels.at(-1)!;
     channel.onmessage(event({ type: 'attached', cols: 40, rows: 6 }));
     channel.onmessage(event({ type: 'live' }));
     channel.onmessage(event({ type: 'disconnected' }));
-    await until(() => problems.at(-1) !== null);
+    await until(() => problems.slice(from).includes(null) && problems.at(-1) !== null);
     expect(problems.at(-1)).not.toContain('모두 받았습니다.');
     expect(problems.at(-1)).not.toContain('그리지 못했습니다');
+  });
+});
+
+describe('a retry that runs', () => {
+  it('keeps the warning, says it runs, and takes the warning away with a new record (round 22, finding 242)', async () => {
+    const term = new Terminal({ cols: 40, rows: 6, allowProposedApi: true });
+    const { view, problems, retrying, send } = await attached(term);
+    send(event({ type: 'attached', cols: 40, rows: 6 }));
+    send(event({ type: 'live' }));
+    send(event({ type: 'ended', message: '모두 받았습니다.' }));
+    send(event({ type: 'disconnected' }));
+    await until(() => problems.some((problem) => problem !== null));
+    const warning = problems.at(-1);
+
+    // The core took the request to attach, and has sent nothing yet.
+    await view.attach();
+    expect(problems.at(-1)).toBe(warning);
+    expect(retrying.at(-1)).toBe(true);
+
+    tauri.channels.at(-1)!.onmessage(event({ type: 'attached', cols: 40, rows: 6 }));
+    expect(problems.at(-1)).toBeNull();
+    expect(retrying.at(-1)).toBe(false);
+  });
+});
+
+describe('the keys a notice names', () => {
+  it('are named once they work: a record read again says Enter from its live on (round 22, finding 243)', async () => {
+    const term = new Terminal({ cols: 20, rows: 5, allowProposedApi: true });
+    const { view, notices, send } = await attached(term);
+    send(event({ type: 'attached', cols: 20, rows: 5 }));
+    send(event({ type: 'shell_exited', code: 0 }));
+    await until(() => notices().length > 0);
+    expect(notices()).toEqual(['셸이 끝났습니다 (종료 코드 0).']);
+    const restarts = sent('restart_shell');
+    term.input('\r');
+    expect(sent('restart_shell')).toBe(restarts);
+
+    send(event({ type: 'live' }));
+    await until(() => inside(view).live);
+    expect(notices()).toEqual(['셸이 끝났습니다 (종료 코드 0). Enter를 누르면 새 셸을 엽니다.']);
+    term.input('\r');
+    expect(sent('restart_shell')).toBe(restarts + 1);
+    // Enter does nothing while the new shell starts, and the notice no longer says it does.
+    expect(notices()).toEqual(['셸이 끝났습니다 (종료 코드 0).']);
+  });
+});
+
+describe('a restart', () => {
+  it('fails only on its own answer, not on the error of a size asked for before (round 22, finding 245)', async () => {
+    const term = new Terminal({ cols: 20, rows: 5, allowProposedApi: true });
+    const { view, notices, send } = await attached(term);
+    send(event({ type: 'attached', cols: 20, rows: 5 }));
+    send(event({ type: 'live' }));
+    send(event({ type: 'shell_exited', code: 0 }));
+    await until(() => inside(view).live && notices().length > 0);
+    const restarts = sent('restart_shell');
+
+    // The error came before Enter, and is said once the output before it was read.
+    send(event({ type: 'core_error', message: 'cannot resize the terminal: no' }));
+    term.input('\r');
+    expect(sent('restart_shell')).toBe(restarts + 1);
+    await until(() => notices().length === 2);
+    expect(notices()[1]).toBe('티모 코어: cannot resize the terminal: no');
+    // Still starting: Enter does nothing.
+    term.input('\r');
+    expect(sent('restart_shell')).toBe(restarts + 1);
+
+    send(event({ type: 'restart_failed', message: 'no shell' }));
+    await until(() => notices().length === 3);
+    expect(notices()[2]).toBe('새 셸을 열지 못했습니다: no shell. Enter를 누르면 다시 시도합니다.');
+    term.input('\r');
+    expect(sent('restart_shell')).toBe(restarts + 2);
   });
 });
 

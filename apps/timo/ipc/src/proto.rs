@@ -79,7 +79,12 @@ use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 /// the screen again smaller, and every window lost the last lines; and a size the closing
 /// console refused was forgotten, so the next shell started at the old size (round 21,
 /// findings 232 and 233).
-pub const PROTOCOL_VERSION: u32 = 11;
+///
+/// 12: the core answers a `Restart` that failed with `RestartFailed`, no longer with `Error`.
+/// A window took the `Error` of a size it asked for before for the answer to its `Restart`:
+/// it said the new shell could not be started, while the restart went on (round 22,
+/// finding 245).
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// The message of the `Error` a core answers `Attach` with once it accepted a request to end
 /// its terminal: the window would only see the terminal end, so it is told why instead and
@@ -145,10 +150,14 @@ pub enum Control {
     /// client with `Resized` if the size changes.
     Resize { cols: u16, rows: u16 },
     /// Client to core: start a new shell after the last one ended. The core answers
-    /// `ShellStarted`, or `Error` if no shell could be started.
+    /// `ShellStarted`, or `RestartFailed` if no shell could be started.
     Restart,
     /// Core to client: a new shell runs; output from it follows.
     ShellStarted,
+    /// Core to client, answer to its `Restart`: no shell could be started, and why. Only that
+    /// request is answered so, and the client tells it from the `Error` of a request it sent
+    /// before (round 22 of the PR #64 review, finding 245).
+    RestartFailed { message: String },
     /// Core to client: the OS said the shell ended, and the terminal has no more output: every
     /// byte of it has been sent before this. `code` is None if the OS did not give an exit
     /// code. Sent at its place among the output, live and within the record, so a window that
@@ -290,6 +299,9 @@ mod tests {
                 output_read_to_end: false,
             }),
             Frame::Control(Control::ShellStarted),
+            Frame::Control(Control::RestartFailed {
+                message: "no shell".into(),
+            }),
             Frame::Control(Control::Attach {}),
             Frame::Control(Control::Attached { cols: 80, rows: 24 }),
             Frame::Control(Control::Resized {

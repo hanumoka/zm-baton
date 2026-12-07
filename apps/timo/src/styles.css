@@ -66,6 +66,12 @@ body,
   padding: 6px 12px;
 }
 
+/* Reached with Ctrl+Shift+N; Escape goes back to the terminal (src/keys.ts). */
+.said:focus-visible {
+  outline: 2px solid #7aa2f7;
+  outline-offset: -2px;
+}
+
 /* Shown while earlier notices are read and a newer one came above them. */
 .newest {
   flex: none;
@@ -95,6 +101,12 @@ body,
   flex: 1 1 auto;
   margin: 0;
   white-space: pre-wrap;
+}
+
+/* In the button's place while a retry runs. */
+.problem .retrying {
+  flex: none;
+  color: #b8bcc4;
 }
 
 .problem button {

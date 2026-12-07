@@ -67,6 +67,15 @@ impl Process {
         self.hold.as_ref()?.console()
     }
 
+    /// Whether Windows says the shell ended, also before the wait thread dealt with it: that
+    /// thread takes the terminal's lock only after its wait returned. False if Windows cannot
+    /// say, and for a session with no process (tests).
+    pub(super) fn has_ended(&self) -> bool {
+        self.hold
+            .as_ref()
+            .is_some_and(|hold| matches!(hold.wait_for(Duration::ZERO), Ok(true)))
+    }
+
     /// The shell's pid, its own while the core holds it.
     pub(super) fn pid(&self) -> Option<u32> {
         self.hold.as_ref().map(procs::Hold::pid)

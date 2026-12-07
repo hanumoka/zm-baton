@@ -139,6 +139,10 @@ pub enum TermEvent {
         code: Option<u32>,
     },
     ShellStarted,
+    /// The core's answer to this window's `Restart`: no shell could be started.
+    RestartFailed {
+        message: String,
+    },
     Disconnected,
     CoreError {
         message: String,
@@ -214,6 +218,7 @@ fn event_for(control: Control) -> Option<TermEvent> {
         Control::Live => TermEvent::Live,
         Control::ShellExited { code } => TermEvent::ShellExited { code },
         Control::ShellStarted => TermEvent::ShellStarted,
+        Control::RestartFailed { message } => TermEvent::RestartFailed { message },
         Control::Error { message } if message == ATTACH_WHILE_ENDING => TermEvent::Refused {
             message: ending_text(),
         },
@@ -466,5 +471,16 @@ mod tests {
             event_for(other),
             Some(TermEvent::CoreError { message }) if message == "cannot resize"
         ));
+    }
+
+    /// The answer to a restart that failed reaches the page as an event of its own, apart from
+    /// the `Error` of another request (round 22 of the PR #64 review, finding 245).
+    #[test]
+    fn a_restart_that_failed_is_told_apart_from_another_error() {
+        let failed = Control::RestartFailed {
+            message: "no shell".into(),
+        };
+        let json = serde_json::to_string(&event_for(failed).unwrap()).unwrap();
+        assert_eq!(json, r#"{"type":"restart_failed","message":"no shell"}"#);
     }
 }

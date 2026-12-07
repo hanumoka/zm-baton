@@ -18,14 +18,20 @@ import { endRecord, resizeAt, startRecord, whenRead } from './replay';
 interface Hooks {
   /** Shows a problem with a retry button, or hides it with null. */
   onProblem(message: string | null): void;
+  /** A retry runs while the problem is shown: it stays, with that said instead of the button,
+   *  until the retry shows a new record or fails (round 22 of the PR #64 review, finding 242). */
+  onRetrying(retrying: boolean): void;
   /** Shows Timo's notices of the screen shown, oldest first; none hides them. */
   onNotices(notices: readonly string[]): void;
+  /** A key the window takes before the terminal: true if it took it, and xterm.js then sends
+   *  nothing for it (round 22 of the PR #64 review, finding 244). */
+  onKey?(event: KeyboardEvent): boolean;
 }
 
-/** A notice of Timo's own; kept as an object, to take that one from the list. */
-/** A notice. `plain` is what it says once keys no longer reach the core: no key does what it
- *  said then (round 21 of the PR #64 review, finding 237). */
-type Notice = { text: string; plain?: string };
+/** A notice of Timo's own; kept as an object, to take that one from the list. `key` says what a
+ *  key does, shown only while that key does it: the record was read, the connection is open
+ *  and the shell ended (round 21 of the PR #64 review, finding 237; round 22, finding 243). */
+type Notice = { plain: string; key?: string };
 
 /** Same as the core's scrollback (core/src/terminal.rs SCROLLBACK_LINES). */
 const SCROLLBACK_LINES = 2000;
@@ -103,6 +109,8 @@ export class TerminalView {
    * 235).
    */
   private lastWords: string | null = null;
+  /** The problem shown, if one is. */
+  private problem: string | null = null;
   /** What the connections sent and xterm.js was not handed yet, in order. */
   private readonly queue: { attempt: number; message: Message }[] = [];
   /** Output handed to xterm.js and not parsed yet, in bytes. */
@@ -159,6 +167,7 @@ export class TerminalView {
       this.term.parser.registerCsiHandler(id, (params) => coreAnswers(prefix, id.final, params));
     }
 
+    this.term.attachCustomKeyEventHandler((event) => !(this.hooks.onKey?.(event) ?? false));
     this.term.onData((data) => this.input(data, textBytes));
     this.term.onBinary((data) => this.input(data, binaryBytes));
     if (host) {
@@ -177,11 +186,18 @@ export class TerminalView {
     this.refused = null;
     this.closed = false;
 
+    // The problem shown stays until a new record replaces the screen it is about (`attached`).
+    if (this.problem !== null) this.hooks.onRetrying(true);
+
     const channel = new Channel<ArrayBuffer>();
     channel.onmessage = (message) => {
       if (attempt !== this.attempt) return;
       const read = readMessage(new Uint8Array(message));
-      if (read.kind === 'event' && read.event.type === 'disconnected') this.closed = true;
+      if (read.kind === 'event' && read.event.type === 'disconnected') {
+        // No key reaches a core from now on: no notice says what one does.
+        this.closed = true;
+        this.showNotices();
+      }
       this.queue.push({ attempt, message: read });
       this.pump();
     };
@@ -189,14 +205,18 @@ export class TerminalView {
     try {
       await invoke('attach', { onMessage: channel });
       if (attempt !== this.attempt) return;
-      this.hooks.onProblem(null);
       this.term.focus();
     } catch (error) {
       if (attempt !== this.attempt) return;
       this.replaying = false;
       this.fitToWindow();
-      this.hooks.onProblem(this.withLastWords(String(error)));
+      this.showProblem(this.withLastWords(String(error)));
     }
+  }
+
+  /** Gives the terminal the keyboard. */
+  focus(): void {
+    this.term.focus();
   }
 
   dispose(): void {
@@ -249,18 +269,13 @@ export class TerminalView {
     this.droppedNotice = this.say(DROPPED);
   }
 
-  /** Says a notice under the terminal, after those of the screen shown. */
-  private say(text: string, plain?: string): Notice {
-    const notice = { text, plain };
+  /** Says a notice under the terminal, after those of the screen shown, with what `key` does
+   *  while it does it. */
+  private say(plain: string, key?: string): Notice {
+    const notice = { plain, key };
     this.notices = [...this.notices, notice];
     this.showNotices();
     return notice;
-  }
-
-  /** Says `plain`, and what `key` does while keys reach the core. */
-  private sayWithKey(plain: string, key: string): void {
-    if (this.closed) this.say(plain);
-    else this.say(`${plain} ${key}`, plain);
   }
 
   /**
@@ -279,8 +294,20 @@ export class TerminalView {
     return this.lastWords === null ? text : `${text}\n${this.lastWords}`;
   }
 
+  /** Shows the notices, each with what its key does if that key does it now. A record read
+   *  again said Enter would start a new shell before its `live`, and Enter did nothing then
+   *  (round 22 of the PR #64 review, finding 243). */
   private showNotices(): void {
-    this.hooks.onNotices(this.notices.map((notice) => notice.text));
+    const keys = this.live && !this.closed && this.shell === 'ended';
+    this.hooks.onNotices(
+      this.notices.map(({ plain, key }) => (keys && key !== undefined ? `${plain} ${key}` : plain)),
+    );
+  }
+
+  private showProblem(text: string | null): void {
+    this.problem = text;
+    this.hooks.onProblem(text);
+    this.hooks.onRetrying(false);
   }
 
   /** The screen shown starts again: a new record, or a new shell. */
@@ -320,8 +347,10 @@ export class TerminalView {
         void invoke('send_input', { data: toBytes(data) }).catch(() => {});
         break;
       case 'restart': {
-        // Stays 'starting' until the core says a new shell runs, or says why not.
+        // Stays 'starting' until the core says a new shell runs, or says why not. Enter does
+        // nothing meanwhile, and no notice says it would.
         this.shell = 'starting';
+        this.showNotices();
         const attempt = this.attempt;
         void invoke('restart_shell').catch((error) => {
           if (attempt === this.attempt) this.restartFailed(String(error));
@@ -352,6 +381,8 @@ export class TerminalView {
         this.shownBy = attempt;
         this.lastWords = null;
         this.clearNotices();
+        // A new record replaces the screen the problem shown was about (finding 242).
+        if (this.problem !== null) this.showProblem(null);
         startRecord(this.term, event.cols, event.rows, current, refused);
         break;
       case 'resized':
@@ -367,6 +398,7 @@ export class TerminalView {
             this.replaying = false;
             this.live = true;
             this.fitToWindow();
+            this.showNotices();
           },
           refused,
         );
@@ -374,11 +406,12 @@ export class TerminalView {
       }
       case 'shell_exited': {
         // At its place in the output, live or within the record: a window that reads the
-        // record says it too. Enter starts a new shell once the last output was read.
+        // record says it too. Enter starts a new shell once the last output was read, and the
+        // notice says so from `live` on.
         const code = event.code === null ? '' : ` (종료 코드 ${event.code})`;
         this.inTurn(current, refused, () => {
           this.shell = 'ended';
-          this.sayWithKey(`셸이 끝났습니다${code}.`, 'Enter를 누르면 새 셸을 엽니다.');
+          this.say(`셸이 끝났습니다${code}.`, 'Enter를 누르면 새 셸을 엽니다.');
         });
         break;
       }
@@ -398,17 +431,17 @@ export class TerminalView {
             this.replaying = false;
             const words = disconnectedText(this.refused, this.droppedNotice !== null);
             // No key reaches a core now: a notice says only what happened (finding 237).
-            this.notices = this.notices
-              .filter((notice) => notice !== this.reason && notice !== this.droppedNotice)
-              .map((notice) => (notice.plain === undefined ? notice : { text: notice.plain }));
+            this.notices = this.notices.filter(
+              (notice) => notice !== this.reason && notice !== this.droppedNotice,
+            );
             this.reason = null;
             this.droppedNotice = null;
             this.showNotices();
             if (attempt === this.shownBy) {
               this.lastWords = words;
-              this.hooks.onProblem(words);
+              this.showProblem(words);
             } else {
-              this.hooks.onProblem(this.withLastWords(words));
+              this.showProblem(this.withLastWords(words));
             }
           },
           refused,
@@ -436,13 +469,15 @@ export class TerminalView {
         });
         break;
       case 'core_error':
+        // Never the answer to a restart: a size asked for before Enter failed, and its error,
+        // said once the output before it was read, was taken for the restart's (round 22 of the
+        // PR #64 review, finding 245).
         this.inTurn(current, refused, () => {
-          if (this.shell === 'starting') {
-            this.restartFailed(event.message);
-          } else {
-            this.say(`티모 코어: ${event.message}`);
-          }
+          this.say(`티모 코어: ${event.message}`);
         });
+        break;
+      case 'restart_failed':
+        this.inTurn(current, refused, () => this.restartFailed(event.message));
         break;
     }
   }
@@ -450,6 +485,6 @@ export class TerminalView {
   /** A new shell could not be started: Enter tries again. */
   private restartFailed(message: string): void {
     this.shell = 'ended';
-    this.sayWithKey(`새 셸을 열지 못했습니다: ${message}.`, 'Enter를 누르면 다시 시도합니다.');
+    this.say(`새 셸을 열지 못했습니다: ${message}.`, 'Enter를 누르면 다시 시도합니다.');
   }
 }

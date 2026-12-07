@@ -437,7 +437,9 @@ async fn exit_code_follows_the_last_output() {
         loop {
             match first.next().await {
                 Some(Ok(Frame::Control(
-                    control @ (Control::Error { .. } | Control::ShellStarted),
+                    control @ (Control::Error { .. }
+                    | Control::RestartFailed { .. }
+                    | Control::ShellStarted),
                 ))) => {
                     return control;
                 }
@@ -454,7 +456,10 @@ async fn exit_code_follows_the_last_output() {
     })
     .await
     .expect("no answer to Restart");
-    assert!(matches!(answer, Control::Error { .. }), "{answer:?}");
+    assert!(
+        matches!(answer, Control::RestartFailed { .. }),
+        "{answer:?}"
+    );
 
     // 3. A client that attaches now reads the same output and the same exit code.
     let mut second = open(&endpoint).await;
@@ -495,34 +500,78 @@ fn a_program_the_shell_left_on_its_console_keeps_the_terminal_until_it_ends() {
     within_two_minutes(a_program_left_keeps_the_terminal());
 }
 
+/// Marks the directory the test of a program left runs its helpers in. Run anywhere else
+/// (`cargo test -- --ignored`), they do nothing.
+const LEFT_MARK: &str = "timo-e2e-left";
+
+/// The shell starts a program on its console and ends. That program waits until it alone holds
+/// the console, writes its last line on row 24, puts the cursor back on row 1 and says so there,
+/// and holds the console until the test lets it go (a file `go` in the shell's directory). Both
+/// are this test binary again (`left_on_the_console_shell`, `left_on_the_console_program`): no
+/// wait is timed, and the program left runs until the test is done with it (round 22 of the PR
+/// #64 review, finding 247: a program that ended before the size was asked for passed a core
+/// that sent it).
 async fn a_program_left_keeps_the_terminal() {
     let endpoint = Endpoint::for_test(&format!("e2e-left-{}", std::process::id())).unwrap();
-    // The shell starts a program on its console that outlives it, by about five seconds, says
-    // so, and ends.
-    let command: timo_core::ShellCommand = Arc::new(|| {
-        let mut command = Command::new("cmd");
-        command.args([
-            "/d",
-            "/c",
-            "start /b ping -n 6 127.0.0.1 >nul & echo timo-left & exit 3",
-        ]);
-        command
-    });
+    let dir = std::env::temp_dir().join(format!("timo-e2e-left-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(LEFT_MARK), b"").unwrap();
+    let _ = std::fs::remove_file(dir.join("go"));
+    let command: timo_core::ShellCommand = {
+        let dir = dir.clone();
+        Arc::new(move || {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args([
+                "--ignored",
+                "--exact",
+                "left_on_the_console_shell",
+                "--nocapture",
+            ]);
+            command.cwd(&dir);
+            command
+        })
+    };
     let core = {
         let endpoint = endpoint.clone();
         tokio::spawn(async move { serve(&endpoint, command).await })
     };
     let mut conn = open(&endpoint).await;
-    let started = Instant::now();
     let mut screen = attach(&mut conn).await;
-    read_until(&mut conn, &mut screen, |text| text.contains("timo-left")).await;
-    // Once the shell ended, a smaller window asks for its size: the console keeps its size for
-    // the program left, and no window is told; the size waits for the next shell (round 21 of
-    // the PR #64 review, finding 232). The shell ends as soon as it said so.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    read_until(&mut conn, &mut screen, |text| {
+        text.contains("timo-left-alone")
+    })
+    .await;
+
+    // Windows said the shell ended, and the program it left holds the console. A smaller window
+    // asks for its size: the console keeps its size for that program, no window is told, and
+    // the size waits for the next shell (round 21 of the PR #64 review, finding 232; round 22,
+    // finding 240). The core answers in turn, so the size was dealt with before the list came.
     conn.send(Frame::Control(Control::Resize { cols: 59, rows: 10 }))
         .await
         .unwrap();
+    conn.send(Frame::Control(Control::QueryPrograms))
+        .await
+        .unwrap();
+    timeout(WAIT, async {
+        loop {
+            match conn.next().await {
+                Some(Ok(Frame::Control(Control::Programs(_)))) => return,
+                Some(Ok(Frame::Control(Control::Resized { rows: 10, cols: 59 }))) => {
+                    panic!("a size while a program the shell left holds the terminal")
+                }
+                Some(Ok(Frame::Control(Control::ShellExited { .. }))) => {
+                    panic!("the end was told while a program the shell left holds the terminal")
+                }
+                Some(Ok(_)) => {}
+                other => panic!("connection ended: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("no list");
+
+    // Then the program leaves, Windows closes the console, and the end is told.
+    std::fs::write(dir.join("go"), b"").unwrap();
     let code = timeout(WAIT, async {
         loop {
             match conn.next().await {
@@ -538,11 +587,14 @@ async fn a_program_left_keeps_the_terminal() {
     .await
     .expect("the end was never told");
     assert_eq!(code, Some(3));
-    assert!(
-        started.elapsed() >= Duration::from_secs(2),
-        "the end was told while the program it left was still attached: {:?}",
-        started.elapsed()
-    );
+
+    // A larger window that attaches now reads the last line where it was written.
+    let mut later = open(&endpoint).await;
+    let (last, ended) = attach_and_end(&mut later).await;
+    assert!(last.text().contains("timo-final-row"), "{}", last.text());
+    assert_eq!(ended, Some(Some(3)));
+    drop(later);
+
     // Then a new shell may start, at the size asked for: the window is told before
     // `ShellStarted`.
     conn.send(Frame::Control(Control::Restart)).await.unwrap();
@@ -551,7 +603,9 @@ async fn a_program_left_keeps_the_terminal() {
         loop {
             match conn.next().await {
                 Some(Ok(Frame::Control(
-                    control @ (Control::Error { .. } | Control::ShellStarted),
+                    control @ (Control::Error { .. }
+                    | Control::RestartFailed { .. }
+                    | Control::ShellStarted),
                 ))) => return control,
                 Some(Ok(Frame::Control(Control::Resized { rows: 10, cols: 59 }))) => {
                     resized = true;
@@ -571,6 +625,72 @@ async fn a_program_left_keeps_the_terminal() {
         .expect("the core did not stop")
         .unwrap()
         .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Run as the shell by the test of a program left: starts `left_on_the_console_program` on its
+/// console, and ends with code 3.
+#[test]
+#[ignore = "a helper: the test of a program left runs it as its shell"]
+fn left_on_the_console_shell() {
+    if !std::path::Path::new(LEFT_MARK).exists() {
+        return;
+    }
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "left_on_the_console_program",
+            "--nocapture",
+        ])
+        .spawn()
+        .unwrap();
+    std::process::exit(3);
+}
+
+/// The program the shell leaves on its console, in the test of a program left.
+#[test]
+#[ignore = "a helper: the shell of the test of a program left starts it"]
+fn left_on_the_console_program() {
+    use std::io::Write;
+    use windows_sys::Win32::System::Console::{
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetConsoleProcessList, GetStdHandle,
+        STD_OUTPUT_HANDLE, SetConsoleMode,
+    };
+
+    if !std::path::Path::new(LEFT_MARK).exists() {
+        return;
+    }
+    let deadline = Instant::now() + WAIT;
+    let until = |done: &dyn Fn() -> bool| {
+        while !done() {
+            if Instant::now() > deadline {
+                std::process::exit(9);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    // Until the shell left the console: then this program alone is attached to it. Windows
+    // says the shell ended at about the same time, well before the test reads what follows.
+    until(&|| {
+        let mut attached = [0u32; 8];
+        // SAFETY: a buffer of that many process ids.
+        unsafe { GetConsoleProcessList(attached.as_mut_ptr(), attached.len() as u32) == 1 }
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    // SAFETY: this process's own output handle, and the mode read from it.
+    unsafe {
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        let mut mode = 0;
+        GetConsoleMode(out, &mut mode);
+        SetConsoleMode(out, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    }
+    let mut out = std::io::stdout();
+    out.write_all(b"\x1b[24;1Htimo-final-row\x1b[1;1Htimo-left-alone")
+        .unwrap();
+    out.flush().unwrap();
+    until(&|| std::path::Path::new("go").exists());
+    std::process::exit(0);
 }
 
 #[test]

@@ -161,7 +161,7 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>, a
                         // Already running: this client missed that it started.
                         Ok(false) => send(&mut conn, Control::ShellStarted).await,
                         Err(e) => {
-                            send(&mut conn, Control::Error { message: format!("cannot start the shell: {e}") }).await
+                            send(&mut conn, Control::RestartFailed { message: e.to_string() }).await
                         }
                     },
                     // Listed on a thread of its own while the next requests are read, and
