@@ -39,6 +39,13 @@ use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 /// the terminal under the other (round 12 of the PR #64 review, finding 149).
 pub const PROTOCOL_VERSION: u32 = 5;
 
+/// The message of the `Error` a core answers `Attach` with once it accepted a request to end
+/// its terminal. A window attached then would get the last output only for the half second the
+/// core gives its connections at its end, so it is told why instead and gets nothing more
+/// (round 13 of the PR #64 review, finding 156). The window says it in its own words.
+pub const ATTACH_WHILE_ENDING: &str =
+    "the terminal is being ended: Timo does not attach to it any more";
+
 /// Largest frame either side accepts. Output is sent in chunks well below this.
 pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
 

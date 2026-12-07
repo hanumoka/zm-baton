@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use timo_ipc::{BoxConn, Control, Frame, FrameCodec, PROTOCOL_VERSION, Programs};
+use timo_ipc::{
+    ATTACH_WHILE_ENDING, BoxConn, Control, Frame, FrameCodec, PROTOCOL_VERSION, Programs,
+};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_util::codec::Framed;
@@ -59,11 +61,18 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
                         terminal.input(&bytes);
                         Ok(())
                     }
-                    Frame::Control(Control::Attach {}) => {
-                        let attachment = terminal.attach();
-                        events = Some(attachment.events);
-                        send_record(&mut conn, attachment.record, attachment.problems).await
-                    }
+                    Frame::Control(Control::Attach {}) => match terminal.attach() {
+                        Some(attachment) => {
+                            events = Some(attachment.events);
+                            send_record(&mut conn, attachment.record, attachment.problems).await
+                        }
+                        // The terminal is being ended: the client is told why, and gets
+                        // nothing more (round 13 of the PR #64 review, finding 156).
+                        None => {
+                            let message = ATTACH_WHILE_ENDING.into();
+                            send(&mut conn, Control::Error { message }).await
+                        }
+                    },
                     Frame::Control(Control::Resize { cols, rows }) => match terminal.resize(rows, cols) {
                         Ok(()) => Ok(()),
                         Err(e) => {

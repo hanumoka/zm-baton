@@ -20,6 +20,11 @@ const END_WAIT: Duration = Duration::from_secs(2);
 /// How long ending the terminal then waits for Windows to end what is left in its job.
 const JOB_WAIT: Duration = Duration::from_secs(1);
 
+/// Told to the clients when the thread reading the terminal's output stopped before it said
+/// how the output ended.
+const READING_STOPPED: &str =
+    "the terminal's output can no longer be read: the thread reading it stopped";
+
 /// What the terminal needs of its pseudoconsole. Dropping it closes the console.
 pub(super) trait Pty: Send {
     fn resize(&self, rows: u16, cols: u16) -> io::Result<()>;
@@ -312,13 +317,7 @@ fn serve_session(
     let output_drained = Arc::clone(&drained);
     let started = thread::Builder::new()
         .name("timo-pty-output".into())
-        .spawn(move || {
-            if read_output(&mut reader, &output_shared, generation) {
-                output_drained.set();
-            } else {
-                output_drained.set_failed();
-            }
-        });
+        .spawn(move || drain(&mut reader, &output_shared, generation, &output_drained));
     if let Err(e) = started {
         return Err((e, Some(child)));
     }
@@ -590,15 +589,54 @@ fn end_session(session: Option<Session>, found: &[Found], job: &Job) -> bool {
     read
 }
 
+/// Reads the terminal's output until it ends (`read_output`), and says in `drained` how it
+/// ended. If the reading panics, `drained` says that it failed and the clients are told:
+/// otherwise an end would wait for the output for ever (round 13 of the PR #64 review,
+/// finding 159). A console that is still open leaves `drained` unset.
+pub(super) fn drain(
+    reader: &mut dyn io::Read,
+    shared: &Mutex<Inner>,
+    generation: u64,
+    drained: &Drained,
+) {
+    struct Stopped<'a> {
+        shared: &'a Mutex<Inner>,
+        drained: &'a Drained,
+    }
+    impl Drop for Stopped<'_> {
+        fn drop(&mut self) {
+            if thread::panicking() {
+                lock(self.shared).problem(READING_STOPPED.into());
+                self.drained.set_failed();
+            }
+        }
+    }
+    let _stopped = Stopped { shared, drained };
+    if read_output(reader, shared, generation) {
+        drained.set();
+    } else {
+        drained.set_failed();
+    }
+}
+
 /// Waits until every program in `programs` ended, or `deadline` passed.
-///
-/// The deadline is looked at between passes: one pass over the programs is not bounded by it,
-/// and a read that fails waits up to 0.2 seconds per program (`procs::liveness`). The sleep
-/// between passes does not go past it (round 12 of the PR #64 review, finding 154).
 fn wait_until_ended(programs: &[ProgramInfo], deadline: Instant) {
-    while programs
-        .iter()
-        .any(|program| procs::liveness(program) != Liveness::Ended)
+    wait_until_ended_with(programs, deadline, procs::liveness);
+}
+
+/// `wait_until_ended`, asking `liveness`. The deadline is looked at before each pass, the
+/// first one too (round 13 of the PR #64 review, finding 162), and the sleep between passes
+/// does not go past it (round 12, finding 154). A pass that started is not cut short: a read
+/// that fails waits up to 0.2 seconds per program (`procs::liveness`).
+pub(super) fn wait_until_ended_with(
+    programs: &[ProgramInfo],
+    deadline: Instant,
+    liveness: impl Fn(&ProgramInfo) -> Liveness,
+) {
+    while Instant::now() < deadline
+        && programs
+            .iter()
+            .any(|program| liveness(program) != Liveness::Ended)
     {
         let Some(left) = deadline.checked_duration_since(Instant::now()) else {
             return;

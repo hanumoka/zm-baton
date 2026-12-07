@@ -1,0 +1,337 @@
+//! Tests of how the terminal ends and waits for its last output (rounds 12 and 13 of the PR #64
+//! review): a read that fails or stops, the deadline of the wait for the listed programs, and
+//! the request to quit and a window that attaches meanwhile, through the server.
+
+use crate::terminal::session::{drain, wait_until_ended_with};
+
+use super::*;
+
+/// Starts the output thread of a stand-in session whose read fails: the reading is told to the
+/// clients, and `drained` says that it failed.
+fn failing_output_thread(shared: &Arc<Mutex<Inner>>, drained: &Arc<Drained>) {
+    let (shared, drained) = (Arc::clone(shared), Arc::clone(drained));
+    thread::spawn(move || {
+        let mut reads = Reads::new([Ok(b"seen".as_slice()), Err(io::Error::other("broken"))]);
+        if read_output(&mut reads, &shared, 0) {
+            drained.set();
+        } else {
+            drained.set_failed();
+        }
+    })
+    .join()
+    .unwrap();
+}
+
+/// A read that failed is not taken for an end, by the wait with a deadline either (round 12 of
+/// the PR #64 review, finding 146).
+#[test]
+fn a_read_that_failed_is_not_an_end_of_the_output() {
+    let drained = Drained::default();
+    let now = std::time::Instant::now();
+    assert_eq!(drained.wait_until(now), None, "not set yet");
+    drained.set_failed();
+    assert_eq!(drained.wait_until(now), Some(false));
+    assert!(!drained.wait());
+    let ended = Drained::default();
+    ended.set();
+    assert_eq!(ended.wait_until(now), Some(true));
+}
+
+/// An end waits for the terminal's last output however late it comes after the job's end, and
+/// every client attached gets it before the end returns (round 12 of the PR #64 review,
+/// finding 147).
+#[test]
+fn an_end_waits_for_the_last_output_and_the_clients_get_it_before_it_returns() {
+    let drained = Arc::new(Drained::default());
+    let (terminal, _keys, seen) = terminal_with(Arc::clone(&drained));
+    let mut live = terminal.attach().unwrap().events;
+    let shared = Arc::clone(&terminal.shared);
+    let (late, output) = output_thread(&shared, &drained);
+    let ending = terminal.begin_end_with(|_| Some(Vec::new()));
+    let started = std::time::Instant::now();
+    let sender = thread::spawn(move || {
+        // Past the two seconds before the job's end and the one for it.
+        thread::sleep(Duration::from_millis(3_500));
+        late.send(b"late".to_vec()).unwrap();
+    });
+    assert!(ending.finish(), "the output was read to its end");
+    assert!(
+        started.elapsed() >= Duration::from_millis(3_500),
+        "it waited for the last output"
+    );
+    assert!(
+        seen.closed.load(Ordering::SeqCst),
+        "the end closed the console"
+    );
+    assert_eq!(
+        output_of(&events(&mut live)),
+        b"late",
+        "the client got the last output before the end returned"
+    );
+    assert!(recorded(&lock(&shared).record).ends_with(b"late"));
+    assert!(lock(&shared).problems.is_empty(), "nothing went wrong");
+    sender.join().unwrap();
+    output.join().unwrap();
+}
+
+/// An end whose output could not be read says so to the request and to a later one; the
+/// failure itself was told to the clients when it happened, once (round 12 of the PR #64
+/// review, finding 146).
+#[test]
+fn an_end_whose_output_could_not_be_read_says_so_to_every_request() {
+    let drained = Arc::new(Drained::default());
+    let (terminal, _keys, _seen) = terminal_with(Arc::clone(&drained));
+    let mut live = terminal.attach().unwrap().events;
+    let shared = Arc::clone(&terminal.shared);
+    failing_output_thread(&shared, &drained);
+    let first = terminal.begin_end_with(|_| Some(Vec::new()));
+    let later = terminal.begin_end_with(|_| panic!("a later request lists nothing"));
+    assert!(!first.finish(), "the first request is told");
+    assert!(!later.finish(), "the later request is told the same");
+    let told = events(&mut live);
+    let problems: Vec<&String> = told
+        .iter()
+        .filter_map(|event| match event {
+            Event::Problem(message) => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(&problems[..], [message] if message.contains("can no longer be read")),
+        "{told:?}"
+    );
+}
+
+/// Quits through the server and returns what the request was told.
+async fn quit_through_server(terminal: Terminal) -> Vec<timo_ipc::Control> {
+    use futures_util::{SinkExt, StreamExt};
+    use timo_ipc::{Control, Frame, FrameCodec, PROTOCOL_VERSION};
+    use tokio_util::codec::Framed;
+
+    let (client, core) = tokio::io::duplex(64 * 1024);
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let server = tokio::spawn(crate::server::handle(
+        Box::new(core),
+        Arc::new(terminal),
+        Arc::clone(&stop),
+    ));
+    let mut conn = Framed::new(client, FrameCodec::new());
+    let hello = Control::Hello {
+        protocol: PROTOCOL_VERSION,
+        client: "test".into(),
+    };
+    conn.send(Frame::Control(hello)).await.unwrap();
+    conn.send(Frame::Control(Control::Shutdown)).await.unwrap();
+    let mut told = Vec::new();
+    while let Some(Ok(frame)) = conn.next().await {
+        if let Frame::Control(control) = frame {
+            told.push(control);
+        }
+    }
+    server.await.unwrap();
+    told
+}
+
+/// The window closes its attached client before it asks to quit, so the request itself is
+/// told, through the server, whether the output was read to its end: false when reading it
+/// failed, true when it came late and was read (round 11, finding 138; round 12, findings 146
+/// and 147).
+#[tokio::test]
+async fn the_request_to_quit_is_told_whether_the_output_was_read_to_its_end() {
+    use timo_ipc::Control;
+
+    let drained = Arc::new(Drained::default());
+    let (terminal, _keys, _seen) = terminal_with(Arc::clone(&drained));
+    failing_output_thread(&terminal.shared, &drained);
+    let told = quit_through_server(terminal).await;
+    assert!(
+        matches!(
+            &told[..],
+            [
+                Control::Welcome { .. },
+                Control::ShuttingDown(_),
+                Control::Finished {
+                    output_read_to_end: false
+                }
+            ]
+        ),
+        "{told:?}"
+    );
+
+    let drained = Arc::new(Drained::default());
+    let (terminal, _keys, _seen) = terminal_with(Arc::clone(&drained));
+    let (late, output) = output_thread(&terminal.shared, &drained);
+    let sender = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(3_500));
+        late.send(b"late".to_vec()).unwrap();
+    });
+    let told = quit_through_server(terminal).await;
+    assert!(
+        matches!(
+            &told[..],
+            [
+                Control::Welcome { .. },
+                Control::ShuttingDown(_),
+                Control::Finished {
+                    output_read_to_end: true
+                }
+            ]
+        ),
+        "{told:?}"
+    );
+    sender.join().unwrap();
+    output.join().unwrap();
+}
+
+/// A reader whose thread stops in the middle of a read.
+struct Panics;
+
+impl io::Read for Panics {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        panic!("the reading stopped");
+    }
+}
+
+/// A thread reading the output that stops before it says how the output ended does not leave
+/// an end waiting for ever: the output was not read to its end, the clients are told, and
+/// every request to quit gets false (round 13 of the PR #64 review, finding 159).
+#[test]
+fn a_reading_that_stops_is_an_output_not_read_to_its_end() {
+    let drained = Arc::new(Drained::default());
+    let (terminal, _keys, _seen) = terminal_with(Arc::clone(&drained));
+    let mut live = terminal.attach().unwrap().events;
+    let (shared, reading) = (Arc::clone(&terminal.shared), Arc::clone(&drained));
+    let stopped = thread::spawn(move || drain(&mut Panics, &shared, 0, &reading)).join();
+    assert!(stopped.is_err(), "the reading stopped");
+    assert_eq!(drained.wait_until(std::time::Instant::now()), Some(false));
+    let first = terminal.begin_end_with(|_| Some(Vec::new()));
+    let later = terminal.begin_end_with(|_| panic!("a later request lists nothing"));
+    assert!(!first.finish());
+    assert!(!later.finish());
+    let told = events(&mut live);
+    assert!(
+        told.iter().any(
+            |event| matches!(event, Event::Problem(message) if message.contains("thread reading it stopped"))
+        ),
+        "{told:?}"
+    );
+}
+
+/// The wait for the listed programs starts no pass once its deadline passed, and the pass it
+/// is in when the deadline passes is its last (round 13 of the PR #64 review, finding 162).
+#[test]
+fn no_pass_over_the_programs_starts_after_the_deadline() {
+    use std::sync::atomic::AtomicUsize;
+
+    let programs: Vec<ProgramInfo> = (1..=8)
+        .map(|pid| ProgramInfo {
+            pid,
+            name: "running.exe".into(),
+            start_time: 1,
+        })
+        .collect();
+    let asked = AtomicUsize::new(0);
+    let running = |_: &ProgramInfo| {
+        asked.fetch_add(1, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(20));
+        procs::Liveness::Running
+    };
+    wait_until_ended_with(&programs, std::time::Instant::now(), running);
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "a deadline already passed");
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(300);
+    wait_until_ended_with(&programs, deadline, running);
+    let late = std::time::Instant::now().saturating_duration_since(deadline);
+    // One program is asked per pass while it runs (`any` stops at the first one running).
+    assert!(asked.load(Ordering::SeqCst) >= 2, "it asked more than once");
+    assert!(
+        late < Duration::from_millis(100),
+        "{late:?} past the deadline"
+    );
+}
+
+/// Once an end was taken, a window that attaches is told why it does not get the terminal,
+/// through the server, and nothing more; the request to quit still gets the output that comes
+/// late (round 13 of the PR #64 review, finding 156).
+#[tokio::test]
+async fn a_window_that_attaches_while_the_terminal_ends_is_told_why_and_gets_nothing() {
+    use futures_util::{SinkExt, StreamExt};
+    use timo_ipc::{ATTACH_WHILE_ENDING, Control, Frame, FrameCodec, PROTOCOL_VERSION};
+    use tokio_util::codec::Framed;
+
+    let drained = Arc::new(Drained::default());
+    let (terminal, _keys, _seen) = terminal_with(Arc::clone(&drained));
+    let (late, output) = output_thread(&terminal.shared, &drained);
+    let terminal = Arc::new(terminal);
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let connect = |terminal: &Arc<Terminal>| {
+        let (client, core) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(crate::server::handle(
+            Box::new(core),
+            Arc::clone(terminal),
+            Arc::clone(&stop),
+        ));
+        (Framed::new(client, FrameCodec::new()), server)
+    };
+    let hello = || {
+        Frame::Control(Control::Hello {
+            protocol: PROTOCOL_VERSION,
+            client: "test".into(),
+        })
+    };
+    async fn next(conn: &mut Framed<tokio::io::DuplexStream, FrameCodec>) -> Frame {
+        tokio::time::timeout(Duration::from_secs(5), conn.next())
+            .await
+            .expect("a frame in time")
+            .expect("a frame")
+            .expect("a whole frame")
+    }
+
+    let (mut quitting, quit_server) = connect(&terminal);
+    quitting.send(hello()).await.unwrap();
+    quitting
+        .send(Frame::Control(Control::Shutdown))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut quitting).await,
+        Frame::Control(Control::Welcome { .. })
+    ));
+    assert!(matches!(
+        next(&mut quitting).await,
+        Frame::Control(Control::ShuttingDown(_))
+    ));
+
+    let (mut reopened, reopened_server) = connect(&terminal);
+    reopened.send(hello()).await.unwrap();
+    reopened
+        .send(Frame::Control(Control::Attach {}))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut reopened).await,
+        Frame::Control(Control::Welcome { .. })
+    ));
+    let refused = next(&mut reopened).await;
+    assert!(
+        matches!(&refused, Frame::Control(Control::Error { message }) if message == ATTACH_WHILE_ENDING),
+        "{refused:?}"
+    );
+
+    late.send(b"late".to_vec()).unwrap();
+    drop(late);
+    assert!(matches!(
+        next(&mut quitting).await,
+        Frame::Control(Control::Finished {
+            output_read_to_end: true
+        })
+    ));
+    quit_server.await.unwrap();
+    assert!(recorded(&lock(&terminal.shared).record).ends_with(b"late"));
+    // The reopened window got nothing after the refusal.
+    let after = tokio::time::timeout(Duration::from_millis(200), reopened.next()).await;
+    assert!(after.is_err(), "{after:?}");
+    drop(reopened);
+    reopened_server.await.unwrap();
+    output.join().unwrap();
+}

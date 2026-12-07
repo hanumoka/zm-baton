@@ -121,46 +121,66 @@ fn run(app: &AppHandle) -> bool {
             last,
         } => (listed, Output::from(output_read_to_end), last),
     };
-    // The eight seconds cover the core's own check of what runs and its end.
-    let late = match (&listed, last) {
-        (Some(_), Some(Liveness::Running)) => {
-            "티모 코어가 끝내기 시작했지만 8초 안에 끝나지 않았습니다."
-        }
-        (Some(_), None) => {
-            "티모 코어가 끝내기 시작했지만, 8초 안에 끝났는지 확인하지 못했습니다. \
-             코어가 연결을 닫지 않아 운영체제에 아직 묻지 않았습니다."
-        }
-        (Some(_), Some(_)) => {
-            "티모 코어가 끝내기 시작했지만, 8초 안에 끝났는지 확인하지 못했습니다. \
-             운영체제가 그 프로세스를 알려 주지 않았습니다."
-        }
-        (None, _) => {
-            "티모 코어가 8초 안에 답하지 않았습니다. \
-             무엇이 실행 중인지 확인하던 중이었을 수 있습니다."
-        }
-    };
+    let late = late_text(listed.is_some(), output, last);
     let listed = listed.unwrap_or(Programs {
         known: false,
         programs: Vec::new(),
     });
-    let unread = not_read_text(output);
     let Some(own) = core_client::own_core(Some(core_process.pid)) else {
         let text = format!(
-            "{late}{unread}\n이 창이 띄운 코어가 아니어서 강제로 끝내지 않습니다. \
+            "{late}\n이 창이 띄운 코어가 아니어서 강제로 끝내지 않습니다. \
              트레이 아이콘은 남겨 둡니다."
         );
         inform(app, &text);
         return false;
     };
-    let text = format!(
-        "{late}{unread}\n강제로 끝낼까요? 터미널에서 돌던 것도 함께 끝나고 되살릴 수 없습니다."
-    );
+    let text = format!("{late}\n{FORCE_QUESTION}");
     if !confirm(app, &text, "강제로 끝내기") {
         return false;
     }
     // What the core said before it was ended by force (round 12 of the PR #64 review, finding
     // 153).
     force_end(app, &own, &under, Some(&listed), &shown, output)
+}
+
+/// What the question to end the core by force says it does (round 13 of the PR #64 review,
+/// finding 165). The window ends the core only: what the core has not ended yet, a program
+/// outside the console among them, may go on, and what the core has not read or sent yet is
+/// lost. What still runs is named once the core ended (`force_end`).
+const FORCE_QUESTION: &str = "강제로 끝낼까요? 티모 코어 프로세스만 끝냅니다. \
+     코어가 아직 끝내지 못한 프로그램은 남을 수 있고, \
+     아직 창에 보내지 못한 터미널 출력과 기록은 사라져 되살릴 수 없습니다. \
+     끝낸 뒤 남은 프로그램은 따로 알려 드립니다.";
+
+/// What happened in the eight seconds, said before the question. The core answers twice: what
+/// it listed when it began to end (`ShuttingDown`, `listed`) and, once it ended the terminal,
+/// whether it read the output (`Finished`, `output`). An answer that came means it began to
+/// end, though the list may be missing (round 13 of the PR #64 review, finding 161).
+fn late_text(listed: bool, output: Output, last: Option<Liveness>) -> String {
+    let answered = listed || output != Output::NotSaid;
+    let mut text = String::from(match (answered, last) {
+        (true, Some(Liveness::Running)) => {
+            "티모 코어가 끝내기 시작했지만 8초 안에 끝나지 않았습니다."
+        }
+        (true, None) => {
+            "티모 코어가 끝내기 시작했지만, 8초 안에 끝났는지 확인하지 못했습니다. \
+             코어가 연결을 닫지 않아 운영체제에 아직 묻지 않았습니다."
+        }
+        (true, Some(_)) => {
+            "티모 코어가 끝내기 시작했지만, 8초 안에 끝났는지 확인하지 못했습니다. \
+             운영체제가 그 프로세스를 알려 주지 않았습니다."
+        }
+        // The eight seconds cover the core's own check of what runs and its end.
+        (false, _) => {
+            "티모 코어가 8초 안에 답하지 않았습니다. \
+             무엇이 실행 중인지 확인하던 중이었을 수 있습니다."
+        }
+    });
+    if answered && !listed {
+        text.push_str(" 코어가 끝내기 시작할 때 터미널에서 실행 중인 것의 목록은 받지 못했습니다.");
+    }
+    text.push_str(not_read_text(output));
+    text
 }
 
 /// A sentence to add when the core said it could not read the output to its end; empty
@@ -208,8 +228,7 @@ fn unreachable_core(app: &AppHandle, error: ReachError) -> bool {
 
 /// Offers to end a core this window started that cannot be asked to end.
 fn stuck(app: &AppHandle, reason: &str, core: &OwnCore) -> bool {
-    let text =
-        format!("{reason}\n강제로 끝낼까요? 터미널에서 돌던 것도 함께 끝나고 되살릴 수 없습니다.");
+    let text = format!("{reason}\n{FORCE_QUESTION}");
     if !confirm(app, &text, "강제로 끝내기") {
         return false;
     }
@@ -423,7 +442,8 @@ const EVERYTHING_ENDS: &str = "목록에 없더라도 이 터미널에서 도는
 /// earlier build runs either: that one cannot be asked to end, and its terminal goes on
 /// (round 11 of the PR #64 review, finding 139).
 fn no_core_question(earlier: &Earlier) -> (String, &'static str) {
-    const CLOSE: &str = "티모 창과 트레이 아이콘을 닫을까요? 그 코어는 그대로 둡니다.";
+    const CLOSE: &str =
+        "티모 창과 트레이 아이콘을 닫을까요? 그 통로를 연 프로세스는 그대로 둡니다.";
     match earlier {
         Earlier::NotRunning => (
             "티모 코어가 돌고 있지 않아 열려 있는 터미널이 없습니다.\n\
@@ -431,11 +451,13 @@ fn no_core_question(earlier: &Earlier) -> (String, &'static str) {
                 .into(),
             "종료",
         ),
+        // Only who serves the pipe is known (round 13 of the PR #64 review, finding 160).
         Earlier::Running { pid } => (
             format!(
-                "이 판의 티모 코어는 돌고 있지 않습니다. 그런데 이전 판의 티모 코어(프로세스 {pid})가 \
-                 이 Windows 세션에서 돌고 있어, 그 코어의 터미널이 열려 있습니다. \
-                 이 창은 그 코어에 끝내라고 할 수 없습니다.\n{CLOSE}"
+                "이 판의 티모 코어는 돌고 있지 않습니다. 그런데 이전 판의 티모 코어가 쓰던 통로를 \
+                 이 Windows 세션의 프로세스 {pid}가 열고 있습니다. 이전 판의 티모 코어일 수 있지만 \
+                 확인하지 않았고, 열려 있는 터미널이 있는지도 알 수 없습니다. \
+                 이 창은 그 프로세스에 끝내라고 하지 않습니다.\n{CLOSE}"
             ),
             "닫기",
         ),
@@ -693,7 +715,10 @@ mod tests {
         ] {
             let (text, ok) = no_core_question(&earlier);
             assert!(!text.contains("터미널이 없습니다"), "{text}");
-            assert!(text.contains("그 코어는 그대로 둡니다"), "{text}");
+            assert!(text.contains("그대로 둡니다"), "{text}");
+            // Neither that it is a core nor that a terminal is open is known (round 13,
+            // finding 160).
+            assert!(!text.contains("터미널이 열려 있습니다"), "{text}");
             assert_eq!(ok, "닫기");
         }
         assert!(
@@ -701,6 +726,54 @@ mod tests {
                 .0
                 .contains("4321")
         );
+    }
+
+    /// What happened in the eight seconds follows the answers that came: the list only, the
+    /// output only, both or none (round 13 of the PR #64 review, finding 161).
+    #[test]
+    fn the_late_notice_says_which_answers_came() {
+        let none = late_text(false, Output::NotSaid, None);
+        assert!(none.contains("8초 안에 답하지 않았습니다"), "{none}");
+        assert!(!none.contains("읽지 못했다고"), "{none}");
+        for output in [Output::Read, Output::NotRead] {
+            let finished_only = late_text(false, output, None);
+            assert!(
+                !finished_only.contains("답하지 않았습니다"),
+                "{finished_only}"
+            );
+            assert!(
+                finished_only.contains("끝내기 시작했지만"),
+                "{finished_only}"
+            );
+            assert!(
+                finished_only.contains("목록은 받지 못했습니다"),
+                "{finished_only}"
+            );
+            assert_eq!(
+                finished_only.contains("읽지 못했다고 알렸습니다"),
+                output == Output::NotRead,
+                "{finished_only}"
+            );
+        }
+        let both = late_text(true, Output::NotRead, Some(Liveness::Running));
+        assert!(both.contains("8초 안에 끝나지 않았습니다"), "{both}");
+        assert!(!both.contains("목록은 받지 못했습니다"), "{both}");
+        assert!(both.contains("읽지 못했다고 알렸습니다"), "{both}");
+        let listed_only = late_text(true, Output::NotSaid, Some(Liveness::Unknown));
+        assert!(
+            listed_only.contains("운영체제가 그 프로세스를"),
+            "{listed_only}"
+        );
+        assert!(!listed_only.contains("읽지 못했다고"), "{listed_only}");
+    }
+
+    /// The question to end the core by force does not say that what ran in the terminal ends
+    /// with it (round 13, finding 165).
+    #[test]
+    fn the_force_question_says_only_the_core_is_ended() {
+        assert!(FORCE_QUESTION.contains("코어 프로세스만 끝냅니다"));
+        assert!(FORCE_QUESTION.contains("남을 수 있고"));
+        assert!(!FORCE_QUESTION.contains("함께 끝나고"));
     }
 
     #[test]

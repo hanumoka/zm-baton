@@ -17,7 +17,7 @@ use serde::Serialize;
 use tauri::State;
 use tauri::async_runtime::JoinHandle;
 use tauri::ipc::{Channel, Response};
-use timo_ipc::{Control, Frame};
+use timo_ipc::{ATTACH_WHILE_ENDING, Control, Frame};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::core_client;
@@ -99,6 +99,12 @@ pub enum TermEvent {
     },
 }
 
+/// What the page says when the core does not attach it because it is ending its terminal
+/// (round 13 of the PR #64 review, finding 156).
+const ENDING_TEXT: &str = "이 터미널을 끝내는 중이라 다시 붙지 않았습니다. \
+     끝내라고 한 뒤에 나온 출력은 이 창에 보이지 않습니다. \
+     트레이의 「완전히 종료」를 다시 누르면 남은 것을 확인합니다.";
+
 fn message(kind: u8, body: &[u8]) -> Response {
     let mut bytes = Vec::with_capacity(body.len() + 1);
     bytes.push(kind);
@@ -118,6 +124,9 @@ fn event_for(control: Control) -> Option<TermEvent> {
         Control::Live => TermEvent::Live,
         Control::ShellExited { code } => TermEvent::ShellExited { code },
         Control::ShellStarted => TermEvent::ShellStarted,
+        Control::Error { message } if message == ATTACH_WHILE_ENDING => TermEvent::CoreError {
+            message: ENDING_TEXT.into(),
+        },
         Control::Error { message } => TermEvent::CoreError { message },
         _ => return None,
     })
@@ -203,5 +212,25 @@ mod tests {
         let json = serde_json::to_string(&TermEvent::Live).unwrap();
         assert_eq!(json, r#"{"type":"live"}"#);
         assert!(event_for(Control::QueryPrograms).is_none());
+    }
+
+    /// A core that is ending its terminal does not attach the window, and the page says why
+    /// in Korean (round 13, finding 156).
+    #[test]
+    fn an_attach_refused_while_the_terminal_ends_is_said_in_korean() {
+        let refused = Control::Error {
+            message: ATTACH_WHILE_ENDING.into(),
+        };
+        let Some(TermEvent::CoreError { message }) = event_for(refused) else {
+            panic!("no notice");
+        };
+        assert!(message.contains("끝내는 중이라"), "{message}");
+        let other = Control::Error {
+            message: "cannot resize".into(),
+        };
+        assert!(matches!(
+            event_for(other),
+            Some(TermEvent::CoreError { message }) if message == "cannot resize"
+        ));
     }
 }

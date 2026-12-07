@@ -385,16 +385,22 @@ impl Terminal {
     }
 
     /// Hands the client the record and the live output after it. Does not change the size.
-    pub fn attach(&self) -> Attachment {
+    /// None once a request to end the terminal was accepted: a client attached then could not
+    /// be given the output to its end, since the core lets go of its clients soon after (round
+    /// 13 of the PR #64 review, finding 156).
+    pub fn attach(&self) -> Option<Attachment> {
         let mut inner = lock(&self.shared);
+        if inner.quit.is_some() {
+            return None;
+        }
         let record = inner.record.clone();
         let (sender, events) = unbounded_channel();
         inner.subscribers.push(sender);
-        Attachment {
+        Some(Attachment {
             record,
             events,
             problems: inner.problems.clone(),
-        }
+        })
     }
 
     /// Changes the size, and tells every client at this place in the output. The programs
