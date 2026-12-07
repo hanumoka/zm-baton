@@ -17,7 +17,8 @@
 //!
 //! A core that takes the connection but never answers is stuck: 「강제로 끝내기」 is offered
 //! for it at once, since it could not answer step 2 either. So is a core this window started
-//! that never opened the channel.
+//! that never opened the channel. With no core at all, the person is still asked before the
+//! app ends (DEC-0300 1).
 //!
 //! Runs on its own thread: native dialogs block and must not run on the main thread.
 
@@ -68,7 +69,7 @@ fn run(app: &AppHandle) -> bool {
         Err(ReachError::Connect(ConnectError::NotRunning)) => {
             return match core_client::started_core() {
                 Some(core) => stuck(app, "티모 창이 띄운 코어가 통로를 열지 않았습니다.", &core),
-                None => true,
+                None => confirm(app, NO_CORE_QUESTION, "종료"),
             };
         }
         Err(error) => return unreachable_core(app, error),
@@ -328,6 +329,11 @@ fn shown(programs: Option<&Programs>) -> Shown {
 
 /// Said in every question: agreeing ends everything that runs in the terminal (DEC-0300 2).
 const EVERYTHING_ENDS: &str = "목록에 없더라도 이 터미널에서 도는 것은 모두 끝납니다.";
+
+/// The question when no core runs: there is no terminal, and only the app ends. 「취소」 keeps
+/// the app and its tray icon.
+const NO_CORE_QUESTION: &str = "티모 코어가 돌고 있지 않아 열려 있는 터미널이 없습니다.\n\
+                                티모를 완전히 종료할까요? 창과 트레이 아이콘이 닫힙니다.";
 
 /// The question to ask before quitting: what runs in the terminal as far as the core could
 /// tell, and that everything in it ends.

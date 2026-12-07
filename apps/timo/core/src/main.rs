@@ -7,11 +7,19 @@ use timo_core::{ServeError, default_shell, is_window_marker, serve};
 use timo_ipc::{BindError, Endpoint};
 
 fn main() -> ExitCode {
-    load_dlls_only_from_trusted_folders();
+    let narrowed = load_dlls_only_from_trusted_folders();
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    // Started by a core inside its terminal's console, to count what is attached to it.
+    // Started by a core inside its terminal's console, to count what is attached to it. What
+    // it writes would show in the terminal, so it writes nothing: a failure ends it with 1,
+    // which is no count.
     if arguments == [COUNT_ARGUMENT] {
+        if narrowed.is_err() {
+            std::process::exit(1);
+        }
         count_and_exit();
+    }
+    if let Err(e) = narrowed {
+        eprintln!("timo-core: cannot narrow the DLL search: {e}");
     }
     // The window's marker is the only argument; it changes nothing in the core.
     if let Some(argument) = arguments
@@ -58,15 +66,13 @@ fn main() -> ExitCode {
 /// portable-pty loads `conpty.dll` by name. Windows would also look in the current folder
 /// and in PATH, so a `conpty.dll` planted there would run inside the core. From here on,
 /// DLLs load only from this executable's folder and the system folders.
-fn load_dlls_only_from_trusted_folders() {
+fn load_dlls_only_from_trusted_folders() -> std::io::Result<()> {
     use windows_sys::Win32::System::LibraryLoader::{
         LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, SetDefaultDllDirectories,
     };
     // SAFETY: plain call with a documented flag.
     if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) } == 0 {
-        eprintln!(
-            "timo-core: cannot narrow the DLL search: {}",
-            std::io::Error::last_os_error()
-        );
+        return Err(std::io::Error::last_os_error());
     }
+    Ok(())
 }

@@ -1,6 +1,7 @@
 //! One client connection: the handshake, then input, attach, resize, queries and shutdown.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use timo_ipc::{BoxConn, Control, Frame, FrameCodec, PROTOCOL_VERSION, Programs};
@@ -14,6 +15,10 @@ use crate::terminal::{Event, Terminal};
 
 /// Output is sent in pieces this large or smaller, cut between characters.
 const CHUNK: usize = 64 * 1024;
+
+/// How long the answer to `Shutdown` may take to send: a client that does not read it does not
+/// hold up the end.
+const ANSWER_WAIT: Duration = Duration::from_secs(1);
 
 type Conn = Framed<BoxConn, FrameCodec>;
 
@@ -100,10 +105,9 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
                     Some(Event::ShellExited(code)) => send(&mut conn, Control::ShellExited { code }).await,
                     Some(Event::ShellStarted) => send(&mut conn, Control::ShellStarted).await,
                     Some(Event::Problem(message)) => send(&mut conn, Control::Error { message }).await,
-                    None => {
-                        events = None;
-                        Ok(())
-                    }
+                    // The terminal was ended and let go of its clients (`Terminal::close_clients`):
+                    // this one has had all of its output.
+                    None => return,
                 };
                 if result.is_err() {
                     return;
@@ -172,8 +176,8 @@ async fn handshake(conn: &mut Conn) -> std::io::Result<()> {
 
 /// Ends the terminal, everything that runs in it, and then the core (zm-docs DEC-0300): the
 /// window sends `Shutdown` only after the person agreed. Tells the client what ran
-/// (`ShuttingDown`) before ending it. The core stops afterwards even if taking the terminal
-/// failed: no shell can start in it any more.
+/// (`ShuttingDown`) before ending it, waiting at most `ANSWER_WAIT` for that. The core stops
+/// afterwards even if taking the terminal failed: no shell can start in it any more.
 async fn shutdown(conn: &mut Conn, terminal: &Arc<Terminal>) {
     let take = Arc::clone(terminal);
     let ending = tokio::task::spawn_blocking(move || take.begin_end()).await;
@@ -184,7 +188,7 @@ async fn shutdown(conn: &mut Conn, terminal: &Arc<Terminal>) {
             programs: Vec::new(),
         },
     };
-    let _ = send(conn, Control::ShuttingDown(programs)).await;
+    let _ = tokio::time::timeout(ANSWER_WAIT, send(conn, Control::ShuttingDown(programs))).await;
     if let Ok(ending) = ending {
         let _ = tokio::task::spawn_blocking(move || ending.finish()).await;
     }

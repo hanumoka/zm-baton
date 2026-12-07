@@ -5,7 +5,9 @@
 //! last output comes before the news that it ended, a client that attaches later gets its exit
 //! code at the same place in the record, a shell that cannot be restarted leaves the record,
 //! and a program the shell left on its console keeps the terminal until it ends, as Windows
-//! itself counts the console's processes (`console_clients`).
+//! itself counts the console's processes (`console_clients`). A program the shell started in
+//! a console of its own is still listed once the shell ended, and two windows that ask to quit
+//! at once both get the list before the core ends it with the terminal.
 
 use std::future::Future;
 use std::num::NonZeroU16;
@@ -502,6 +504,68 @@ async fn a_program_left_keeps_the_terminal() {
         .expect("the core did not stop")
         .unwrap()
         .unwrap();
+}
+
+#[test]
+fn a_program_the_shell_started_outside_its_console_is_listed_and_ended_with_the_terminal() {
+    within_two_minutes(started_outside_the_console());
+}
+
+async fn started_outside_the_console() {
+    let endpoint = Endpoint::for_test(&format!("e2e-outside-{}", std::process::id())).unwrap();
+    // The shell starts a program in a console of its own, which outlives it, and ends.
+    let command: timo_core::ShellCommand = Arc::new(|| {
+        let mut command = CommandBuilder::new("cmd");
+        command.args(["/d", "/c", "start /min ping -n 120 127.0.0.1 & exit 3"]);
+        command
+    });
+    let core = {
+        let endpoint = endpoint.clone();
+        tokio::spawn(async move { serve(&endpoint, command, counter()).await })
+    };
+    let mut first = open(&endpoint).await;
+    let _ = attach(&mut first).await;
+    // Nothing is attached to the terminal's console, so it closes and the end is told.
+    let code = timeout(WAIT, async {
+        loop {
+            match first.next().await {
+                Some(Ok(Frame::Control(Control::ShellExited { code }))) => return code,
+                Some(Ok(_)) => {}
+                other => panic!("connection ended: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the end was never told");
+    assert_eq!(code, Some(3));
+    // The program still runs, and is still listed.
+    let listed = query_programs(&endpoint).await;
+    assert!(listed.known, "{listed:?}");
+    let ping = listed
+        .programs
+        .iter()
+        .find(|p| p.name.to_lowercase().contains(LONG_PROGRAM))
+        .unwrap_or_else(|| panic!("{LONG_PROGRAM} is not listed: {listed:?}"))
+        .clone();
+    assert!(is_running(ping.pid));
+    // Two windows ask to quit at once: both are told what ran, and it ends with the terminal.
+    let mut second = open(&endpoint).await;
+    let (one, other) = tokio::join!(shut_down(&mut first), shut_down(&mut second));
+    assert_eq!(one, other);
+    assert!(one.programs.iter().any(|p| p.pid == ping.pid), "{one:?}");
+    timeout(WAIT, core)
+        .await
+        .expect("the core did not stop")
+        .unwrap()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while is_running(ping.pid) {
+        assert!(
+            Instant::now() < deadline,
+            "{LONG_PROGRAM} is still running after shutdown"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Windows' own count of a console's processes (`console_clients`), from inside a real

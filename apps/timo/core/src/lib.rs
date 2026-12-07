@@ -22,6 +22,12 @@ use std::time::Duration;
 
 use timo_ipc::{BindError, Endpoint, Listener};
 use tokio::sync::Notify;
+use tokio::task::JoinSet;
+
+/// How long the core, once its terminal was ended, gives the connections still open to send
+/// what they have: the last output to a window still attached, the answer to a later
+/// `Shutdown`.
+const CLIENTS_WAIT: Duration = Duration::from_millis(500);
 
 pub use terminal::{ShellCommand, Terminal};
 
@@ -60,6 +66,8 @@ impl fmt::Display for ServeError {
 impl std::error::Error for ServeError {}
 
 /// Listens on `endpoint`, starts the shell and serves clients until one sends `Shutdown`.
+/// Then it stops listening, lets go of the terminal's clients (`Terminal::close_clients`), and
+/// waits up to `CLIENTS_WAIT` for the connections still open to send what they have.
 /// `counter` is the `timo-core` executable that counts what is attached to the terminal's
 /// console (`console_clients`): the core's own, `std::env::current_exe`.
 pub async fn serve(
@@ -72,20 +80,30 @@ pub async fn serve(
         Terminal::start(START_ROWS, START_COLS, command, counter).map_err(ServeError::Shell)?,
     );
     let stop = Arc::new(Notify::new());
+    let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok(conn) => {
-                    tokio::spawn(server::handle(conn, Arc::clone(&terminal), Arc::clone(&stop)));
+                    connections.spawn(server::handle(conn, Arc::clone(&terminal), Arc::clone(&stop)));
                 }
                 Err(e) => {
                     eprintln!("timo-core: accept failed: {e}");
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             },
-            () = stop.notified() => return Ok(()),
+            // A connection that ended is let go of.
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            () = stop.notified() => break,
         }
     }
+    drop(listener);
+    terminal.close_clients();
+    let _ = tokio::time::timeout(CLIENTS_WAIT, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    Ok(())
 }
 
 /// The shell of zm-docs DEC-0289 2-2.

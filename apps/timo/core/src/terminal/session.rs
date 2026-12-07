@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, SlavePty, native_pty_system};
 use timo_ipc::{ProgramInfo, Programs};
 
-use super::{Inner, lock, read_output, shell_ended};
+use super::{Earlier, Inner, lock, read_output, shell_ended};
 use crate::console_clients;
 use crate::procs::{self, Found, Liveness};
 
 pub(super) type ShellChild = Box<dyn portable_pty::Child + Send + Sync>;
 
-/// How long ending the terminal waits for what runs in it to end by itself.
+/// How long ending the terminal waits for its output to be read to the end and for what runs
+/// in it to end by itself.
 const END_WAIT: Duration = Duration::from_secs(2);
 
 /// What the terminal needs of the core's side of a PTY. Dropping it closes the console.
@@ -49,6 +50,8 @@ pub(super) struct Session {
     pub(super) process: Arc<Process>,
     /// The shell's process, if it could be read when it started.
     pub(super) shell: Option<ProgramInfo>,
+    /// Set once the output thread has read the PTY to its end.
+    pub(super) drained: Arc<Drained>,
 }
 
 /// The shell's process as the core holds it: to wait on it and end it.
@@ -115,6 +118,22 @@ impl Drained {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         done.unwrap_or(false)
     }
+
+    /// Waits until it is set or `deadline` passed. Whether it was set.
+    pub(super) fn wait_until(&self, deadline: Instant) -> bool {
+        let mut done = lock(&self.done);
+        while done.is_none() {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            done = self
+                .changed
+                .wait_timeout(done, left)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+        }
+        true
+    }
 }
 
 pub(super) fn other(error: impl std::fmt::Display) -> io::Error {
@@ -180,6 +199,7 @@ pub(super) fn spawn_session(
             input: served.input,
             process: served.process,
             shell: served.shell,
+            drained: served.drained,
         }),
         Err((error, child)) => {
             if let Some(child) = child {
@@ -249,6 +269,7 @@ struct Served {
     input: mpsc::Sender<Vec<u8>>,
     process: Arc<Process>,
     shell: Option<ProgramInfo>,
+    drained: Arc<Drained>,
 }
 
 /// Starts the threads of one shell (see the module comment of `terminal`). On failure the
@@ -313,11 +334,12 @@ fn serve_session(
     }
 
     let (exit_shared, exit_process) = (Arc::clone(shared), Arc::clone(&process));
+    let exit_drained = Arc::clone(&drained);
     // The thread keeps the child, and with it portable-pty's handle on the shell, until the
     // shell's end has been dealt with.
     let waited = start_with("timo-shell-wait", child, move |_child: ShellChild| {
         let end = wait_for_shell(&exit_process);
-        shell_ended(&exit_shared, generation, end, &drained, || {
+        shell_ended(&exit_shared, generation, end, &exit_drained, || {
             left_attached(&exit_shared, generation, &exit_process, counter.as_deref())
         });
     });
@@ -328,29 +350,34 @@ fn serve_session(
         input,
         process,
         shell,
+        drained,
     })
 }
 
 /// How many programs are attached to the console of a shell that ended, None if that cannot
 /// be found out: those the core finds itself, and if it finds none or cannot say, those
-/// Windows counts (`console_clients`). Only those are left on the console: closing it would
-/// tell them to close. A program the shell started that is not attached to the console, such
-/// as a window it opened, does not keep the terminal.
+/// Windows counts (`console_clients`), and if Windows counts none, those the core finds once
+/// more (see `console_clients::attached`). Only those are left on the console: closing it
+/// would tell them to close. A program the shell started that is not attached to the console,
+/// such as a window it opened, does not keep the terminal; it is listed under the shell that
+/// ended (`Earlier`).
 fn left_attached(
     shared: &Mutex<Inner>,
     generation: u64,
     process: &Process,
     counter: Option<&Path>,
 ) -> Option<usize> {
-    let found = process
-        .console()
-        .and_then(procs::Console::members)
-        .map(|members| members.len());
+    let found = || {
+        process
+            .console()
+            .and_then(procs::Console::members)
+            .map(|members| members.len())
+    };
     console_clients::attached(found, || {
         console_clients::count(counter?, |command| {
             let inner = lock(shared);
             match &inner.session {
-                Some(session) if inner.generation == generation => session.pty.spawn(command),
+                Some(session) if inner.serves(generation) => session.pty.spawn(command),
                 _ => Err(io::Error::other("the terminal was taken")),
             }
         })
@@ -376,6 +403,7 @@ pub(super) struct Quit {
     /// What ran in the terminal when it was taken, once the request accepted listed it.
     listed: Mutex<Option<Programs>>,
     changed: Condvar,
+    /// Set once the request accepted finished ending the terminal, or gave up listing.
     finished: Drained,
 }
 
@@ -415,18 +443,35 @@ fn unknown() -> Programs {
 }
 
 /// Held by the request accepted while it lists what runs. If it never says what it found,
-/// it says that what ran is not known, so the requests waiting for the list go on.
-pub(super) struct Listing(Arc<Quit>);
+/// it says that what ran is not known and that the end is over, so the requests waiting for
+/// the list or the end go on: nothing will end the terminal after it.
+pub(super) struct Listing {
+    quit: Arc<Quit>,
+    said: bool,
+}
 
 impl Listing {
     pub(super) fn new(quit: &Arc<Quit>) -> Self {
-        Self(Arc::clone(quit))
+        Self {
+            quit: Arc::clone(quit),
+            said: false,
+        }
+    }
+
+    /// Says what was found; the end is now the caller's to finish.
+    fn found(mut self, programs: Programs) -> Done {
+        self.quit.set_listed(programs);
+        self.said = true;
+        Done(Arc::clone(&self.quit))
     }
 }
 
 impl Drop for Listing {
     fn drop(&mut self) {
-        self.0.set_listed(unknown());
+        if !self.said {
+            self.quit.set_listed(unknown());
+            self.quit.finished.set_failed();
+        }
     }
 }
 
@@ -453,6 +498,8 @@ enum End {
         session: Option<Session>,
         /// What ran in the terminal when it was taken; None if that could not be found out.
         found: Option<Vec<Found>>,
+        /// Shells that ended before, for the programs they left (`Earlier`).
+        earlier: Vec<Earlier>,
         done: Done,
     },
     /// Another request was accepted first: this one waits until that one finished.
@@ -464,18 +511,18 @@ impl Ending {
     pub(super) fn owner(
         session: Option<Session>,
         found: Option<Vec<Found>>,
+        earlier: Vec<Earlier>,
         listing: Listing,
     ) -> Self {
         let programs = super::programs(found.as_deref());
-        let quit = Arc::clone(&listing.0);
-        quit.set_listed(programs.clone());
-        drop(listing);
+        let done = listing.found(programs.clone());
         Self {
             programs,
             end: End::Owner {
                 session,
                 found,
-                done: Done(quit),
+                earlier,
+                done,
             },
         }
     }
@@ -498,11 +545,10 @@ impl Ending {
             End::Owner {
                 session,
                 found,
+                earlier,
                 done,
             } => {
-                if let Some(session) = session {
-                    end_session(session, found.as_deref().unwrap_or_default());
-                }
+                end_session(session, found.as_deref().unwrap_or_default(), &earlier);
                 drop(done);
             }
         }
@@ -510,41 +556,50 @@ impl Ending {
 }
 
 /// Ends the terminal. The person agreed to end everything that runs in it (zm-docs DEC-0300).
-/// 1. End the shell through its handle. PowerShell's line editor (PSReadLine) writes each
-///    command to the history file when it runs it, by default, so no history waits for the
-///    shell's own end.
-/// 2. Close the console: each program still attached to it is told to close.
-/// 3. Wait up to two seconds for the programs listed to end.
+/// Steps 1 to 3 are for a shell that still holds the terminal (`session`); there is none once
+/// the shell ended and its console closed.
+/// 1. End the shell through its handle. No end of PowerShell saves what PSReadLine keeps for
+///    its own end (`SaveAtExit`), not even `exit` (see README); by default it writes each
+///    command when it runs it.
+/// 2. Close the console: each program still attached to it is told to close, and Windows
+///    ends it (`CTRL_CLOSE_EVENT`).
+/// 3. Wait, for up to two seconds in all, until the terminal's output has been read to its
+///    end, so the windows and the record get it, and until the programs listed ended.
 /// 4. End the programs under the shell that still run, each through a handle its start time
 ///    was checked on: those listed, and those found under the shell now, since a program may
-///    have started another meanwhile. The core's handle on the shell keeps its pid, so what
-///    is found under it was started by it (`procs::under_held`).
+///    have started another meanwhile; the same under each shell that ended before
+///    (`earlier`). The core's handle on each shell keeps its pid, so what is found under it
+///    has that shell for its parent (`procs::under_held`).
 ///
 /// A program found only through the console (`procs::Found::descendant` is false) is never
-/// ended directly: that it was attached does not show that Timo started it, and closing the
-/// console told it to close.
-fn end_session(session: Session, found: &[Found]) {
-    let Session {
-        pty,
-        input,
-        process,
-        shell,
-    } = session;
-    process.end();
-    drop(input);
-    drop(pty);
+/// ended directly: closing the console told it to close.
+fn end_session(session: Option<Session>, found: &[Found], earlier: &[Earlier]) {
+    let deadline = Instant::now() + END_WAIT;
+    let (process, shell) = match session {
+        Some(Session {
+            pty,
+            input,
+            process,
+            shell,
+            drained,
+        }) => {
+            process.end();
+            drop(input);
+            drop(pty);
+            let _ = drained.wait_until(deadline);
+            (Some(process), shell)
+        }
+        None => (None, None),
+    };
     let listed: Vec<ProgramInfo> = found.iter().map(|f| f.program.clone()).collect();
-    wait_until_ended(&listed);
+    wait_until_ended(&listed, deadline);
     let mut targets: Vec<ProgramInfo> = found
         .iter()
         .filter(|f| f.descendant)
         .map(|f| f.program.clone())
         .collect();
-    for program in shell
-        .as_ref()
-        .and_then(procs::under_held)
-        .unwrap_or_default()
-    {
+    let shells = shell.iter().chain(earlier.iter().map(|e| &e.shell));
+    for program in shells.filter_map(procs::under_held).flatten() {
         if !targets.contains(&program) {
             targets.push(program);
         }
@@ -552,12 +607,11 @@ fn end_session(session: Session, found: &[Found]) {
     for program in &targets {
         procs::kill(program);
     }
-    // Until here the shell's pid is its own.
+    // Until here each shell's pid is its own.
     drop(process);
 }
 
-fn wait_until_ended(programs: &[ProgramInfo]) {
-    let deadline = Instant::now() + END_WAIT;
+fn wait_until_ended(programs: &[ProgramInfo], deadline: Instant) {
     while Instant::now() < deadline
         && programs
             .iter()

@@ -9,12 +9,18 @@
 //! console.
 //!
 //! So the core starts `timo-core` again in the console, with `COUNT_ARGUMENT` alone:
-//! 1. That process ignores Ctrl+C, so a key typed meanwhile does not end it.
+//! 1. That process ignores Ctrl+C, so a key typed meanwhile does not end it. If it cannot, it
+//!    ends with 1 at once.
 //! 2. It asks Windows for the console's processes, itself included.
-//! 3. It ends with `COUNTED` plus the count without itself. It writes nothing, so the terminal
-//!    shows nothing of it.
+//! 3. It ends with `COUNTED` plus the count without itself. It writes nothing, also when
+//!    something fails, so the terminal shows nothing of it.
 //!
 //! The core waits up to two seconds for it. Any other end, or none, counts as not known.
+//!
+//! While that process runs, another program could attach to the console through it
+//! (`AttachConsole` with its pid) after it counted. So when Windows counts none, the core
+//! looks once more itself, after that process ended (`attached`). What it cannot open and
+//! attached in those few milliseconds is not seen (hardening backlog H-144).
 
 use std::io;
 use std::path::Path;
@@ -36,12 +42,14 @@ const COUNT_WAIT: Duration = Duration::from_secs(2);
 
 /// Run in a `timo-core` started with `COUNT_ARGUMENT` inside a terminal's console: never
 /// returns. Ends with `COUNTED` plus how many other processes are attached to the console, or
-/// with 1 if Windows did not say.
+/// with 1 if it cannot ignore Ctrl+C or Windows did not say.
 pub fn count_and_exit() -> ! {
     use windows_sys::Win32::System::Console::{GetConsoleProcessList, SetConsoleCtrlHandler};
 
     // SAFETY: plain call; no handler and TRUE: this process ignores Ctrl+C.
-    unsafe { SetConsoleCtrlHandler(None, 1) };
+    if unsafe { SetConsoleCtrlHandler(None, 1) } == 0 {
+        std::process::exit(1);
+    }
     let mut pids = [0u32; 64];
     // SAFETY: the buffer holds `pids.len()` ids. A list longer than that is not stored, but
     // its length is still returned, and only the length is used.
@@ -81,14 +89,22 @@ pub fn count(
     None
 }
 
-/// How many programs are attached to the console, from what the core found itself (`found`,
-/// None if it could not find out) and Windows' own count (`counted`, asked only when needed).
-/// A program the core found is attached, so a count of one or more stands. None or zero may
-/// have missed a program the core cannot open, so then only Windows' count says.
-pub fn attached(found: Option<usize>, counted: impl FnOnce() -> Option<usize>) -> Option<usize> {
-    match found {
-        Some(n) if n > 0 => Some(n),
-        _ => counted(),
+/// How many programs are attached to the console, from what the core finds itself (`found`,
+/// None if it cannot find out) and Windows' own count (`counted`, asked only when needed).
+/// 1. A program the core found is attached, so a count of one or more stands.
+/// 2. None or zero may have missed a program the core cannot open, so then Windows counts.
+/// 3. If Windows counts none, the core looks once more: a program may have attached through
+///    the counting process after it counted. One the core finds then stands.
+pub fn attached(
+    mut found: impl FnMut() -> Option<usize>,
+    counted: impl FnOnce() -> Option<usize>,
+) -> Option<usize> {
+    if let Some(n) = found().filter(|n| *n > 0) {
+        return Some(n);
+    }
+    match counted()? {
+        0 => Some(found().unwrap_or(0)),
+        n => Some(n),
     }
 }
 
@@ -107,13 +123,28 @@ mod tests {
         assert_eq!(decode(None), None);
     }
 
+    /// What the core finds, one answer per look.
+    fn looks(answers: &[Option<usize>]) -> impl FnMut() -> Option<usize> {
+        let mut answers = answers.iter().copied();
+        move || answers.next().expect("looked once too often")
+    }
+
     #[test]
     fn windows_is_asked_unless_the_core_found_a_program_itself() {
         let never = || panic!("not asked");
-        assert_eq!(attached(Some(2), never), Some(2));
+        assert_eq!(attached(looks(&[Some(2)]), never), Some(2));
         // The core found none, or could not find out: a program it cannot open may be there.
-        assert_eq!(attached(Some(0), || Some(1)), Some(1));
-        assert_eq!(attached(None, || Some(0)), Some(0));
-        assert_eq!(attached(Some(0), || None), None);
+        assert_eq!(attached(looks(&[Some(0)]), || Some(1)), Some(1));
+        assert_eq!(attached(looks(&[Some(0)]), || None), None);
+    }
+
+    #[test]
+    fn a_program_that_attached_after_windows_counted_none_is_found() {
+        // It attached through the counting process after that process counted.
+        assert_eq!(attached(looks(&[Some(0), Some(1)]), || Some(0)), Some(1));
+        assert_eq!(attached(looks(&[None, Some(1)]), || Some(0)), Some(1));
+        // Nothing attached: the console may close.
+        assert_eq!(attached(looks(&[Some(0), Some(0)]), || Some(0)), Some(0));
+        assert_eq!(attached(looks(&[None, None]), || Some(0)), Some(0));
     }
 }
