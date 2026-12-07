@@ -379,3 +379,34 @@ fn what_the_person_may_not_have_seen_is_kept() {
     assert!(told(None, |_| unreachable!("nothing to show")));
     assert!(peek_kept().programs.is_empty());
 }
+
+/// A core this window started is offered to end when its channel stays busy, not only when
+/// it took the connection and did not answer (round 18 of the PR #64 review, finding 210). A
+/// stuck channel of another process is not, nor a core that closed the connection: the
+/// process behind it may be another.
+#[test]
+fn a_core_this_window_started_is_offered_to_end_when_it_cannot_be_reached() {
+    let own = || {
+        Some(OwnCore {
+            pid: 7,
+            process: None,
+        })
+    };
+    let busy = ReachError::Connect(ConnectError::Io(std::io::Error::from_raw_os_error(231)));
+    assert!(core_client::describe(&busy).contains("바빠"));
+    let pid = |error: &ReachError, by_pid: fn(Option<u32>) -> Option<OwnCore>| {
+        own_unreachable(error, by_pid, own).map(|core| core.pid)
+    };
+    assert_eq!(pid(&busy, |_| None), Some(7));
+    assert_eq!(pid(&ReachError::Closed, |_| None), None);
+    let stuck = ReachError::NoAnswer { core_pid: Some(9) };
+    assert_eq!(pid(&stuck, |_| None), None, "another process holds it");
+    assert_eq!(
+        pid(&stuck, |pid| pid.map(|pid| OwnCore { pid, process: None })),
+        Some(9)
+    );
+    assert!(
+        own_unreachable(&busy, |_| None, || None).is_none(),
+        "none started"
+    );
+}

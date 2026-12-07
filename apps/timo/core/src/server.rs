@@ -120,23 +120,35 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>, a
                         terminal.input(&bytes);
                         Ok(())
                     }
-                    Frame::Control(Control::Attach {}) => match terminal.attach() {
-                        Some(attachment) => {
-                            subscribed.get_or_insert_with(|| Subscribed::new(&attached));
-                            events = Some(attachment.events);
-                            send_record(&mut conn, attachment.record, attachment.problems).await
+                    // Counted before the terminal can attach it, so an end that lets go of the
+                    // clients after this attach waits for this connection too. Counted after,
+                    // an end could take place in between, find no connection counted and exit
+                    // before this window had the rest (round 18 of the PR #64 review, finding
+                    // 207). A connection that is refused, and was not attached before, gives
+                    // its count back.
+                    Frame::Control(Control::Attach {}) => {
+                        subscribed.get_or_insert_with(|| Subscribed::new(&attached));
+                        match terminal.attach() {
+                            Some(attachment) => {
+                                events = Some(attachment.events);
+                                send_record(&mut conn, attachment.record, attachment.problems).await
+                            }
+                            // The terminal is being ended: the client is told why, and is not
+                            // attached (round 13 of the PR #64 review, finding 156). It gets
+                            // no output. What it may still send (round 14, finding 170): keys,
+                            // which are dropped; a size, which changes nothing;
+                            // `QueryPrograms`, which is answered unknown; `Attach`, which gets
+                            // this answer again; and `Shutdown`, which waits for the same end
+                            // and gets its answers.
+                            None => {
+                                if events.is_none() {
+                                    subscribed = None;
+                                }
+                                let message = ATTACH_WHILE_ENDING.into();
+                                send(&mut conn, Control::Error { message }).await
+                            }
                         }
-                        // The terminal is being ended: the client is told why, and is not
-                        // attached (round 13 of the PR #64 review, finding 156). It gets no
-                        // output. What it may still send (round 14, finding 170): keys, which
-                        // are dropped; a size, which changes nothing; `QueryPrograms`, which
-                        // is answered unknown; `Attach`, which gets this answer again; and
-                        // `Shutdown`, which waits for the same end and gets its answers.
-                        None => {
-                            let message = ATTACH_WHILE_ENDING.into();
-                            send(&mut conn, Control::Error { message }).await
-                        }
-                    },
+                    }
                     Frame::Control(Control::Resize { cols, rows }) => match terminal.resize(rows, cols) {
                         Ok(()) => Ok(()),
                         Err(e) => {

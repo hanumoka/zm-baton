@@ -105,6 +105,7 @@ fn terminal_with(drained: Arc<Drained>) -> (Terminal, mpsc::Receiver<Vec<u8>>, P
         job: Arc::new(Job::new().unwrap()),
         list_pause: Duration::ZERO,
         lists_made: std::sync::atomic::AtomicUsize::new(0),
+        attach_pause: Duration::ZERO,
     };
     (terminal, keys, seen)
 }

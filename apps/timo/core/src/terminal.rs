@@ -102,6 +102,9 @@ pub struct Terminal {
     /// How many lists `running_programs` began, in tests.
     #[cfg(test)]
     lists_made: std::sync::atomic::AtomicUsize,
+    /// How long `attach` waits once it attached, before it returns: a slow attach, in tests.
+    #[cfg(test)]
+    attach_pause: std::time::Duration,
 }
 
 struct Inner {
@@ -392,6 +395,8 @@ impl Terminal {
             list_pause: std::time::Duration::ZERO,
             #[cfg(test)]
             lists_made: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            attach_pause: std::time::Duration::ZERO,
         })
     }
 
@@ -400,18 +405,23 @@ impl Terminal {
     /// be given the output to its end, since the core lets go of its clients soon after (round
     /// 13 of the PR #64 review, finding 156).
     pub fn attach(&self) -> Option<Attachment> {
-        let mut inner = lock(&self.shared);
-        if inner.quit.is_some() {
-            return None;
-        }
-        let record = inner.record.clone();
-        let (sender, events) = unbounded_channel();
-        inner.subscribers.push(sender);
-        Some(Attachment {
-            record,
-            events,
-            problems: inner.problems.clone(),
-        })
+        let attachment = {
+            let mut inner = lock(&self.shared);
+            if inner.quit.is_some() {
+                return None;
+            }
+            let record = inner.record.clone();
+            let (sender, events) = unbounded_channel();
+            inner.subscribers.push(sender);
+            Attachment {
+                record,
+                events,
+                problems: inner.problems.clone(),
+            }
+        };
+        #[cfg(test)]
+        std::thread::sleep(self.attach_pause);
+        Some(attachment)
     }
 
     /// Changes the size, and tells every client at this place in the output. The programs

@@ -271,14 +271,12 @@ fn unidentified(app: &AppHandle, mut core: Core, shown: &Shown) -> bool {
     false
 }
 
-/// The core could not be reached. A core this window started that took the connection but
-/// does not answer is stuck, and ending it is offered at once (DEC-0290 2). Otherwise only
-/// the window and the tray icon can be closed. Returns whether to end the app.
+/// The core could not be reached. If it is the core this window started, ending it is offered
+/// at once (DEC-0290 2, `own_unreachable`). Otherwise only the window and the tray icon can be
+/// closed. Returns whether to end the app.
 fn unreachable_core(app: &AppHandle, error: ReachError) -> bool {
     let reason = core_client::describe(&error);
-    if let ReachError::NoAnswer { core_pid } = error
-        && let Some(own) = core_client::own_core(core_pid)
-    {
+    if let Some(own) = own_unreachable(&error, core_client::own_core, core_client::started_core) {
         return stuck(app, &reason, &own);
     }
     let text = format!(
@@ -286,6 +284,29 @@ fn unreachable_core(app: &AppHandle, error: ReachError) -> bool {
          {reason}\n\n창과 트레이 아이콘만 닫을까요? 코어는 끝내지 못합니다."
     );
     closing(app, confirm(app, &text, "닫기"))
+}
+
+/// The core this window started, when it could not be reached:
+/// 1. the one that took the connection and did not answer (`by_pid`, the process behind the
+///    channel);
+/// 2. with the channel busy for two seconds, the one this window process holds (`started`).
+///    A core that ends lets go of its listener first, and the connections it still serves
+///    keep the channel busy; such a core was offered only to close the window and the tray
+///    (round 18 of the PR #64 review, finding 210). No connection was made, so, as when the
+///    channel is not open (`NO_CHANNEL_OWN`), the process behind it is not known.
+///
+/// A core that refused the connection or closed it is not offered: the process behind the
+/// channel may not be this window's core, and the question would name the wrong one.
+fn own_unreachable(
+    error: &ReachError,
+    by_pid: impl FnOnce(Option<u32>) -> Option<OwnCore>,
+    started: impl FnOnce() -> Option<OwnCore>,
+) -> Option<OwnCore> {
+    match error {
+        ReachError::NoAnswer { core_pid } => by_pid(*core_pid),
+        error if error.busy() => started(),
+        _ => None,
+    }
 }
 
 /// Offers to end a core this window started that cannot be asked to end.

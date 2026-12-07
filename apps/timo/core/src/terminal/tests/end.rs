@@ -663,3 +663,68 @@ async fn a_connection_gets_one_list_at_a_time_in_turn() {
     drop(conn);
     server.await.unwrap();
 }
+
+/// A window the terminal attached just before the end is counted before the end lets go of
+/// the clients, so the core waits for it to have the rest and close (round 18 of the PR #64
+/// review, finding 207). Before, it was counted only once `attach` returned: an end in between
+/// found no window counted, and the core went without sending it `Ended`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_attached_as_the_end_comes_is_waited_for() {
+    use futures_util::{SinkExt, StreamExt};
+    use timo_ipc::{Control, Frame, FrameCodec, PROTOCOL_VERSION};
+    use tokio_util::codec::Framed;
+
+    let (mut terminal, _keys, _seen) = terminal();
+    terminal.attach_pause = Duration::from_millis(500);
+    let terminal = Arc::new(terminal);
+    let attached = crate::server::attached();
+    let (client, core) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(crate::server::handle(
+        Box::new(core),
+        Arc::clone(&terminal),
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::clone(&attached),
+    ));
+    let mut conn = Framed::new(client, FrameCodec::new());
+    let hello = Control::Hello {
+        protocol: PROTOCOL_VERSION,
+        client: "test".into(),
+    };
+    conn.send(Frame::Control(hello)).await.unwrap();
+    conn.send(Frame::Control(Control::Attach {})).await.unwrap();
+    // The terminal attached it, and `attach` has not returned yet.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let ending = Arc::clone(&terminal);
+    tokio::task::spawn_blocking(move || {
+        assert!(ending.begin_end().finish());
+        ending.close_clients();
+    })
+    .await
+    .unwrap();
+    let mut count = attached.subscribe();
+    let waited = tokio::time::timeout(
+        Duration::from_millis(100),
+        count.wait_for(|count| *count == 0),
+    )
+    .await
+    .is_ok();
+    assert!(!waited, "the end did not wait for the window");
+
+    let mut told = Vec::new();
+    while let Some(Ok(Frame::Control(control))) = conn.next().await {
+        let ended = control == Control::Ended;
+        told.push(control);
+        if ended {
+            break;
+        }
+    }
+    assert!(told.contains(&Control::Live), "{told:?}");
+    assert_eq!(told.last(), Some(&Control::Ended), "{told:?}");
+    drop(conn);
+    tokio::time::timeout(Duration::from_secs(5), count.wait_for(|count| *count == 0))
+        .await
+        .expect("let go of once the window closed")
+        .unwrap();
+    server.await.unwrap();
+}

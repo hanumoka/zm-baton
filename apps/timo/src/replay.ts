@@ -43,6 +43,16 @@ export function resizeAt(term: Writable, cols: number, rows: number, current: ()
  * must not make the next one live.
  */
 export function endRecord(term: Writable, current: () => boolean, done: () => void): void {
+  whenRead(term, current, done);
+}
+
+/**
+ * Runs `done` once xterm.js read everything written before, if `current()` still says the
+ * connection is the window's. The end of a connection waits for it, so what the connection
+ * wrote before, a size change too, takes place first (round 18 of the PR #64 review, finding
+ * 208).
+ */
+export function whenRead(term: Writable, current: () => boolean, done: () => void): void {
   term.write(NOTHING, () => {
     if (current()) done();
   });

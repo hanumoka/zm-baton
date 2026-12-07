@@ -72,4 +72,13 @@ describe('notice', () => {
     const lines = [1, 2].map((y) => buffer.getLine(y)!.translateToString(true));
     expect(lines.join('')).toBe('[Enter ok]');
   });
+
+  it('is readable in a scroll region of two lines, in origin mode (round 18, finding 212)', async () => {
+    const term = new Terminal({ cols: 8, rows: 6, allowProposedApi: true });
+    await write(term, '\x1b[?6h\x1b[2;3rab');
+    await write(term, notice('Enter ok'));
+    const buffer = term.buffer.active;
+    const shown = [0, 1, 2, 3, 4, 5].map((y) => buffer.getLine(y)!.translateToString(true));
+    expect(shown.join('')).toContain('[Enter ok]');
+  });
 });

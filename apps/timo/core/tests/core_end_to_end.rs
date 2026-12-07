@@ -630,7 +630,11 @@ async fn started_outside_the_console() {
 /// it reads, also when it is not the window that asked to end: the core tells it that it had
 /// all of the output (`Ended`) and exits only once it closed its connection (round 17 of the
 /// PR #64 review, finding 197: such a window got 73,728 of 1,048,589 bytes in the half second
-/// the core gave its connections).
+/// the core gave its connections). Both windows are live before the output starts, so from
+/// the start marker on they get the same frames: the slow window's bytes are compared with the
+/// fast window's, through the end and what the shell wrote after the end was asked for, and
+/// the fast window is let go of first, so the core waits for the slow one alone (round 18,
+/// finding 214).
 #[test]
 fn a_window_attached_at_the_end_gets_all_of_the_last_output_however_slowly_it_reads() {
     within_two_minutes(a_slow_window_gets_the_last_output());
@@ -642,19 +646,48 @@ async fn a_slow_window_gets_the_last_output() {
         let endpoint = endpoint.clone();
         tokio::spawn(async move { serve(&endpoint, default_shell()).await })
     };
-    // A window that reads at once, to see when the output is all there.
     let mut fast = open(&endpoint).await;
-    let mut screen = attach(&mut fast).await;
-    // A window that reads nothing until well after the core took the end.
+    attach(&mut fast).await;
+    // Live, then it reads nothing until well after the core took the end.
     let mut slow = open(&endpoint).await;
     slow.send(Frame::Control(Control::Attach {})).await.unwrap();
-    // About a megabyte of output, then a marker the typed line does not show.
+    timeout(WAIT, async {
+        while let Some(Ok(frame)) = slow.next().await {
+            if frame == Frame::Control(Control::Live) {
+                return;
+            }
+        }
+        panic!("the slow window was not attached");
+    })
+    .await
+    .expect("no Live for the slow window");
+    // About a megabyte of numbered lines between two markers the typed line does not show,
+    // then a line every 10 ms until the terminal ends.
     fast.send(Frame::Input(
-        "1..16000 | % { 'x' * 60 }; 'timo-' + 'end-197'\r".into(),
+        "'timo-' + 'start-214'; 1..16000 | % { '{0:d5} {1}' -f $_, ('x' * 54) }; \
+         'timo-' + 'mid-214'; while ($true) { 'after'; Start-Sleep -Milliseconds 10 }\r"
+            .into(),
     ))
     .await
     .unwrap();
-    read_until(&mut fast, &mut screen, |text| text.contains("timo-end-197")).await;
+    let mut fast_bytes = Vec::new();
+    timeout(WAIT, async {
+        loop {
+            match fast.next().await {
+                Some(Ok(Frame::Output(output))) => {
+                    fast_bytes.extend_from_slice(&output);
+                    let tail = fast_bytes.len().saturating_sub(output.len() + 16);
+                    if find(&fast_bytes[tail..], b"timo-mid-214").is_some() {
+                        return;
+                    }
+                }
+                Some(Ok(_)) => {}
+                other => panic!("the fast window ended: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the output did not come");
 
     let mut asking = open(&endpoint).await;
     shut_down(&mut asking).await;
@@ -662,17 +695,58 @@ async fn a_slow_window_gets_the_last_output() {
         finished(&mut asking).await,
         "the output was read to its end"
     );
-    // Four times the half second the core gave its connections before.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let fast_bytes = until_ended(&mut fast, fast_bytes).await;
+    drop(fast);
+    // Twice the half second the core gave its connections before.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(
         !core.is_finished(),
-        "the core waits for the windows attached"
+        "the core waits for the slow window alone"
     );
+    let slow_bytes = until_ended(&mut slow, Vec::new()).await;
+    let from = |bytes: &[u8]| {
+        let at = find(bytes, b"timo-start-214").expect("no start marker");
+        bytes[at..].to_vec()
+    };
+    let (fast_part, slow_part) = (from(&fast_bytes), from(&slow_bytes));
+    assert!(fast_part.len() > 900_000, "{} bytes", fast_part.len());
+    assert!(find(&fast_part, b"timo-mid-214").is_some());
+    assert!(
+        find(&fast_part, b"after").is_some(),
+        "no output after the marker"
+    );
+    assert!(
+        slow_part == fast_part,
+        "the slow window got {} bytes from the start marker, the fast one {}; they differ from \
+         byte {}",
+        slow_part.len(),
+        fast_part.len(),
+        slow_part
+            .iter()
+            .zip(&fast_part)
+            .position(|(a, b)| a != b)
+            .unwrap_or(slow_part.len().min(fast_part.len()))
+    );
+    drop(slow);
+    timeout(WAIT, core)
+        .await
+        .expect("the core did not stop once the windows closed")
+        .unwrap()
+        .unwrap();
+}
 
-    let mut bytes = Vec::new();
+/// Where `needle` first is in `bytes`.
+fn find(bytes: &[u8], needle: &[u8]) -> Option<usize> {
+    bytes
+        .windows(needle.len())
+        .position(|piece| piece == needle)
+}
+
+/// Reads `conn` until the core says the output ended, and returns `bytes` with the output.
+async fn until_ended(conn: &mut Conn, mut bytes: Vec<u8>) -> Vec<u8> {
     timeout(WAIT, async {
         loop {
-            match slow.next().await {
+            match conn.next().await {
                 Some(Ok(Frame::Output(output))) => bytes.extend_from_slice(&output),
                 Some(Ok(Frame::Control(Control::Ended))) => return,
                 Some(Ok(_)) => {}
@@ -681,29 +755,6 @@ async fn a_slow_window_gets_the_last_output() {
         }
     })
     .await
-    .expect("the slow window was not told that the output ended");
-    let marker = b"timo-end-197";
-    assert!(
-        bytes.windows(marker.len()).any(|piece| piece == marker),
-        "the last output is missing from {} bytes",
-        bytes.len()
-    );
-    assert!(bytes.len() > 900_000, "{} bytes", bytes.len());
-    timeout(WAIT, async {
-        while let Some(Ok(frame)) = fast.next().await {
-            if frame == Frame::Control(Control::Ended) {
-                return;
-            }
-        }
-        panic!("the fast window was not told that the output ended");
-    })
-    .await
-    .expect("no Ended for the fast window");
-    drop(slow);
-    drop(fast);
-    timeout(WAIT, core)
-        .await
-        .expect("the core did not stop once the windows closed")
-        .unwrap()
-        .unwrap();
+    .expect("not told that the output ended");
+    bytes
 }

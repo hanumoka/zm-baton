@@ -107,6 +107,14 @@ impl ReachError {
     fn not_running(&self) -> bool {
         matches!(self, Self::Connect(ConnectError::NotRunning))
     }
+
+    /// Every instance of the channel stayed in use for the two seconds `connect` waits.
+    pub fn busy(&self) -> bool {
+        let Self::Connect(ConnectError::Io(e)) = self else {
+            return false;
+        };
+        e.raw_os_error() == Some(ERROR_PIPE_BUSY)
+    }
 }
 
 /// Connects to this user's core if it is running. Never starts one.
@@ -178,8 +186,10 @@ pub async fn connect_or_start() -> Result<Core, String> {
         return Err(why);
     }
     windows_supported(timo_core::conpty::Release::find)?;
+    // Only that the channel is not open is known (round 18 of the PR #64 review, finding 210).
     if started_core().is_some() {
-        return Err("앞서 띄운 티모 코어가 아직 통로를 열지 않았습니다. \
+        return Err("앞서 띄운 티모 코어의 통로가 열려 있지 않습니다. \
+                    코어가 아직 통로를 열지 못했거나, 끝나는 중이라 통로를 닫았을 수 있습니다. \
                     트레이의 「완전히 종료」로 끝낸 뒤 다시 열어 주세요."
             .into());
     }
@@ -200,6 +210,9 @@ pub async fn connect_or_start() -> Result<Core, String> {
     }
 }
 
+/// `ERROR_PIPE_BUSY`: every instance of the named pipe is in use.
+const ERROR_PIPE_BUSY: i32 = 231;
+
 /// A sentence for the window about why the core could not be reached.
 pub fn describe(error: &ReachError) -> String {
     match error {
@@ -208,6 +221,12 @@ pub fn describe(error: &ReachError) -> String {
             "티모 코어의 통로가 이 사용자의 것이 아니어서 붙지 않았습니다. \
              다른 사용자가 같은 이름의 통로를 먼저 만들었을 수 있습니다. ({why})"
         ),
+        // Every instance of the channel is taken: a core that ends keeps serving the
+        // connections it has after it let go of its listener (round 18 of the PR #64 review,
+        // finding 210).
+        error if error.busy() => "티모 코어의 통로가 2초 동안 바빠 열리지 않았습니다. \
+                                  코어가 끝나는 중이라 새 연결을 받지 않을 수 있습니다."
+            .into(),
         ReachError::Connect(ConnectError::Io(e)) => {
             format!("티모 코어에 붙지 못했습니다. ({e})")
         }
