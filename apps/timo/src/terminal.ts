@@ -90,7 +90,7 @@ export class TerminalView {
   private readonly observer: ResizeObserver | null = null;
   /** What the input method gave up and xterm.js has yet to send (drawn terminals only). */
   private readonly composed: Composed | null = null;
-  /** Takes away the listener `composed` needs on the host. */
+  /** Takes away the listeners `composed` needs on the host. */
   private unlisten: (() => void) | null = null;
   /** The record has been read and the connection is open: keys and sizes go to the core. */
   private live = false;
@@ -181,17 +181,33 @@ export class TerminalView {
     if (host) {
       this.term.open(host);
       // After xterm.js's own listeners on its input box, which `open` added; and on the way to
-      // the box, before xterm.js's own listener empties it as it loses the keyboard.
+      // the box, before xterm.js's own listeners empty it as it loses the keyboard or once text
+      // was pasted.
       const box = this.term.textarea!;
       const composed = new Composed(box, (text) => this.input(text, textBytes));
       this.composed = composed;
       box.addEventListener('compositionstart', () => composed.start());
       box.addEventListener('compositionend', () => composed.end());
-      const leaving = (event: FocusEvent) => {
-        if (event.target === box) composed.leaving();
+      const emptying = (event: Event) => {
+        if (event.target === box) composed.emptying();
       };
-      host.addEventListener('blur', leaving, true);
-      this.unlisten = () => host.removeEventListener('blur', leaving, true);
+      // A right click puts the output selected in the box, selected: a syllable composed then
+      // took the place of that text, and xterm.js, which reads the syllable from the end of what
+      // was in the box, sent nothing of it. Before xterm.js's listener, the selection goes to
+      // its end, and the syllable comes after that text (round 25, finding 269).
+      const unselect = (event: Event) => {
+        if (event.target !== box || box.selectionStart === box.selectionEnd) return;
+        box.setSelectionRange(box.value.length, box.value.length);
+      };
+      const listened: [string, (event: Event) => void][] = [
+        ['blur', emptying],
+        ['paste', emptying],
+        ['compositionstart', unselect],
+      ];
+      for (const [type, listener] of listened) host.addEventListener(type, listener, true);
+      this.unlisten = () => {
+        for (const [type, listener] of listened) host.removeEventListener(type, listener, true);
+      };
       this.fit.fit();
       this.observer = new ResizeObserver(() => this.fitToWindow());
       this.observer.observe(host);

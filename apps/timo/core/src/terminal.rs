@@ -471,6 +471,16 @@ impl Terminal {
     /// 266): the size is handed over all the same. The console applies it on a thread of its
     /// own; where a program can still read the old size is in the hardening backlog (H-153).
     ///
+    /// Fewer rows than a line with text below the cursor needs are not handed over
+    /// (`Screens::would_cut`), whether the shell runs or not: the console and xterm.js would
+    /// both take that line away, and not the same way. Another process could still end the
+    /// shell between the question whether it ended and the change, and the line a program it
+    /// left wrote at the old size was gone from every window (round 25 of the PR #64 review,
+    /// finding 267). The columns asked for are handed over all the same, at the rows the
+    /// terminal has. The terminal then stays taller than the window, which scrolls, until the
+    /// rows asked for last no longer cut a line: they are handed over at the next size asked
+    /// for, or at the next keys a window sends (`input`).
+    ///
     /// The size asked for last is kept for the next shell whatever happens here: a console
     /// that is closing refuses it, and the next shell started at the old size (round 21,
     /// finding 233).
@@ -479,11 +489,24 @@ impl Terminal {
         if inner.quit.is_some() {
             return Ok(());
         }
-        let (rows, cols) = (rows.max(1), cols.max(1));
-        inner.wanted = Some((rows, cols));
+        inner.wanted = Some((rows.max(1), cols.max(1)));
+        self.hand_over(&mut inner)
+    }
+
+    /// Hands the size asked for last (`wanted`) to the console, as `resize` says: rows that
+    /// would cut a line are kept back.
+    fn hand_over(&self, inner: &mut Inner) -> io::Result<()> {
+        let Some((rows, cols)) = inner.wanted else {
+            return Ok(());
+        };
         let session = match &inner.session {
             Some(session) if !inner.left => session,
             _ => return Ok(()),
+        };
+        let rows = if rows < inner.rows && inner.screens.would_cut(rows) {
+            inner.rows
+        } else {
+            rows
         };
         if (rows, cols) == (inner.rows, inner.cols) {
             return Ok(());
@@ -511,10 +534,22 @@ impl Terminal {
     }
 
     /// Keys for the shell, or for what it left. Once Timo took the end, they are dropped.
+    /// Rows asked for and kept back because they would cut a line are handed over first, if
+    /// they no longer do (`resize`; round 25 of the PR #64 review, finding 267); so is a size
+    /// the console refused.
     pub fn input(&self, bytes: &[u8]) {
-        let inner = lock(&self.shared);
+        let mut inner = lock(&self.shared);
         if inner.quit.is_some() {
             return;
+        }
+        if inner
+            .wanted
+            .is_some_and(|wanted| wanted != (inner.rows, inner.cols))
+            && let Err(e) = self.hand_over(&mut inner)
+        {
+            inner.problem_once(format!(
+                "the window's size could not be handed to the console ({e})"
+            ));
         }
         if let Some(session) = &inner.session {
             let _ = session.input.send(bytes.to_vec());

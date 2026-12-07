@@ -52,13 +52,21 @@ fn suspend(handle: HANDLE) -> Suspended {
     }
 }
 
-/// Lets the threads `suspend` stopped go on. Err with Windows' status if it refused.
+/// Lets the threads `suspend` stopped go on. Ok also if the process ended or is ending
+/// (`STATUS_PROCESS_IS_TERMINATING`): nothing of it stays stopped, and a shell another process
+/// ended while it was held was told as one that could not go on (round 25 of the PR #64
+/// review, finding 274). Err with Windows' status if it refused three times: then the process
+/// stays stopped.
 fn resume(handle: HANDLE) -> Result<(), i32> {
-    // SAFETY: as in `suspend`.
-    match unsafe { NtResumeProcess(handle) } {
-        status if status >= 0 => Ok(()),
-        status => Err(status),
+    let mut status = 0;
+    for _ in 0..3 {
+        // SAFETY: as in `suspend`.
+        status = unsafe { NtResumeProcess(handle) };
+        if status >= 0 || status == STATUS_PROCESS_IS_TERMINATING {
+            return Ok(());
+        }
     }
+    Err(status)
 }
 
 /// A handle of the core's own on one process, and the console it is attached to once that
@@ -176,8 +184,8 @@ impl Hold {
         suspend(self.handle)
     }
 
-    /// Lets the threads `suspend` stopped go on. Err with Windows' status if it refused: then
-    /// they may stay stopped.
+    /// Lets the threads `suspend` stopped go on, also Ok once the process ended. Err with
+    /// Windows' status if it refused: then they stay stopped.
     pub fn resume(&self) -> Result<(), i32> {
         resume(self.handle)
     }
@@ -209,13 +217,15 @@ impl Stopped {
     }
 
     /// Lets every process stopped go on. Those Windows did not let go on, and why, as told to
-    /// the user: they may stay stopped.
+    /// the user: they stay stopped until the terminal ends (「종료」), or another program ends
+    /// them. One that ended meanwhile is not among them.
     pub fn go_on(&mut self) -> Vec<String> {
         let mut stuck = Vec::new();
         for (pid, handle) in self.processes.drain(..) {
             if let Err(status) = resume(handle) {
                 stuck.push(format!(
-                    "process {pid} could not be let go on (status {status:#010x})"
+                    "process {pid} could not be let go on (status {status:#010x}) and stays \
+                     stopped until the terminal ends"
                 ));
             }
             // SAFETY: a handle from OpenProcess, closed once.

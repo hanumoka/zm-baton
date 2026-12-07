@@ -1,109 +1,206 @@
 //! Folders of the end-to-end tests' own: made new and empty, and emptied of only what a test
 //! made in them (round 23 of the PR #64 review, finding 250).
 //!
-//! A file or folder is removed only through a handle on which Windows says it is the one the
-//! test made (its volume and its number there), and that handle deletes it: one that took its
-//! name meanwhile, of anyone else, is left as it is (round 24, finding 259).
+//! A folder or file is made new together with a handle on it, which the test keeps open: for a
+//! folder Windows makes it and hands over the handle in one call (`NtCreateFile`), and a new
+//! file comes with its handle. At the end each is opened again through that handle, not by its
+//! path, and removed through the handle so opened: what took its name meanwhile, of anyone
+//! else, is left as it is (round 24, finding 259; round 25, finding 268: the folder was told
+//! by a number read through its path after Windows made it, so a folder or file put in its
+//! place in between was taken for it). What cannot be removed is left and named on the test's
+//! error output, with no panic while a test is dropped (finding 275).
+//!
+//! The handle kept on the folder has no right to remove it: a shell started in the folder opens
+//! it without letting others remove it, and Windows would refuse that shell its folder. A
+//! handle opened by the number Windows gives a file on its volume (`OpenFileById`) cannot
+//! remove it either: Windows answers that a parameter is wrong (measured on Windows 26300).
 
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
-use std::path::{Path, PathBuf};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::Duration;
 
-use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileDispositionInfo, FileIdInfo, GetFileInformationByHandleEx, SetFileInformationByHandle,
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
 };
+use windows_sys::Win32::Foundation::{
+    ERROR_SHARING_VIOLATION, HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJECT_ATTRIBUTE_FLAGS,
+    RtlNtStatusToDosError, STATUS_OBJECT_NAME_COLLISION, UNICODE_STRING,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_ACCESS_RIGHTS, FILE_DISPOSITION_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, SYNCHRONIZE,
+    SetFileInformationByHandle,
+};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 /// A file the test of this module writes.
 const MARK: &str = "timo-e2e-mark";
 
-/// Which file or folder Windows says a handle is on: its volume, and its number there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Id {
-    volume: u64,
-    number: [u8; 16],
+/// Others may read, write, rename and remove what the test holds open: the shell runs in the
+/// folder, and the test's own removal opens it again.
+const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+/// The path Windows' own calls take for `path`, which is absolute: `\??\C:\…` or
+/// `\??\UNC\server\share\…`.
+fn nt_path(path: &Path) -> Vec<u16> {
+    let mut rest = path.components();
+    let start = match rest.next() {
+        Some(Component::Prefix(prefix)) => prefix,
+        _ => panic!("not an absolute path: {}", path.display()),
+    };
+    let mut out: Vec<u16> = r"\??\".encode_utf16().collect();
+    match start.kind() {
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {
+            out.extend(
+                start
+                    .as_os_str()
+                    .encode_wide()
+                    .skip_while(|&c| c == u16::from(b'\\')),
+            );
+            if let Prefix::VerbatimDisk(_) = start.kind() {
+                // `\\?\C:` → `C:`
+                out.drain(4..8);
+            }
+        }
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+            out.extend("UNC\\".encode_utf16());
+            out.extend(server.encode_wide());
+            out.push(u16::from(b'\\'));
+            out.extend(share.encode_wide());
+        }
+        _ => panic!("not a path the tests make folders in: {}", path.display()),
+    }
+    for part in rest {
+        match part {
+            Component::RootDir => {}
+            Component::Normal(name) => {
+                out.push(u16::from(b'\\'));
+                out.extend(name.encode_wide());
+            }
+            _ => panic!("not a plain path: {}", path.display()),
+        }
+    }
+    out
 }
 
-fn id_of(file: &File) -> Id {
+/// Opens `name`, or, with `root` and an empty name, what `root` is open on again (`NtCreateFile`).
+fn nt_open(
+    root: HANDLE,
+    name: &[u16],
+    flags: OBJECT_ATTRIBUTE_FLAGS,
+    access: FILE_ACCESS_RIGHTS,
+    disposition: u32,
+    options: u32,
+) -> Result<OwnedHandle, NTSTATUS> {
+    let bytes = u16::try_from(name.len() * 2).expect("a short path");
+    let object = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: name.as_ptr().cast_mut(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: root,
+        ObjectName: &object,
+        Attributes: flags,
+        SecurityDescriptor: std::ptr::null(),
+        SecurityQualityOfService: std::ptr::null(),
+    };
+    let mut handle = std::ptr::null_mut();
     // SAFETY: zero is a valid value of this plain struct.
-    let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid handle, and a buffer of this information class's size.
-    let read = unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileIdInfo,
-            (&raw mut info).cast(),
-            size_of::<FILE_ID_INFO>() as u32,
+    let mut done: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    // SAFETY: valid pointers to the structs above, which outlive the call; so does the name's
+    // buffer, and `root` is null or a valid handle.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access | SYNCHRONIZE,
+            &attributes,
+            &mut done,
+            std::ptr::null(),
+            0,
+            SHARE_ALL,
+            disposition,
+            options | FILE_SYNCHRONOUS_IO_NONALERT,
+            std::ptr::null(),
+            0,
         )
     };
-    assert_ne!(read, 0, "{}", std::io::Error::last_os_error());
-    Id {
-        volume: info.VolumeSerialNumber,
-        number: info.FileId.Identifier,
+    if status < 0 {
+        return Err(status);
     }
+    // SAFETY: a handle NtCreateFile just gave, owned from here on.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-/// Opens what is at `path` itself, not what a link there points to, to read which it is and to
-/// delete it.
-fn open_to_delete(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new()
-        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
+/// The error Windows' own status names.
+fn error_of(status: NTSTATUS) -> io::Error {
+    // SAFETY: plain call.
+    io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)
 }
 
-/// What `remove_if` did.
-#[derive(Debug, PartialEq, Eq)]
-enum Removal {
-    Removed,
-    /// Nothing is there, or Windows says what is there is not the one asked for.
-    NotThere,
-    /// It is the one, and Windows did not remove it: a folder with something in it, or one
-    /// that a process has as its current folder.
-    Kept,
+/// Makes the folder `path`, which must not be there, and gives a handle on the folder made.
+fn make_dir(path: &Path) -> io::Result<OwnedHandle> {
+    nt_open(
+        std::ptr::null_mut(),
+        &nt_path(path),
+        OBJ_CASE_INSENSITIVE,
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+        FILE_CREATE,
+        FILE_DIRECTORY_FILE,
+    )
+    .map_err(|status| {
+        if status == STATUS_OBJECT_NAME_COLLISION {
+            ErrorKind::AlreadyExists.into()
+        } else {
+            error_of(status)
+        }
+    })
 }
 
-/// Removes what is at `path` if Windows says it is `id`, through the handle it said so on.
-fn remove_if(path: &Path, id: Id) -> Removal {
-    let file = match open_to_delete(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Removal::NotThere,
-        Err(_) => return Removal::Kept,
-    };
-    if id_of(&file) != id {
-        return Removal::NotThere;
-    }
+/// Removes what `held` is open on, opened again through `held`, not by a path. Gone as the
+/// last handle on it closes; a folder only if nothing is in it.
+fn remove(held: &impl AsRawHandle) -> io::Result<()> {
+    let opened = nt_open(
+        held.as_raw_handle(),
+        &[],
+        0,
+        DELETE,
+        FILE_OPEN,
+        FILE_OPEN_REPARSE_POINT,
+    )
+    .map_err(error_of)?;
     let delete = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: a valid handle opened with DELETE, and a buffer of this information class's size.
     let set = unsafe {
         SetFileInformationByHandle(
-            file.as_raw_handle(),
+            opened.as_raw_handle(),
             FileDispositionInfo,
             (&raw const delete).cast(),
             size_of::<FILE_DISPOSITION_INFO>() as u32,
         )
     };
-    // Deleted as the handle closes.
     if set == 0 {
-        Removal::Kept
-    } else {
-        Removal::Removed
+        return Err(io::Error::last_os_error());
     }
+    Ok(())
 }
 
-/// A folder of a test's own, new and empty when made, and the files the test made in it: they
-/// are removed when this is dropped (`remove_if`). Dropped also when the test fails by a panic;
-/// a test binary that ends at once (`std::process::exit`) leaves them, with the pid that made
-/// them in the folder's name (round 24 of the PR #64 review, finding 264).
+/// A folder of a test's own, new and empty when made, and the files the test made in it, each
+/// with the handle it came with: they are removed when this is dropped (`remove`). Dropped also
+/// when the test fails by a panic; a test binary that ends at once (`std::process::exit`)
+/// leaves them, with the pid that made them in the folder's name (round 24 of the PR #64
+/// review, finding 264).
 pub struct Own {
     pub dir: PathBuf,
-    dir_id: Id,
-    files: Vec<(PathBuf, Id)>,
+    folder: OwnedHandle,
+    files: Vec<(PathBuf, File)>,
 }
 
 impl Own {
@@ -121,32 +218,31 @@ impl Own {
         unreachable!()
     }
 
-    /// The folder `dir`, made new; None if something is there already. Which folder it is, is
-    /// read right after Windows made it: Windows makes a folder without a handle on it.
+    /// The folder `dir`, made new; None if something is there already.
     fn at(dir: &Path) -> Option<Self> {
-        match std::fs::create_dir(dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => return None,
+        match make_dir(dir) {
+            Ok(folder) => Some(Self {
+                dir: dir.to_path_buf(),
+                folder,
+                files: Vec::new(),
+            }),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => None,
             Err(e) => panic!("cannot make {}: {e}", dir.display()),
         }
-        let opened = open_to_delete(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-        Some(Self {
-            dir: dir.to_path_buf(),
-            dir_id: id_of(&opened),
-            files: Vec::new(),
-        })
     }
 
     /// Makes the file `name` in the folder, new, with `contents`. A file there already, of
     /// anyone else, is not written over: the test fails.
     pub fn make(&mut self, name: &str, contents: &[u8]) {
         let path = self.dir.join(name);
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create_new(true)
+            .share_mode(SHARE_ALL)
             .open(&path)
             .unwrap_or_else(|e| panic!("cannot make {}: {e}", path.display()));
-        self.files.push((path, id_of(&file)));
+        self.files.push((path, file));
+        let (_, file) = self.files.last_mut().unwrap();
         file.write_all(contents).unwrap();
     }
 }
@@ -154,27 +250,34 @@ impl Own {
 impl Drop for Own {
     /// Removes the files the test made, then the folder if nothing else is in it. A shell of
     /// the test that was just ended may hold the folder a moment longer, as its current folder:
-    /// while the folder is empty, this tries again for up to five seconds.
+    /// while Windows says so, this tries again for up to five seconds. What stays is named.
     fn drop(&mut self) {
-        for (path, id) in &self.files {
-            remove_if(path, *id);
+        for (path, file) in &self.files {
+            if let Err(e) = remove(file) {
+                eprintln!("the test left {}: {e}", path.display());
+            }
         }
+        self.files.clear();
         for _ in 0..100 {
-            if remove_if(&self.dir, self.dir_id) != Removal::Kept {
-                return;
+            match remove(&self.folder) {
+                Ok(()) => return,
+                Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => {
+                    eprintln!("the test left {}: {e}", self.dir.display());
+                    return;
+                }
             }
-            let empty = std::fs::read_dir(&self.dir).is_ok_and(|mut list| list.next().is_none());
-            if !empty {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
         }
+        eprintln!("the test left {}: still in use", self.dir.display());
     }
 }
 
 /// A folder there already, with a file the test did not make, is left as it is, file and all
 /// (round 23, finding 250). So are a file and a folder that took the name of the test's own
-/// (round 24, finding 259).
+/// (round 24, finding 259; round 25, finding 268), and a folder of the test's own that has
+/// something else in it, which is named and does not end the test (finding 275).
 #[test]
 fn what_is_not_the_tests_own_is_left_as_it_is() {
     let name = "timo-e2e-folder";
@@ -189,32 +292,34 @@ fn what_is_not_the_tests_own_is_left_as_it_is() {
     assert!(!dir.exists(), "the test's own folder stays");
     assert_eq!(std::fs::read(theirs.dir.join(MARK)).unwrap(), b"theirs");
 
-    // A file of another's in place of the test's own: it stays, and so does the folder.
+    // The test's file moved away, and a file of another's in its place: that one stays, and so
+    // does the folder it is in, without a panic.
     let mut ours = Own::new(name);
     ours.make(MARK, b"");
-    let file = ours.dir.join(MARK);
-    std::fs::remove_file(&file).unwrap();
-    let mut another = Own {
-        dir: ours.dir.clone(),
-        dir_id: ours.dir_id,
-        files: Vec::new(),
-    };
-    another.make(MARK, b"another's");
+    let dir = ours.dir.clone();
+    let file = dir.join(MARK);
+    let moved = dir.join("timo-e2e-moved");
+    std::fs::rename(&file, &moved).unwrap();
+    std::fs::write(&file, b"another's").unwrap();
     drop(ours);
+    assert!(!moved.exists(), "the test's own file stays");
     assert_eq!(std::fs::read(&file).unwrap(), b"another's");
-    drop(another);
-    assert!(!file.exists());
+    assert!(
+        dir.exists(),
+        "a folder with another's file in it was removed"
+    );
+    // What stood in for another's goes.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
 
-    // A folder of another's in place of the test's own: it stays.
+    // The test's folder moved away, and a folder of another's in its place: that one stays.
     let ours = Own::new(name);
-    let moved = Own {
-        dir: ours.dir.with_extension("moved"),
-        dir_id: ours.dir_id,
-        files: Vec::new(),
-    };
-    std::fs::rename(&ours.dir, &moved.dir).unwrap();
+    let moved = ours.dir.with_extension("moved");
+    std::fs::rename(&ours.dir, &moved).unwrap();
     let another = Own::at(&ours.dir).unwrap();
     drop(ours);
+    assert!(!moved.exists(), "the test's own folder stays");
     assert!(another.dir.exists(), "a folder of another's was removed");
-    drop((another, moved));
+    drop(another);
+    drop(theirs);
 }

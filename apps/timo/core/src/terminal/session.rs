@@ -59,14 +59,16 @@ pub(super) struct Still<'a> {
 
 impl Still<'_> {
     /// Lets everything stopped go on. What Windows did not let go on, and why, as told to the
-    /// user: it may stay stopped.
+    /// user: it stays stopped until the terminal ends. A shell that ended meanwhile is not
+    /// told (round 25 of the PR #64 review, finding 274).
     pub(super) fn go_on(&mut self) -> Vec<String> {
         let mut stuck = self.others.go_on();
         if let Some(shell) = self.shell.take()
             && let Err(status) = shell.resume()
         {
             stuck.push(format!(
-                "the shell could not be let go on (status {status:#010x})"
+                "the shell could not be let go on (status {status:#010x}) and stays stopped \
+                 until the terminal ends"
             ));
         }
         stuck

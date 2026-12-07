@@ -17,10 +17,17 @@ function setUp() {
   };
   /** As xterm.js does as the box loses the keyboard. */
   const blur = () => {
-    composed.leaving();
+    composed.emptying();
     box.value = '';
   };
-  return { box, shell, composed, xtermSends, blur };
+  /** As xterm.js does with text pasted: sends it, then empties the box. */
+  const paste = (text: string) => {
+    composed.emptying();
+    composed.sent(text);
+    shell.push(text);
+    box.value = '';
+  };
+  return { box, shell, composed, xtermSends, blur, paste };
 }
 
 describe('a syllable the input method gave up (round 24, findings 260 and 261)', () => {
@@ -57,7 +64,7 @@ describe('a syllable the input method gave up (round 24, findings 260 and 261)',
     box.value = '글';
     composed.end();
     vi.runAllTimers();
-    composed.leaving();
+    composed.emptying();
     expect(shell).toEqual(['한']);
   });
 
@@ -90,6 +97,23 @@ describe('a syllable the input method gave up (round 24, findings 260 and 261)',
     blur();
     vi.runAllTimers();
     expect(shell).toEqual(['한', '글']);
+  });
+
+  it('comes before text pasted right after it, also the same text (round 25, finding 270)', () => {
+    const { box, shell, composed, xtermSends, paste } = setUp();
+    composed.start();
+    box.value = '한';
+    composed.end();
+    paste('한');
+    xtermSends(0);
+    vi.runAllTimers();
+    composed.start();
+    box.value = '글';
+    composed.end();
+    paste('추가');
+    xtermSends(0);
+    vi.runAllTimers();
+    expect(shell).toEqual(['한', '한', '글', '추가']);
   });
 
   it('sends nothing while nothing was given up', () => {

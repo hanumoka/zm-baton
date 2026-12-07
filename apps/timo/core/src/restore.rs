@@ -74,6 +74,29 @@ impl<CB: vt100::Callbacks> Screens<CB> {
         }
     }
 
+    /// Whether a terminal of `rows` rows would lose a line of the normal screen, also while the
+    /// alternate one is up: a line with text below the cursor, at row `rows` or further down.
+    /// Given fewer rows, xterm.js drops the lines below the cursor that no longer fit, and
+    /// Windows' console drops them too, or keeps them and moves the screen up where xterm.js
+    /// does not (measured on Windows 26300; round 25 of the PR #64 review, finding 267). A
+    /// program on the alternate screen draws it again at a new size, so its lines do not count.
+    pub fn would_cut(&self, rows: u16) -> bool {
+        let screen = self.parser.screen();
+        let normal = if screen.alternate_screen() {
+            match &self.normal {
+                Some(normal) => normal,
+                None => return false,
+            }
+        } else {
+            screen
+        };
+        let (cursor, _) = normal.cursor_position();
+        let cols = normal.size().1.get();
+        normal.rows(0, cols).zip(0u16..).any(|(text, row)| {
+            row > cursor && row >= rows && text.chars().any(|c| !c.is_whitespace())
+        })
+    }
+
     /// Bytes that draw the parser's screens on a reset terminal of the same size: the
     /// scrollback, the normal screen, the alternate screen if one is up (so the normal one
     /// comes back when the program ends), and the input modes. Leaves the parser as it was.

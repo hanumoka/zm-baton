@@ -38,6 +38,14 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-# Win32_Storage_FileSystem: the end-to-end tests remove a file or folder of theirs only through
-# a handle on which Windows says it is the one they made (tests/folders/mod.rs).
-windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+# The end-to-end tests make a folder together with a handle on it (NtCreateFile:
+# Wdk_Foundation, Wdk_Storage_FileSystem, Win32_Security, Win32_System_IO), and remove a file or
+# folder of theirs only by the number Windows gives it, read through that handle
+# (Win32_Storage_FileSystem; tests/folders/mod.rs).
+windows-sys = { workspace = true, features = [
+  "Wdk_Foundation",
+  "Wdk_Storage_FileSystem",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+] }

@@ -93,8 +93,12 @@ export function App() {
     if (key === 'notices') {
       said.current!.focus();
       // The terminal's input box kept the text cursor: what the input method still sent would
-      // go there, and take the keyboard back to the terminal (round 24, finding 260).
-      window.getSelection()?.removeAllRanges();
+      // go there, and take the keyboard back to the terminal (round 24, finding 260). Text
+      // selected elsewhere, in the bar, stays selected (round 25, finding 276).
+      const selection = window.getSelection();
+      if (selection?.anchorNode && host.current?.contains(selection.anchorNode)) {
+        selection.removeAllRanges();
+      }
       return;
     }
     const to = moved(key, screen.current!)!;
@@ -112,7 +116,7 @@ export function App() {
     if (event.type === 'keydown') {
       // A later key: what waited for the input method is dropped.
       pending.current = null;
-      if (keyBeforeTask(event, key)) return true;
+      if (keyBeforeTask(event)) return true;
     }
     if (key === null || !acts(key)) return false;
     if (composing(event)) {
@@ -128,20 +132,31 @@ export function App() {
 
   /**
    * A key pressed before the key that waited for the input method acted: that one acts now. If
-   * it took the keyboard to the bar, this key is the bar's: Enter does what the bar's Enter does,
-   * and no key reaches the terminal. True if this key was taken so. It had reached the shell
-   * that runs, an Enter too (round 24 of the PR #64 review, finding 260).
+   * it took the keyboard to the bar, this key is the bar's, and none reaches the terminal. It had
+   * reached the shell that runs, an Enter too (round 24 of the PR #64 review, finding 260). True
+   * if this key was taken so.
+   *
+   * The key still goes to the terminal's input box, where the bar's own listener does not hear
+   * it: what that listener does with Escape and Enter is done here. Any other key is left to the
+   * browser, which then does with it what it does in the bar, as the bar has the keyboard now:
+   * the arrows and Page Up/Down scroll the bar, Tab goes on from it, and a key of the window's
+   * own does nothing of the window's (measured in Edge). They had all been dropped, and a key
+   * that moves the terminal moved it (round 25, finding 272).
    */
-  function keyBeforeTask(event: KeyboardEvent, key: WindowKey | null): boolean {
+  function keyBeforeTask(event: KeyboardEvent): boolean {
     const early = waiting.current;
     if (early === null) return false;
     clearTimeout(early.task);
     waiting.current = null;
     act(early.key);
     if (document.activeElement !== said.current) return false;
-    if (key !== null && acts(key)) act(key);
-    else if (event.key === 'Enter' && view.current?.pressEnter()) view.current.focus();
-    if (!composing(event)) event.preventDefault();
+    if (event.key === 'Escape' && !composing(event)) {
+      event.preventDefault();
+      view.current?.focus();
+    } else if (event.key === 'Enter' && !composing(event) && view.current?.pressEnter()) {
+      event.preventDefault();
+      view.current.focus();
+    }
     return true;
   }
 
@@ -172,7 +187,14 @@ export function App() {
           // the keyboard left is still there (finding 263).
           const left = event.target;
           queueMicrotask(() => {
-            if (left.isConnected && lastInBar.current === left) lastInBar.current = null;
+            // Unless it has the keyboard again by then (round 25, finding 273).
+            if (
+              left.isConnected &&
+              lastInBar.current === left &&
+              document.activeElement !== left
+            ) {
+              lastInBar.current = null;
+            }
           });
         }}
         onKeyDown={(event) => {

@@ -2,15 +2,15 @@
  * The text an input method gave up in xterm.js's input box that xterm.js has yet to send.
  *
  * xterm.js reads a syllable the input method gave up (`compositionend`) from its input box in a
- * task of its own, and empties that box as soon as the box loses the keyboard. The browser gives
- * the syllable up as the keyboard leaves, just before: a key of the window's own, or a click in
- * the bar, took the syllable away with the keyboard (round 23 of the PR #64 review, finding 251;
- * round 24, findings 260 and 261). Told that the box is about to lose the keyboard (`leaving`),
- * before xterm.js empties it, this sends what xterm.js did not send yet; xterm.js then finds the
- * box empty and sends nothing.
+ * task of its own, and empties that box as soon as the box loses the keyboard, and once it sent
+ * text pasted. The browser gives the syllable up as the keyboard leaves, just before: a key of
+ * the window's own, or a click in the bar, took the syllable away with the keyboard (round 23 of
+ * the PR #64 review, finding 251; round 24, findings 260 and 261), and so did text pasted right
+ * after it (round 25, finding 270). Told that xterm.js is about to empty the box (`emptying`),
+ * this sends what xterm.js did not send yet; xterm.js then finds the box empty and sends nothing.
  *
  * The page calls `start` and `end` from listeners on the box added after xterm.js's own,
- * `sent` with all that xterm.js sends, and `leaving` from a listener that comes before
+ * `sent` with all that xterm.js sends, and `emptying` from listeners that come before
  * xterm.js's own (`TerminalView`).
  */
 export class Composed {
@@ -52,9 +52,9 @@ export class Composed {
     }
   }
 
-  /** The box is about to lose the keyboard, and xterm.js to empty it: what it did not send yet
-   *  is sent now. */
-  leaving(): void {
+  /** xterm.js is about to empty the box, as it loses the keyboard or once text was pasted: what
+   *  xterm.js did not send yet is sent now, before what is pasted. */
+  emptying(): void {
     const from = this.from;
     this.from = null;
     if (from === null) return;
