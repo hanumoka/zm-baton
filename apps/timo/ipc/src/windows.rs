@@ -12,6 +12,12 @@
 //! may be signed in twice at once (Remote Desktop on Windows Server), each session has its own
 //! core and terminal, so quitting in one session closes the only window attached to it
 //! (round 10 of the PR #64 review, finding 128).
+//!
+//! Earlier builds of Timo named the pipe for the user alone (`timo-core-<SID>`). A core of such
+//! a build may still run, and a window of this build would not find it under the new name. So
+//! a window looks under the earlier names too (`earlier_core`) before it says that no core
+//! runs or starts one (round 11, finding 139). It only opens that pipe and checks who serves
+//! it; it sends nothing.
 
 use std::io;
 use std::os::windows::io::AsRawHandle;
@@ -19,7 +25,9 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_PIPE_BUSY, HANDLE, LocalFree};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_BUSY, GetLastError, HANDLE, LocalFree,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -29,10 +37,11 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-use crate::endpoint::{BindError, BoxConn, ConnectError};
+use crate::endpoint::{BindError, BoxConn, ClaimError, ConnectError, Earlier};
 
 /// The TOKEN_USER of a process, kept in a buffer aligned for the struct.
 struct TokenUserBuf {
@@ -122,6 +131,8 @@ fn sid_string(sid: PSID) -> io::Result<String> {
 pub struct Endpoint {
     name: String,
     sid: String,
+    /// The names earlier builds gave the same core.
+    earlier: Vec<String>,
 }
 
 impl Endpoint {
@@ -129,16 +140,81 @@ impl Endpoint {
         let me = current()?;
         let sid = sid_string(me.user.sid())?;
         let session = me.session;
-        let name = match test_name {
-            None => format!(r"\\.\pipe\timo-core-{sid}-{session}"),
-            Some(test) => format!(r"\\.\pipe\timo-test-{test}-{sid}-{session}"),
+        let (name, earlier) = match test_name {
+            None => (
+                format!(r"\\.\pipe\timo-core-{sid}-{session}"),
+                format!(r"\\.\pipe\timo-core-{sid}"),
+            ),
+            Some(test) => (
+                format!(r"\\.\pipe\timo-test-{test}-{sid}-{session}"),
+                format!(r"\\.\pipe\timo-test-{test}-{sid}"),
+            ),
         };
-        Ok(Self { name, sid })
+        Ok(Self {
+            name,
+            sid,
+            earlier: vec![earlier],
+        })
     }
 
     pub fn describe(&self) -> String {
         self.name.clone()
     }
+}
+
+/// A named mutex that one Timo window process of this user holds in this Windows session
+/// (`Local\timo-window-<SID>`), for as long as it runs.
+pub struct WindowGuard(HANDLE);
+
+// SAFETY: a mutex handle may be held and closed from any thread.
+unsafe impl Send for WindowGuard {}
+unsafe impl Sync for WindowGuard {}
+
+impl Drop for WindowGuard {
+    fn drop(&mut self) {
+        // SAFETY: created by CreateMutexW, closed once.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Takes this session's window mutex: the window process's own check that it is the only one,
+/// besides the single-instance plugin's (round 11 of the PR #64 review, finding 141).
+pub fn claim_window(test_name: Option<&str>) -> Result<WindowGuard, ClaimError> {
+    let me = current()?;
+    let sid = sid_string(me.user.sid())?;
+    let name = match test_name {
+        None => format!(r"Local\timo-window-{sid}"),
+        Some(test) => format!(r"Local\timo-test-window-{test}-{sid}"),
+    };
+    claim_with(&name, |name| {
+        // SAFETY: `name` is NUL-terminated; no security attributes, not owned at creation.
+        let handle = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
+        // SAFETY: read right after the call it describes.
+        (handle, unsafe { GetLastError() })
+    })
+}
+
+/// `create` makes the mutex `name` (NUL-terminated) and returns its handle, null on failure,
+/// and the error Windows set. A mutex that existed already is another window's: its handle is
+/// closed. One that could not be made is a failure: the plugin would go on as the first
+/// window then, and this process must not.
+fn claim_with(
+    name: &str,
+    create: impl FnOnce(&[u16]) -> (HANDLE, u32),
+) -> Result<WindowGuard, ClaimError> {
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let (handle, error) = create(&wide);
+    if handle.is_null() {
+        return Err(ClaimError::Failed(io::Error::from_raw_os_error(
+            error as i32,
+        )));
+    }
+    if error == ERROR_ALREADY_EXISTS {
+        // SAFETY: a handle CreateMutexW returned, closed once.
+        unsafe { CloseHandle(handle) };
+        return Err(ClaimError::Taken);
+    }
+    Ok(WindowGuard(handle))
 }
 
 /// A security descriptor whose access list allows only one user.
@@ -261,9 +337,55 @@ pub async fn connect(endpoint: &Endpoint) -> Result<(BoxConn, Option<u32>), Conn
     Ok((Box::new(client), Some(pid)))
 }
 
+/// Looks for a core of an earlier build under the names it used (`Endpoint::earlier`): a pipe
+/// served by this user in this Windows session. Another user's pipe, or one served from
+/// another session, is not this session's core and is passed over. Sends nothing on the pipe.
+pub async fn earlier_core(endpoint: &Endpoint) -> Earlier {
+    for name in &endpoint.earlier {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let client = loop {
+            match ClientOptions::new().open(name) {
+                Ok(client) => break Some(client),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break None,
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => break None,
+                Err(e)
+                    if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+                        && Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => return Earlier::Unknown(format!("{name}: {e}")),
+            }
+        };
+        let Some(client) = client else { continue };
+        match server_of(client.as_raw_handle()) {
+            Ok(Server::Mine(pid)) => return Earlier::Running { pid },
+            Ok(Server::Other(_)) => {}
+            Err(e) => return Earlier::Unknown(format!("{name}: {e}")),
+        }
+    }
+    Earlier::NotRunning
+}
+
+/// Who serves a pipe.
+enum Server {
+    /// This user, in this Windows session: the process id.
+    Mine(u32),
+    /// Another user, or another session: why.
+    Other(String),
+}
+
 /// Refuses a pipe whose server process does not run as this user, in this Windows session.
 /// Returns that process id.
 fn check_server_is_this_user(pipe: HANDLE) -> Result<u32, ConnectError> {
+    match server_of(pipe)? {
+        Server::Mine(pid) => Ok(pid),
+        Server::Other(why) => Err(ConnectError::NotThisUser(why)),
+    }
+}
+
+/// Who serves the pipe `pipe` is connected to. Err if that could not be found out.
+fn server_of(pipe: HANDLE) -> Result<Server, ConnectError> {
     let mut pid = 0u32;
     // SAFETY: `pipe` is a connected client handle.
     if unsafe { GetNamedPipeServerProcessId(pipe, &mut pid) } == 0 {
@@ -286,17 +408,17 @@ fn check_server_is_this_user(pipe: HANDLE) -> Result<u32, ConnectError> {
     let me = current()?;
     // SAFETY: both SIDs point into live TOKEN_USER buffers.
     if unsafe { EqualSid(server.user.sid(), me.user.sid()) } == 0 {
-        return Err(ConnectError::NotThisUser(format!(
+        return Ok(Server::Other(format!(
             "process {pid} behind the pipe runs as another user"
         )));
     }
     if server.session != me.session {
-        return Err(ConnectError::NotThisUser(format!(
+        return Ok(Server::Other(format!(
             "process {pid} behind the pipe runs in Windows session {}, not in this one ({})",
             server.session, me.session
         )));
     }
-    Ok(pid)
+    Ok(Server::Mine(pid))
 }
 
 #[cfg(test)]
@@ -379,6 +501,54 @@ mod tests {
         assert_eq!(
             endpoint.name,
             format!(r"\\.\pipe\timo-core-{sid}-{}", me.session)
+        );
+        assert_eq!(endpoint.earlier, [format!(r"\\.\pipe\timo-core-{sid}")]);
+    }
+
+    /// One window process holds the session's window mutex: a second one is refused, and so
+    /// is one whose mutex Windows could not make (round 11, finding 141).
+    #[test]
+    fn only_one_window_process_holds_the_window_mutex() {
+        let name = format!("claim-{}", std::process::id());
+        let first = claim_window(Some(&name)).unwrap();
+        assert!(matches!(claim_window(Some(&name)), Err(ClaimError::Taken)));
+        drop(first);
+        let again = claim_window(Some(&name)).unwrap();
+        drop(again);
+        let denied = claim_with("any", |_| (ptr::null_mut(), 5));
+        assert!(
+            matches!(&denied, Err(ClaimError::Failed(e)) if e.raw_os_error() == Some(5)),
+            "{:?}",
+            denied.err()
+        );
+    }
+
+    /// A core of an earlier build, under the name it used, is found and named by its process;
+    /// with none there, none is found (round 11, finding 139). Nothing is sent to it.
+    #[tokio::test]
+    async fn a_core_under_an_earlier_name_is_found_without_being_asked_anything() {
+        let endpoint =
+            PublicEndpoint::for_test(&format!("earlier-{}", std::process::id())).unwrap();
+        assert_eq!(earlier_core(&endpoint.inner).await, Earlier::NotRunning);
+        let security = PipeSecurity::only_user(&endpoint.inner.sid).unwrap();
+        let mut earlier = security.create(&endpoint.inner.earlier[0], true).unwrap();
+        assert_eq!(
+            earlier_core(&endpoint.inner).await,
+            Earlier::Running {
+                pid: std::process::id()
+            }
+        );
+        // What the earlier core got: a connection, and nothing on it.
+        earlier.connect().await.unwrap();
+        let mut got = [0u8; 1];
+        let read = tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::io::AsyncReadExt::read(&mut earlier, &mut got),
+        )
+        .await;
+        assert!(
+            matches!(read, Err(_) | Ok(Ok(0)) | Ok(Err(_))),
+            "the earlier core was sent something: {read:?}"
         );
     }
 

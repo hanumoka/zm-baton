@@ -66,6 +66,55 @@ impl From<io::Error> for ConnectError {
     }
 }
 
+/// A core of an earlier build of Timo, under a name this build no longer uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Earlier {
+    /// None runs for this user in this Windows session.
+    NotRunning,
+    /// One runs: the process behind its pipe.
+    Running { pid: u32 },
+    /// A pipe of an earlier name is there, and who serves it could not be found out.
+    Unknown(String),
+}
+
+/// Looks for a core of an earlier build of Timo for this user in this Windows session. It
+/// does not speak this build's protocol, so it cannot be asked anything: a window tells the
+/// person it runs, and starts no core beside it (round 11 of the PR #64 review, finding 139).
+pub async fn earlier_core(endpoint: &Endpoint) -> Earlier {
+    platform::earlier_core(&endpoint.inner).await
+}
+
+/// Held by the one Timo window process of this user in this Windows session.
+pub struct WindowGuard {
+    _inner: platform::WindowGuard,
+}
+
+/// Why this process may not be the window.
+#[derive(Debug)]
+pub enum ClaimError {
+    /// Another window process holds it.
+    Taken,
+    /// Windows could not make it, so whether another window runs is not known.
+    Failed(io::Error),
+}
+
+impl From<io::Error> for ClaimError {
+    fn from(e: io::Error) -> Self {
+        Self::Failed(e)
+    }
+}
+
+/// Makes this process the one Timo window of this user in this Windows session, for as long as
+/// it holds what this returns. The single-instance plugin ends a second window process, but
+/// goes on as if it were the first when Windows cannot make its mutex. Two windows on one core
+/// would break 「완전히 종료」: quitting in one would end the terminal under the other, which
+/// keeps reading it (round 11 of the PR #64 review, finding 141).
+pub fn claim_window() -> Result<WindowGuard, ClaimError> {
+    Ok(WindowGuard {
+        _inner: platform::claim_window(None)?,
+    })
+}
+
 #[derive(Debug)]
 pub enum BindError {
     /// A core of this user is already listening.

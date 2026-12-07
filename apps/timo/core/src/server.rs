@@ -176,8 +176,11 @@ async fn handshake(conn: &mut Conn) -> std::io::Result<()> {
 
 /// Ends the terminal, everything that runs in it, and then the core (zm-docs DEC-0300): the
 /// window sends `Shutdown` only after the person agreed. Tells the client what ran
-/// (`ShuttingDown`) before ending it, waiting at most `ANSWER_WAIT` for that. The core stops
-/// afterwards even if taking the terminal failed: no shell can start in it any more.
+/// (`ShuttingDown`) before ending it, and once it ended whether its output was read to the end
+/// (`Finished`), waiting at most `ANSWER_WAIT` for each. The window has closed its own attached
+/// client by then, so this is where it learns that (round 11 of the PR #64 review, finding
+/// 138). The core stops afterwards even if taking the terminal failed: no shell can start in
+/// it any more.
 async fn shutdown(conn: &mut Conn, terminal: &Arc<Terminal>) {
     let take = Arc::clone(terminal);
     let ending = tokio::task::spawn_blocking(move || take.begin_end()).await;
@@ -189,7 +192,12 @@ async fn shutdown(conn: &mut Conn, terminal: &Arc<Terminal>) {
         },
     };
     let _ = tokio::time::timeout(ANSWER_WAIT, send(conn, Control::ShuttingDown(programs))).await;
-    if let Ok(ending) = ending {
-        let _ = tokio::task::spawn_blocking(move || ending.finish()).await;
-    }
+    let output_read_to_end = match ending {
+        Ok(ending) => tokio::task::spawn_blocking(move || ending.finish())
+            .await
+            .unwrap_or(false),
+        Err(_) => false,
+    };
+    let finished = Control::Finished { output_read_to_end };
+    let _ = tokio::time::timeout(ANSWER_WAIT, send(conn, finished)).await;
 }

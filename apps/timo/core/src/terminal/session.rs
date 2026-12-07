@@ -365,7 +365,8 @@ pub(super) struct Quit {
     /// What ran in the terminal when it was taken, once the request accepted listed it.
     listed: Mutex<Option<Programs>>,
     changed: Condvar,
-    /// Set once the request accepted finished ending the terminal, or gave up listing.
+    /// Set once the request accepted finished ending the terminal, or gave up listing. True
+    /// only if it ended the terminal and read its output to the end.
     finished: Drained,
 }
 
@@ -424,7 +425,7 @@ impl Listing {
     fn found(mut self, programs: Programs) -> Done {
         self.quit.set_listed(programs);
         self.said = true;
-        Done(Arc::clone(&self.quit))
+        Done(Some(Arc::clone(&self.quit)))
     }
 }
 
@@ -437,12 +438,28 @@ impl Drop for Listing {
     }
 }
 
-/// Says the quit finished when dropped, also if `Ending::finish` never runs.
-struct Done(Arc<Quit>);
+/// Says the quit finished, and whether the terminal's output was read to its end before it
+/// (`Quit::finished`). Dropped without `end`, when `Ending::finish` never ran, it says the
+/// quit finished without saying that.
+struct Done(Option<Arc<Quit>>);
+
+impl Done {
+    fn end(mut self, read: bool) {
+        if let Some(quit) = self.0.take() {
+            if read {
+                quit.finished.set();
+            } else {
+                quit.finished.set_failed();
+            }
+        }
+    }
+}
 
 impl Drop for Done {
     fn drop(&mut self) {
-        self.0.finished.set();
+        if let Some(quit) = self.0.take() {
+            quit.finished.set_failed();
+        }
     }
 }
 
@@ -501,14 +518,18 @@ impl Ending {
     }
 
     /// Ends the shell that was taken and what runs in its terminal (`end_session`), or waits
-    /// until the request accepted first did. Blocks for up to about four seconds. If the
-    /// terminal's output could not be read to its end by then, the clients still attached are
-    /// told so (round 10 of the PR #64 review, finding 129).
-    pub fn finish(self) {
+    /// until the request accepted first did. Its waits add up to four seconds; finding the
+    /// programs again when the job cannot be ended comes on top. If the terminal's output could
+    /// not be read to its end by then, the clients still attached are told so (round 10 of the
+    /// PR #64 review, finding 129).
+    ///
+    /// Returns whether the output was read to its end, for the request to tell its client too:
+    /// the window closes its own attached client before it asks to quit (round 11, finding
+    /// 138). A later request gets what the first one found.
+    #[must_use = "says whether the terminal's output was read to its end"]
+    pub fn finish(self) -> bool {
         match self.end {
-            End::Joined(quit) => {
-                let _ = quit.finished.wait();
-            }
+            End::Joined(quit) => quit.finished.wait(),
             End::Owner {
                 shared,
                 session,
@@ -516,10 +537,12 @@ impl Ending {
                 job,
                 done,
             } => {
-                if !end_session(session, found.as_deref().unwrap_or_default(), &job) {
+                let read = end_session(session, found.as_deref().unwrap_or_default(), &job);
+                if !read {
                     lock(&shared).problem(NOT_READ_TO_END.into());
                 }
-                drop(done);
+                done.end(read);
+                read
             }
         }
     }

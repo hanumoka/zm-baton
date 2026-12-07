@@ -7,9 +7,11 @@ use crate::quit;
 pub const MAIN: &str = "main";
 
 /// Brings the window forward, creating it if it was closed. Does nothing while the app
-/// quits: the quit flow has closed the window or is about to.
+/// quits: the quit flow has closed the window or is about to. Does nothing either in a
+/// process that is not the one window of this session (`timo_ipc::claim_window`): the
+/// single-instance plugin may still hand it a later launch.
 pub fn open(app: &AppHandle) {
-    if quit::is_quitting() {
+    if quit::is_quitting() || app.try_state::<timo_ipc::WindowGuard>().is_none() {
         return;
     }
     if let Some(window) = app.get_webview_window(MAIN) {

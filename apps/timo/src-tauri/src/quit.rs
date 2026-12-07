@@ -12,7 +12,8 @@
 //! 5. Name what still runs: the processes read in step 3, those the person was shown, and
 //!    those the core listed when it began to end. A process the OS does not describe is named as not checked,
 //!    never as ended. Each list that could not be read is named, with when it was read
-//!    (`Gaps`), and the check is said to be incomplete.
+//!    (`Gaps`), and the check is said to be incomplete. If the core did not say that it read
+//!    the terminal's output to its end, that is said too: the window was closed in step 3.
 //! 6. End the app, which removes the tray icon.
 //!
 //! A core that takes the connection but never answers is stuck: 「강제로 끝내기」 is offered
@@ -29,17 +30,20 @@ use tauri::AppHandle;
 use tauri::async_runtime::block_on;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use timo_core::procs::Liveness;
-use timo_ipc::{ConnectError, ProgramInfo, Programs};
+use timo_ipc::{ConnectError, Earlier, ProgramInfo, Programs};
 
 use crate::core_client::{self, Core, Ending, OwnCore, ReachError};
 use crate::procs::{self, Left};
 use crate::window;
 
 static QUITTING: AtomicBool = AtomicBool::new(false);
-/// How long the window waits for the core to end once it asked it to. The core takes up to
-/// about five seconds: listing what runs, then `timo_core::terminal::Ending::finish` (two
-/// seconds for the programs and the output, one for the job, one more for the output) and half
-/// a second for its connections.
+/// How long the window waits for the core to end once it asked it to. Not a bound on the
+/// core's end (round 11 of the PR #64 review, finding 144). The core's fixed waits add up to six
+/// and a half seconds: a second each to send `ShuttingDown` and `Finished`, four in
+/// `timo_core::terminal::Ending::finish` (two for the programs and the output, one for the
+/// job, one more for the output) and half a second for its connections. Two steps have no fixed
+/// bound: listing what runs, and ending the listed programs one by one when the job could not
+/// be ended. When they take longer, the eight seconds pass and 「강제로 끝내기」 is offered.
 const CORE_EXIT_WAIT: Duration = Duration::from_secs(8);
 
 /// Whether the quit flow runs. While it does, no window opens and no core starts.
@@ -73,7 +77,10 @@ fn run(app: &AppHandle) -> bool {
         Err(ReachError::Connect(ConnectError::NotRunning)) => {
             return match core_client::started_core() {
                 Some(core) => stuck(app, "티모 창이 띄운 코어가 통로를 열지 않았습니다.", &core),
-                None => confirm(app, NO_CORE_QUESTION, "종료"),
+                None => {
+                    let (text, ok) = no_core_question(&block_on(core_client::earlier_core()));
+                    confirm(app, &text, ok)
+                }
             };
         }
         Err(error) => return unreachable_core(app, error),
@@ -93,10 +100,17 @@ fn run(app: &AppHandle) -> bool {
     let under = procs::under_core(&core_process);
     window::close(app);
     let (listed, last) = match block_on(core.shutdown(CORE_EXIT_WAIT, &core_process)) {
-        Ending::Ended(listed) => {
+        Ending::Ended {
+            listed,
+            output_read_to_end,
+        } => {
             let watch = watched(&under, &listed, &shown.programs);
             let left = block_on(still_running_after(&watch));
-            report(app, &left, &gaps(&under, Some(&listed), &shown));
+            let gaps = Gaps {
+                output: Output::from(output_read_to_end),
+                ..gaps(&under, Some(&listed), &shown)
+            };
+            report(app, &left, &gaps);
             return true;
         }
         Ending::NotEnded { listed, last } => (listed, last),
@@ -203,7 +217,12 @@ fn force_end(
         listed.unwrap_or(&empty),
         &shown.programs,
     )));
-    report(app, &left, &gaps(under, listed, shown));
+    // The core was ended by force: it did not say whether it read the output to its end.
+    let gaps = Gaps {
+        output: Output::NotSaid,
+        ..gaps(under, listed, shown)
+    };
+    report(app, &left, &gaps);
     true
 }
 
@@ -243,6 +262,29 @@ struct Gaps {
     /// What ran under the shell when the core began to end: not read, or the core was not
     /// asked or did not say.
     listed: bool,
+    /// Whether the core read the terminal's output to its end.
+    output: Output,
+}
+
+/// Whether the core said that it read the terminal's output to its end before it ended.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Output {
+    #[default]
+    Read,
+    /// It said it could not.
+    NotRead,
+    /// It did not say: it was ended by force, or it closed the connection before.
+    NotSaid,
+}
+
+impl From<Option<bool>> for Output {
+    fn from(said: Option<bool>) -> Self {
+        match said {
+            Some(true) => Self::Read,
+            Some(false) => Self::NotRead,
+            None => Self::NotSaid,
+        }
+    }
 }
 
 fn gaps(under: &Option<Vec<ProgramInfo>>, listed: Option<&Programs>, shown: &Shown) -> Gaps {
@@ -250,6 +292,7 @@ fn gaps(under: &Option<Vec<ProgramInfo>>, listed: Option<&Programs>, shown: &Sho
         asked: shown.unknown,
         under: under.is_none(),
         listed: listed.is_none_or(|listed| !listed.known),
+        output: Output::Read,
     }
 }
 
@@ -291,6 +334,19 @@ fn left_text(left: &Left, gaps: &Gaps) -> Option<String> {
             "{}\n그래서 그때 돌던 것이 모두 끝났는지는 확인하지 못했습니다.",
             not_read.join("\n")
         ));
+    }
+    match gaps.output {
+        Output::Read => {}
+        Output::NotRead => lines.push(
+            "티모 코어가 터미널을 끝내는 동안 나온 마지막 출력을 끝까지 읽지 못했습니다. \
+             마지막에 나온 내용이 빠졌을 수 있습니다."
+                .into(),
+        ),
+        Output::NotSaid => lines.push(
+            "티모 코어가 터미널의 마지막 출력을 끝까지 읽었는지 알리지 않았습니다. \
+             마지막에 나온 내용이 빠졌을 수 있습니다."
+                .into(),
+        ),
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
@@ -334,10 +390,36 @@ fn shown(programs: Option<&Programs>) -> Shown {
 /// Said in every question: agreeing ends everything that runs in the terminal (DEC-0300 2).
 const EVERYTHING_ENDS: &str = "목록에 없더라도 이 터미널에서 도는 것은 모두 끝납니다.";
 
-/// The question when no core runs: there is no terminal, and only the app ends. 「취소」 keeps
-/// the app and its tray icon.
-const NO_CORE_QUESTION: &str = "티모 코어가 돌고 있지 않아 열려 있는 터미널이 없습니다.\n\
-                                티모를 완전히 종료할까요? 창과 트레이 아이콘이 닫힙니다.";
+/// The question when no core of this build runs, and its button: only the app ends. 「취소」
+/// keeps the app and its tray icon. It says there is no terminal only when no core of an
+/// earlier build runs either: that one cannot be asked to end, and its terminal goes on
+/// (round 11 of the PR #64 review, finding 139).
+fn no_core_question(earlier: &Earlier) -> (String, &'static str) {
+    const CLOSE: &str = "티모 창과 트레이 아이콘을 닫을까요? 그 코어는 그대로 둡니다.";
+    match earlier {
+        Earlier::NotRunning => (
+            "티모 코어가 돌고 있지 않아 열려 있는 터미널이 없습니다.\n\
+             티모를 완전히 종료할까요? 창과 트레이 아이콘이 닫힙니다."
+                .into(),
+            "종료",
+        ),
+        Earlier::Running { pid } => (
+            format!(
+                "이 판의 티모 코어는 돌고 있지 않습니다. 그런데 이전 판의 티모 코어(프로세스 {pid})가 \
+                 이 Windows 세션에서 돌고 있어, 그 코어의 터미널이 열려 있습니다. \
+                 이 창은 그 코어에 끝내라고 할 수 없습니다.\n{CLOSE}"
+            ),
+            "닫기",
+        ),
+        Earlier::Unknown(why) => (
+            format!(
+                "이 판의 티모 코어는 돌고 있지 않습니다. 이전 판의 티모 코어 통로가 있지만 \
+                 누가 열었는지 확인하지 못해, 열려 있는 터미널이 있는지 알 수 없습니다. ({why})\n{CLOSE}"
+            ),
+            "닫기",
+        ),
+    }
+}
 
 /// The question to ask before quitting: what runs in the terminal as far as the core could
 /// tell, and that everything in it ends.
@@ -544,6 +626,53 @@ mod tests {
             unknown: true,
         };
         assert!(gaps(&Some(vec![]), Some(&listed), &asked).asked);
+    }
+
+    /// The window was closed before the core was asked to end: the last message is where
+    /// the person learns that the terminal's last output was not read (round 11, finding 138).
+    #[test]
+    fn an_output_not_read_to_its_end_is_said_after_the_quit() {
+        assert_eq!(Output::from(Some(true)), Output::Read);
+        assert_eq!(Output::from(Some(false)), Output::NotRead);
+        assert_eq!(Output::from(None), Output::NotSaid);
+        let read = Gaps::default();
+        assert_eq!(left_text(&Left::default(), &read), None);
+        for (output, says) in [
+            (Output::NotRead, "끝까지 읽지 못했습니다"),
+            (Output::NotSaid, "끝까지 읽었는지 알리지 않았습니다"),
+        ] {
+            let gaps = Gaps {
+                output,
+                ..Gaps::default()
+            };
+            let text = left_text(&Left::default(), &gaps).unwrap();
+            assert!(text.contains(says), "{text}");
+            assert!(text.contains("빠졌을 수 있습니다"), "{text}");
+            assert!(!text.contains("모두 끝났는지"), "{text}");
+        }
+    }
+
+    /// With no core of this build, the question says there is no terminal only when no core
+    /// of an earlier build runs either (round 11, finding 139).
+    #[test]
+    fn no_terminal_is_said_only_when_no_earlier_core_runs() {
+        let (none, ok) = no_core_question(&Earlier::NotRunning);
+        assert!(none.contains("열려 있는 터미널이 없습니다"), "{none}");
+        assert_eq!(ok, "종료");
+        for earlier in [
+            Earlier::Running { pid: 4321 },
+            Earlier::Unknown("why".into()),
+        ] {
+            let (text, ok) = no_core_question(&earlier);
+            assert!(!text.contains("터미널이 없습니다"), "{text}");
+            assert!(text.contains("그 코어는 그대로 둡니다"), "{text}");
+            assert_eq!(ok, "닫기");
+        }
+        assert!(
+            no_core_question(&Earlier::Running { pid: 4321 })
+                .0
+                .contains("4321")
+        );
     }
 
     #[test]

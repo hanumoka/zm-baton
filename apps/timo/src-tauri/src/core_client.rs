@@ -24,8 +24,8 @@ use std::time::{Duration, Instant, SystemTime};
 use futures_util::{SinkExt, StreamExt};
 use timo_core::procs as core_procs;
 use timo_ipc::{
-    BoxConn, ConnectError, Control, Endpoint, Frame, FrameCodec, PROTOCOL_VERSION, ProgramInfo,
-    Programs,
+    BoxConn, ConnectError, Control, Earlier, Endpoint, Frame, FrameCodec, PROTOCOL_VERSION,
+    ProgramInfo, Programs,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::Framed;
@@ -79,6 +79,47 @@ pub async fn connect_running() -> Result<Core, ReachError> {
     handshake(conn, core_pid).await
 }
 
+/// Looks for a core of an earlier build of Timo in this Windows session, which listens under a
+/// name this build does not use (round 11 of the PR #64 review, finding 139).
+pub async fn earlier_core() -> Earlier {
+    match Endpoint::for_current_user() {
+        Ok(endpoint) => timo_ipc::earlier_core(&endpoint).await,
+        Err(e) => Earlier::Unknown(e.to_string()),
+    }
+}
+
+/// Why no core is started beside a core of an earlier build, or one that may be: its terminal
+/// would go on unseen, and a second terminal would start. None if there is none.
+fn earlier_refusal(earlier: &Earlier) -> Option<String> {
+    match earlier {
+        Earlier::NotRunning => None,
+        Earlier::Running { pid } => Some(format!(
+            "이전 판의 티모 코어(프로세스 {pid})가 이 Windows 세션에서 돌고 있습니다. \
+             이 창은 그 코어와 통신할 수 없어 그 터미널을 보여 주지 못합니다. \
+             새 코어는 띄우지 않았습니다. 작업 관리자에서 그 프로세스를 끝내면 \
+             그 터미널에서 돌던 것도 함께 끝납니다. 끝낸 뒤 창을 다시 열어 주세요."
+        )),
+        Earlier::Unknown(why) => Some(format!(
+            "이전 판의 티모 코어 통로가 있지만 누가 열었는지 확인하지 못했습니다. \
+             이전 판의 코어가 돌고 있을 수 있어 새 코어는 띄우지 않았습니다. ({why})"
+        )),
+    }
+}
+
+/// Whether this Windows can run Timo's terminal (`find` looks for `ReleasePseudoConsole`). The
+/// core would refuse before starting a shell, but the window drops what the core writes to its
+/// error output, so the window says why itself (round 11 of the PR #64 review, finding 142).
+fn windows_supported(
+    find: impl FnOnce() -> io::Result<timo_core::conpty::Release>,
+) -> Result<(), String> {
+    find().map(|_| ()).map_err(|e| {
+        format!(
+            "이 Windows에서는 티모가 터미널을 열 수 없습니다. 티모에는 Windows 11 24H2(빌드 26100) \
+             이상 또는 Windows Server 2025 이상이 필요합니다. ({e})"
+        )
+    })
+}
+
 /// Connects to this user's core, starting it first if none is running.
 /// The error is a sentence for the window to show.
 pub async fn connect_or_start() -> Result<Core, String> {
@@ -91,6 +132,10 @@ pub async fn connect_or_start() -> Result<Core, String> {
         Err(e) if e.not_running() => {}
         Err(e) => return Err(describe(&e)),
     }
+    if let Some(why) = earlier_refusal(&earlier_core().await) {
+        return Err(why);
+    }
+    windows_supported(timo_core::conpty::Release::find)?;
     if started_core().is_some() {
         return Err("앞서 띄운 티모 코어가 아직 통로를 열지 않았습니다. \
                     트레이의 「완전히 종료」로 끝낸 뒤 다시 열어 주세요."
@@ -377,9 +422,15 @@ pub async fn end_own_core(pid: u32) -> Result<(), String> {
 
 /// How asking the core to end went.
 pub enum Ending {
-    /// The core closed the connection and its process ended within the wait. What ran in the
-    /// terminal when it began to end (its `ShuttingDown`; unknown if it did not say).
-    Ended(Programs),
+    /// The core closed the connection and its process ended within the wait.
+    Ended {
+        /// What ran in the terminal when it began to end (its `ShuttingDown`; unknown if it
+        /// did not say).
+        listed: Programs,
+        /// Whether it read the terminal's output to its end (its `Finished`); None if it did
+        /// not say.
+        output_read_to_end: Option<bool>,
+    },
     /// The core was not seen to end within the wait.
     NotEnded {
         /// What it listed when it began to end (`ShuttingDown`); None if it did not answer
@@ -425,9 +476,10 @@ impl Core {
     /// `process`, the core's process, to be gone.
     pub async fn shutdown(&mut self, wait: Duration, process: &ProgramInfo) -> Ending {
         let mut listed = None;
+        let mut read = None;
         let mut last = None;
         let outcome = tokio::time::timeout(wait, async {
-            self.ask_to_end(&mut listed).await;
+            self.ask_to_end(&mut listed, &mut read).await;
             // The core closes this connection first and then exits. A process that cannot
             // be read counts as running until the wait is over, and is said to be unchecked.
             loop {
@@ -441,7 +493,10 @@ impl Core {
         })
         .await;
         match outcome {
-            Ok(()) => Ending::Ended(listed.unwrap_or_else(unknown)),
+            Ok(()) => Ending::Ended {
+                listed: listed.unwrap_or_else(unknown),
+                output_read_to_end: read,
+            },
             Err(_) => Ending::NotEnded { listed, last },
         }
     }
@@ -449,19 +504,25 @@ impl Core {
     /// Asks a core whose process is not known to end, as `shutdown` does, and waits up to
     /// `wait` for it to close the connection. Whether it ended cannot be checked.
     pub async fn ask_to_end_unchecked(&mut self, wait: Duration) {
-        let mut listed = None;
-        let _ = tokio::time::timeout(wait, self.ask_to_end(&mut listed)).await;
+        let (mut listed, mut read) = (None, None);
+        let _ = tokio::time::timeout(wait, self.ask_to_end(&mut listed, &mut read)).await;
     }
 
     /// Sends `Shutdown` and reads the answers until the core closes the connection. `listed`
-    /// gets its `ShuttingDown`.
-    async fn ask_to_end(&mut self, listed: &mut Option<Programs>) {
+    /// gets its `ShuttingDown`, `read` its `Finished`: this connection is not attached, and
+    /// the window has closed the one that was, so this is where it learns whether the
+    /// terminal's last output was read (round 11 of the PR #64 review, finding 138).
+    async fn ask_to_end(&mut self, listed: &mut Option<Programs>, read: &mut Option<bool>) {
         if self.send(Control::Shutdown).await.is_err() {
             return;
         }
         while let Some(Ok(frame)) = self.conn.next().await {
-            if let Frame::Control(Control::ShuttingDown(programs)) = frame {
-                *listed = Some(programs);
+            match frame {
+                Frame::Control(Control::ShuttingDown(programs)) => *listed = Some(programs),
+                Frame::Control(Control::Finished { output_read_to_end }) => {
+                    *read = Some(output_read_to_end);
+                }
+                _ => {}
             }
         }
     }
@@ -470,6 +531,28 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On a Windows before 24H2 the window says why it starts no core (round 11, finding 142).
+    #[test]
+    fn a_windows_that_cannot_release_a_console_is_named_before_a_core_starts() {
+        let refused = windows_supported(|| Err(timo_core::conpty::unsupported())).unwrap_err();
+        assert!(refused.contains("Windows 11 24H2"), "{refused}");
+        assert!(refused.contains("Windows Server 2025"), "{refused}");
+        assert_eq!(windows_supported(timo_core::conpty::Release::find), Ok(()));
+    }
+
+    /// A core of an earlier build in this session keeps the window from starting another, and
+    /// the window says why (round 11, finding 139).
+    #[test]
+    fn no_core_is_started_beside_one_of_an_earlier_build() {
+        assert_eq!(earlier_refusal(&Earlier::NotRunning), None);
+        let running = earlier_refusal(&Earlier::Running { pid: 4321 }).unwrap();
+        assert!(running.contains("4321"), "{running}");
+        assert!(running.contains("새 코어는 띄우지 않았습니다"), "{running}");
+        let unknown = earlier_refusal(&Earlier::Unknown("why".into())).unwrap();
+        assert!(unknown.contains("확인하지 못했습니다"), "{unknown}");
+        assert!(unknown.contains("새 코어는 띄우지 않았습니다"), "{unknown}");
+    }
 
     /// A core of another protocol version answers the handshake: the window refuses it and
     /// sends it nothing more, so it never asks that core to shut down.

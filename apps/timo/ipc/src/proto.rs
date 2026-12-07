@@ -109,6 +109,10 @@ pub enum Control {
     Shutdown,
     /// Core to client, answer to `Shutdown`: what ran in the terminal when it began to end.
     ShuttingDown(Programs),
+    /// Core to client, after `ShuttingDown`: the terminal's end is over, and whether its output
+    /// was read to the end before it. False also when the end could not be carried out. The
+    /// core then closes the connection and exits. A client that does not know it ignores it.
+    Finished { output_read_to_end: bool },
     /// Core to client: a request failed, or something went wrong with the shell that the core
     /// cannot repair: the terminal's output can no longer be read, or whether the shell ended
     /// cannot be found out. A client that attaches later gets the latter right after `Live`.
@@ -223,6 +227,9 @@ mod tests {
                 known: false,
                 programs: vec![],
             })),
+            Frame::Control(Control::Finished {
+                output_read_to_end: false,
+            }),
             Frame::Control(Control::ShellStarted),
             Frame::Control(Control::Attach {}),
             Frame::Control(Control::Attached { cols: 80, rows: 24 }),

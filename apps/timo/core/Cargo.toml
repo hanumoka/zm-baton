@@ -36,3 +36,8 @@ windows-sys = { workspace = true, features = [
   "Win32_System_Console",
   "Win32_System_JobObjects",
 ] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Win32_Storage_FileSystem: the PowerShell history test removes only the files it made, told
+# from a file put at the same name by Windows's file index (tests/powershell_history.rs).
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }

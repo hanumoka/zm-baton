@@ -187,6 +187,24 @@ async fn shut_down(conn: &mut Conn) -> Programs {
     .expect("no answer to Shutdown")
 }
 
+/// After `shut_down`: reads until the core says the end is over (`Finished`), and returns
+/// whether it read the terminal's output to its end (round 11, finding 138).
+async fn finished(conn: &mut Conn) -> bool {
+    timeout(WAIT, async {
+        loop {
+            match conn.next().await {
+                Some(Ok(Frame::Control(Control::Finished { output_read_to_end }))) => {
+                    return output_read_to_end;
+                }
+                Some(Ok(_)) => {}
+                other => panic!("expected the end to be over, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the core did not say that the end is over")
+}
+
 async fn query_programs(endpoint: &Endpoint) -> timo_ipc::Programs {
     let mut conn = open(endpoint).await;
     conn.send(Frame::Control(Control::QueryPrograms))
@@ -326,6 +344,10 @@ async fn survives_detach_and_ends_on_shutdown() {
     assert!(
         reported.programs.iter().any(|p| p.pid == running.pid),
         "{reported:?}"
+    );
+    assert!(
+        finished(&mut second).await,
+        "the core read the terminal's output to its end"
     );
     timeout(WAIT, core)
         .await
@@ -567,6 +589,11 @@ async fn started_outside_the_console() {
     let (one, other) = tokio::join!(shut_down(&mut first), shut_down(&mut second));
     assert_eq!(one, other);
     assert!(one.programs.iter().any(|p| p.pid == ping.pid), "{one:?}");
+    let (one, other) = tokio::join!(finished(&mut first), finished(&mut second));
+    assert!(
+        one && other,
+        "both requests are told the output was read to its end: {one}, {other}"
+    );
     timeout(WAIT, core)
         .await
         .expect("the core did not stop")

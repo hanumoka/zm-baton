@@ -17,6 +17,7 @@ pub mod proto;
 mod windows;
 
 pub use endpoint::{
-    BindError, BoxConn, ConnectError, Endpoint, Listener, connect, connect_with_pid,
+    BindError, BoxConn, ClaimError, ConnectError, Earlier, Endpoint, Listener, WindowGuard,
+    claim_window, connect, connect_with_pid, earlier_core,
 };
 pub use proto::{Control, Frame, FrameCodec, PROTOCOL_VERSION, ProgramInfo, Programs};

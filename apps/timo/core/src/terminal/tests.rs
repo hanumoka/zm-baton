@@ -389,7 +389,7 @@ fn an_end_taken_while_the_shell_that_ended_waits_for_its_output_gets_the_last_of
             drop(late);
         })
     };
-    ending.finish();
+    assert!(ending.finish(), "the output was read to its end");
     closer.join().unwrap();
     output.join().unwrap();
     wait.join().unwrap();
@@ -521,7 +521,7 @@ fn the_shell_is_taken_before_what_runs_is_listed_and_nothing_comes_after_it() {
     assert_eq!(pids, [7, 9]);
     assert!(ending.programs.known);
     assert!(!seen.closed.load(Ordering::SeqCst), "closed only by finish");
-    ending.finish();
+    let _ = ending.finish();
     assert!(
         seen.closed.load(Ordering::SeqCst),
         "finish closes the console"
@@ -533,7 +533,7 @@ fn what_runs_is_said_unknown_when_it_cannot_be_listed_and_the_end_goes_on() {
     let (terminal, _keys, seen) = terminal();
     let ending = terminal.begin_end_with(|_| None);
     assert!(!ending.programs.known);
-    ending.finish();
+    let _ = ending.finish();
     assert!(seen.closed.load(Ordering::SeqCst));
 }
 
@@ -574,12 +574,16 @@ fn once_an_end_is_taken_no_shell_starts_and_every_request_waits_for_it() {
 
     let (finished, waited) = mpsc::channel();
     let later = thread::spawn(move || {
-        second.finish();
-        finished.send(()).unwrap();
+        let read = second.finish();
+        finished.send(read).unwrap();
     });
     assert!(waited.recv_timeout(Duration::from_millis(300)).is_err());
-    first.finish();
-    assert!(waited.recv_timeout(Duration::from_secs(3)).is_ok());
+    let read = first.finish();
+    assert_eq!(
+        waited.recv_timeout(Duration::from_secs(3)),
+        Ok(read),
+        "a later request waits for the first and gets what it found"
+    );
     later.join().unwrap();
 }
 
@@ -604,7 +608,7 @@ fn what_the_terminal_writes_while_it_is_ended_reaches_every_window_and_the_recor
     drop(late);
     assert!(output.join().unwrap());
     let later = terminal.attach();
-    ending.finish();
+    assert!(ending.finish(), "the output was read to its end");
     let all = b"before\r\nlast\r\n\xed\x80";
     assert_eq!(output_of(&events(&mut live)), all);
     assert_eq!(recorded(&later.record), all);
@@ -625,7 +629,7 @@ fn once_the_end_is_taken_the_shell_that_ends_is_left_to_it() {
         Err(io::Error::other("no answer")),
         &drained,
     );
-    ending.finish();
+    let _ = ending.finish();
     assert!(events(&mut live).is_empty());
     let inner = lock(&terminal.shared);
     assert!(inner.ended.is_none() && inner.problems.is_empty());
@@ -650,12 +654,14 @@ fn a_request_that_stops_while_it_lists_lets_the_later_ones_go_on() {
     assert!(!later.programs.known);
     let (finished, waited) = mpsc::channel();
     thread::spawn(move || {
-        later.finish();
-        finished.send(()).unwrap();
+        let read = later.finish();
+        finished.send(read).unwrap();
     });
-    assert!(
-        waited.recv_timeout(Duration::from_secs(3)).is_ok(),
-        "the later request does not wait for an end that will not come"
+    assert_eq!(
+        waited.recv_timeout(Duration::from_secs(3)),
+        Ok(false),
+        "the later request does not wait for an end that will not come, and does not say \
+         that the output was read to its end"
     );
 }
 
@@ -731,7 +737,7 @@ fn a_console_not_found_yet_makes_what_runs_unknown_and_no_console_does_not() {
     );
     let ending = terminal.begin_end();
     assert_eq!(ending.programs, unknown());
-    ending.finish();
+    let _ = ending.finish();
 
     let ended = ended_terminal();
     assert_eq!(
@@ -756,7 +762,10 @@ fn an_end_that_cannot_read_the_output_to_its_end_says_so_before_the_clients_go()
     let (late, output) = output_thread(&shared, &drained);
     let ending = terminal.begin_end_with(|_| Some(Vec::new()));
     let started = std::time::Instant::now();
-    ending.finish();
+    assert!(
+        !ending.finish(),
+        "the request is told that the output was not read to its end"
+    );
     assert!(
         seen.closed.load(Ordering::SeqCst),
         "the end closed the console"
@@ -779,4 +788,55 @@ fn an_end_that_cannot_read_the_output_to_its_end_says_so_before_the_clients_go()
     output.join().unwrap();
     assert!(drained.wait_until(std::time::Instant::now()));
     assert!(recorded(&lock(&shared).record).ends_with(b"late"));
+}
+
+/// The window closes its attached client before it asks to quit, so the request itself is
+/// told, through the server, that the output was not read to its end: after what ran, before
+/// the connection closes (round 11, finding 138).
+#[tokio::test]
+async fn the_request_to_quit_is_told_when_the_output_was_not_read_to_its_end() {
+    use futures_util::{SinkExt, StreamExt};
+    use timo_ipc::{Control, Frame, FrameCodec, PROTOCOL_VERSION};
+    use tokio_util::codec::Framed;
+
+    let drained = Arc::new(Drained::default());
+    let (terminal, _keys, _seen) = terminal_with(Arc::clone(&drained));
+    let shared = Arc::clone(&terminal.shared);
+    let (late, output) = output_thread(&shared, &drained);
+    let (client, core) = tokio::io::duplex(64 * 1024);
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let server = tokio::spawn(crate::server::handle(
+        Box::new(core),
+        Arc::new(terminal),
+        Arc::clone(&stop),
+    ));
+    let mut conn = Framed::new(client, FrameCodec::new());
+    let hello = Control::Hello {
+        protocol: PROTOCOL_VERSION,
+        client: "test".into(),
+    };
+    conn.send(Frame::Control(hello)).await.unwrap();
+    conn.send(Frame::Control(Control::Shutdown)).await.unwrap();
+    let mut told = Vec::new();
+    while let Some(Ok(frame)) = conn.next().await {
+        if let Frame::Control(control) = frame {
+            told.push(control);
+        }
+    }
+    server.await.unwrap();
+    assert!(
+        matches!(
+            &told[..],
+            [
+                Control::Welcome { .. },
+                Control::ShuttingDown(_),
+                Control::Finished {
+                    output_read_to_end: false
+                }
+            ]
+        ),
+        "{told:?}"
+    );
+    drop(late);
+    output.join().unwrap();
 }

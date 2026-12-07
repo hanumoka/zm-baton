@@ -15,9 +15,15 @@
 //! PowerShell then ends without running its end handlers.
 //!
 //! A run makes each file it uses new, in a new folder of its own, before the shell starts, and
-//! removes only the files it made (round 10 of the PR #64 review, finding 132).
+//! removes only the files it made (round 10 of the PR #64 review, finding 132): it keeps each
+//! one open, and removes what is at that name only if Windows says it is the same file (round
+//! 11, finding 140). The shells write their files as UTF-8, so a folder with a name outside
+//! ASCII works too (finding 143).
 
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,6 +33,11 @@ use timo_core::Terminal;
 use timo_core::conpty::Command;
 use timo_core::terminal::Event;
 use tokio::sync::mpsc::UnboundedReceiver;
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FileDispositionInfo, GetFileInformationByHandle,
+    SetFileInformationByHandle,
+};
 
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -96,26 +107,82 @@ fn new_folder(shell: &str, keep: Keep, end: End) -> PathBuf {
     panic!("no new folder for {shell} {keep:?} {end:?}");
 }
 
+/// A file the run made, kept open until it is removed. The handle may only read the file's
+/// attributes, so the shells open and write the file as if it were not held.
+struct Made {
+    path: PathBuf,
+    held: File,
+}
+
+/// Which file a handle is: the volume and the file index Windows gives it.
+fn identity(file: &File) -> io::Result<(u32, u32, u32)> {
+    // SAFETY: a plain struct of integers, filled in by the call below.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: an open file handle, and a struct of the size the call writes.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
 /// Makes each of `names` new and empty in `folder`, adding each one made to `made`. A file
 /// that is there already fails the run and is left as it is.
-fn make(folder: &Path, names: &[&'static str], made: &mut Vec<&'static str>) {
+fn make(folder: &Path, names: &[&'static str], made: &mut Vec<Made>) {
     for name in names {
         let path = folder.join(name);
-        if let Err(e) = std::fs::OpenOptions::new()
+        let held = OpenOptions::new()
             .write(true)
             .create_new(true)
+            .access_mode(FILE_READ_ATTRIBUTES)
             .open(&path)
-        {
-            panic!("cannot make {} new: {e}", path.display());
-        }
-        made.push(name);
+            .unwrap_or_else(|e| panic!("cannot make {} new: {e}", path.display()));
+        made.push(Made { path, held });
     }
 }
 
-/// Removes the files the run made, then the folder if nothing else is in it.
-fn clean(folder: &Path, made: &[&str]) {
-    for name in made {
-        let _ = std::fs::remove_file(folder.join(name));
+/// Removes the file at `made.path` if it is the file the run made: opened without following a
+/// link, compared by its file index, and removed through that same handle. Whether it was.
+fn remove(made: Made) -> io::Result<bool> {
+    let now = OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&made.path)?;
+    if identity(&now)? != identity(&made.held)? {
+        return Ok(false);
+    }
+    let delete = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: an open handle with delete access, and the struct the class names.
+    let set = unsafe {
+        SetFileInformationByHandle(
+            now.as_raw_handle(),
+            FileDispositionInfo,
+            (&delete as *const FILE_DISPOSITION_INFO).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if set == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // The file goes once both handles are closed.
+    drop(now);
+    drop(made.held);
+    Ok(true)
+}
+
+/// Removes the files the run made, each only if it is still the file it made, then the folder
+/// if nothing else is in it.
+fn clean(folder: &Path, made: Vec<Made>) {
+    for made in made {
+        let path = made.path.clone();
+        match remove(made) {
+            Ok(true) => {}
+            Ok(false) => println!("left {}: another file is at that name", path.display()),
+            Err(e) => println!("left {} ({e})", path.display()),
+        }
     }
     if let Err(e) = std::fs::remove_dir(folder) {
         println!("left {} ({e})", folder.display());
@@ -147,10 +214,14 @@ fn read_until(
     false
 }
 
-/// What the file holds; empty if there is none. A read that fails otherwise fails the test.
+/// What the file holds, as UTF-8 without the byte order mark Windows PowerShell writes; empty
+/// if there is none. A read that fails otherwise fails the test.
 fn read(path: &Path) -> String {
-    match std::fs::read_to_string(path) {
-        Ok(text) => text,
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned()
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => panic!("cannot read {}: {e}", path.display()),
     }
@@ -176,7 +247,9 @@ fn quoted(path: &Path) -> String {
 /// The command the shell runs at its start: how it keeps the history; then, read back from
 /// the shell, the PSReadLine version it loaded, the history style it uses, and the history
 /// file or the number of end handlers, written to `state.txt` as `version|style|detail`. Any
-/// error stops it before it writes that.
+/// error stops it before it writes that. Each file is written as UTF-8: Windows PowerShell
+/// would otherwise write the system's code page, and a path outside ASCII would not read back
+/// (round 11, finding 143).
 fn setup(keep: Keep, folder: &Path) -> String {
     let history = quoted(&folder.join("history.txt"));
     let (keeping, detail) = match keep {
@@ -188,7 +261,7 @@ fn setup(keep: Keep, folder: &Path) -> String {
             format!(
                 "Set-PSReadLineOption -HistorySaveStyle SaveNothing; \
                  Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action {{ \
-                 Get-History | Out-String | Set-Content -LiteralPath {} }} | Out-Null",
+                 Get-History | Out-String | Set-Content -Encoding utf8 -LiteralPath {} }} | Out-Null",
                 quoted(&folder.join("exiting.txt"))
             ),
             "@(Get-EventSubscriber -SourceIdentifier PowerShell.Exiting).Count",
@@ -196,7 +269,7 @@ fn setup(keep: Keep, folder: &Path) -> String {
     };
     format!(
         "$ErrorActionPreference = 'Stop'; {keeping}; $o = Get-PSReadLineOption; \
-         Set-Content -LiteralPath {} -Value ('{{0}}|{{1}}|{{2}}' -f \
+         Set-Content -Encoding utf8 -LiteralPath {} -Value ('{{0}}|{{1}}|{{2}}' -f \
          (Get-Module PSReadLine).Version, $o.HistorySaveStyle, {detail})",
         quoted(&folder.join("state.txt"))
     )
@@ -236,7 +309,7 @@ fn kept(shell: &Path, keep: Keep, end: End) -> Seen {
         make(&folder, &keep.files(), &mut made);
         run(shell, keep, end, &folder)
     }));
-    clean(&folder, &made);
+    clean(&folder, made);
     seen.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
@@ -270,7 +343,7 @@ fn run(shell: &Path, keep: Keep, end: End, folder: &Path) -> Seen {
     // The command writes the marker to a file of its own: that it ran is read from there, not
     // from the screen.
     let marker = format!("timo-history-marker-{}", std::process::id());
-    terminal.input(format!("Set-Content ran.txt {marker}\r").as_bytes());
+    terminal.input(format!("Set-Content -Encoding utf8 ran.txt {marker}\r").as_bytes());
     assert!(
         written(&folder.join("ran.txt"), &marker),
         "{name}: the command did not run"
@@ -283,7 +356,7 @@ fn run(shell: &Path, keep: Keep, end: End, folder: &Path) -> Seen {
             "{name}: the shell did not end"
         );
     }
-    terminal.begin_end().finish();
+    let _ = terminal.begin_end().finish();
     // A shell that keeps it at its end has had two seconds more for it.
     std::thread::sleep(Duration::from_secs(2));
     let evidence = match keep {
@@ -294,6 +367,35 @@ fn run(shell: &Path, keep: Keep, end: End, folder: &Path) -> Seen {
         version,
         kept: read(&folder.join(evidence)).contains(&marker),
     }
+}
+
+/// The clean-up removes a file the run made, and leaves a file that took its name: it was
+/// moved away, and another file was put there (round 11, finding 140).
+#[test]
+fn only_the_files_the_run_made_are_removed() {
+    let folder = new_folder("clean", Keep::SaveIncrementally, End::ByTimo);
+    let mut made = Vec::new();
+    make(&folder, &["ours.txt", "taken.txt"], &mut made);
+    let moved = folder.join("moved.txt");
+    std::fs::rename(folder.join("taken.txt"), &moved).unwrap();
+    std::fs::write(folder.join("taken.txt"), b"not the run's").unwrap();
+    clean(&folder, made);
+    assert!(
+        !folder.join("ours.txt").exists(),
+        "the run's own file is removed"
+    );
+    assert_eq!(
+        std::fs::read(folder.join("taken.txt")).unwrap(),
+        b"not the run's",
+        "the file put at that name is left"
+    );
+    assert!(
+        folder.exists(),
+        "the folder is left, since files remain in it"
+    );
+    std::fs::remove_file(folder.join("taken.txt")).unwrap();
+    std::fs::remove_file(&moved).unwrap();
+    std::fs::remove_dir(&folder).unwrap();
 }
 
 #[test]
