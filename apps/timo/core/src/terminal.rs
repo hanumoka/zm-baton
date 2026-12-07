@@ -511,13 +511,7 @@ impl Terminal {
             (inner.session.take(), Listing::new(&quit))
         };
         let found = list(session.as_ref());
-        Ending::owner(
-            Arc::clone(&self.shared),
-            session,
-            found,
-            Arc::clone(&self.job),
-            listing,
-        )
+        Ending::owner(session, found, Arc::clone(&self.job), listing)
     }
 
     /// Lets go of every client: each one gets the events it has not had yet, and then no more.

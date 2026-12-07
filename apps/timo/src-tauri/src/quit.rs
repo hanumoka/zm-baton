@@ -38,12 +38,14 @@ use crate::window;
 
 static QUITTING: AtomicBool = AtomicBool::new(false);
 /// How long the window waits for the core to end once it asked it to. Not a bound on the
-/// core's end (round 11 of the PR #64 review, finding 144). The core's fixed waits add up to six
-/// and a half seconds: a second each to send `ShuttingDown` and `Finished`, four in
+/// core's end (round 11 of the PR #64 review, finding 144). The core's fixed waits add up to
+/// five and a half seconds: a second each to send `ShuttingDown` and `Finished`, three in
 /// `timo_core::terminal::Ending::finish` (two for the programs and the output, one for the
-/// job, one more for the output) and half a second for its connections. Two steps have no fixed
-/// bound: listing what runs, and ending the listed programs one by one when the job could not
-/// be ended. When they take longer, the eight seconds pass and 「강제로 끝내기」 is offered.
+/// job) and half a second for its connections. Four steps have no fixed bound: listing what
+/// runs, a pass that checks whether the listed programs ended (round 12, finding 154), ending
+/// them one by one when the job could not be ended, and waiting for the terminal's output to
+/// end (round 12, finding 147). When they take longer, the eight seconds pass and
+/// 「강제로 끝내기」 is offered.
 const CORE_EXIT_WAIT: Duration = Duration::from_secs(8);
 
 /// Whether the quit flow runs. While it does, no window opens and no core starts.
@@ -99,7 +101,7 @@ fn run(app: &AppHandle) -> bool {
     // moved under another and would not be found under the core afterwards.
     let under = procs::under_core(&core_process);
     window::close(app);
-    let (listed, last) = match block_on(core.shutdown(CORE_EXIT_WAIT, &core_process)) {
+    let (listed, output, last) = match block_on(core.shutdown(CORE_EXIT_WAIT, &core_process)) {
         Ending::Ended {
             listed,
             output_read_to_end,
@@ -113,7 +115,11 @@ fn run(app: &AppHandle) -> bool {
             report(app, &left, &gaps);
             return true;
         }
-        Ending::NotEnded { listed, last } => (listed, last),
+        Ending::NotEnded {
+            listed,
+            output_read_to_end,
+            last,
+        } => (listed, Output::from(output_read_to_end), last),
     };
     // The eight seconds cover the core's own check of what runs and its end.
     let late = match (&listed, last) {
@@ -137,30 +143,49 @@ fn run(app: &AppHandle) -> bool {
         known: false,
         programs: Vec::new(),
     });
+    let unread = not_read_text(output);
     let Some(own) = core_client::own_core(Some(core_process.pid)) else {
         let text = format!(
-            "{late}\n이 창이 띄운 코어가 아니어서 강제로 끝내지 않습니다. \
+            "{late}{unread}\n이 창이 띄운 코어가 아니어서 강제로 끝내지 않습니다. \
              트레이 아이콘은 남겨 둡니다."
         );
         inform(app, &text);
         return false;
     };
-    let text =
-        format!("{late}\n강제로 끝낼까요? 터미널에서 돌던 것도 함께 끝나고 되살릴 수 없습니다.");
+    let text = format!(
+        "{late}{unread}\n강제로 끝낼까요? 터미널에서 돌던 것도 함께 끝나고 되살릴 수 없습니다."
+    );
     if !confirm(app, &text, "강제로 끝내기") {
         return false;
     }
-    force_end(app, &own, &under, Some(&listed), &shown)
+    // What the core said before it was ended by force (round 12 of the PR #64 review, finding
+    // 153).
+    force_end(app, &own, &under, Some(&listed), &shown, output)
+}
+
+/// A sentence to add when the core said it could not read the output to its end; empty
+/// otherwise. Read before the core ended, if it did (round 12, finding 153).
+fn not_read_text(output: Output) -> &'static str {
+    match output {
+        Output::NotRead => {
+            " 코어는 터미널의 마지막 출력을 끝까지 읽지 못했다고 알렸습니다. \
+             마지막에 나온 내용이 빠졌을 수 있습니다."
+        }
+        Output::Read | Output::NotSaid => "",
+    }
 }
 
 /// The OS did not report the process behind the channel, or it is not `timo-core`: the
 /// core can be asked to end, and whether it did cannot be checked.
 fn unidentified(app: &AppHandle, mut core: Core) -> bool {
     window::close(app);
-    block_on(core.ask_to_end_unchecked(CORE_EXIT_WAIT));
-    let text = "티모 코어에 끝내라고 요청했지만, 그 프로세스를 확인하지 못해 끝났는지 알 수 없습니다.\n\
-                트레이 아이콘은 남겨 둡니다. 다시 「완전히 종료」를 누르면 확인합니다.";
-    inform(app, text);
+    let output = Output::from(block_on(core.ask_to_end_unchecked(CORE_EXIT_WAIT)));
+    let text = format!(
+        "티모 코어에 끝내라고 요청했지만, 그 프로세스를 확인하지 못해 끝났는지 알 수 없습니다.{}\n\
+         트레이 아이콘은 남겨 둡니다. 다시 「완전히 종료」를 누르면 확인합니다.",
+        not_read_text(output)
+    );
+    inform(app, &text);
     false
 }
 
@@ -190,19 +215,21 @@ fn stuck(app: &AppHandle, reason: &str, core: &OwnCore) -> bool {
     }
     let under = core.process.as_ref().and_then(procs::under_core);
     window::close(app);
-    force_end(app, core, &under, None, &Shown::default())
+    force_end(app, core, &under, None, &Shown::default(), Output::NotSaid)
 }
 
 /// Ends the core this window started, then names what still runs a moment later (see
 /// `watched`). The core itself has ended when `end_own_core` says so: the window saw its
-/// child process end. `listed` is what the core listed, None if it was not asked. Returns
-/// whether the app should end: not if the core could not be ended.
+/// child process end. `listed` is what the core listed, None if it was not asked; `output`
+/// what it said of the terminal's output before. Returns whether the app should end: not if
+/// the core could not be ended.
 fn force_end(
     app: &AppHandle,
     core: &OwnCore,
     under: &Option<Vec<ProgramInfo>>,
     listed: Option<&Programs>,
     shown: &Shown,
+    output: Output,
 ) -> bool {
     if let Err(why) = block_on(core_client::end_own_core(core.pid)) {
         inform(app, &format!("{why}\n트레이 아이콘은 남겨 둡니다."));
@@ -217,9 +244,10 @@ fn force_end(
         listed.unwrap_or(&empty),
         &shown.programs,
     )));
-    // The core was ended by force: it did not say whether it read the output to its end.
+    // A core ended by force before it said whether it read the output to its end did not
+    // say; one that said it read it ended while it let go of its connections.
     let gaps = Gaps {
-        output: Output::NotSaid,
+        output,
         ..gaps(under, listed, shown)
     };
     report(app, &left, &gaps);

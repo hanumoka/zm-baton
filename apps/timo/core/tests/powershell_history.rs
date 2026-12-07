@@ -17,8 +17,10 @@
 //! A run makes each file it uses new, in a new folder of its own, before the shell starts, and
 //! removes only the files it made (round 10 of the PR #64 review, finding 132): it keeps each
 //! one open, and removes what is at that name only if Windows says it is the same file (round
-//! 11, finding 140). The shells write their files as UTF-8, so a folder with a name outside
-//! ASCII works too (finding 143).
+//! 11, finding 140), by its 128-bit file identifier (round 12, finding 151). The folder is held
+//! open from right after it was made, so it cannot be renamed or removed meanwhile, and is
+//! removed the same way, only if empty (round 12, finding 150). The shells write their files
+//! as UTF-8, so a folder with a name outside ASCII works too (round 11, finding 143).
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -34,8 +36,9 @@ use timo_core::conpty::Command;
 use timo_core::terminal::Event;
 use tokio::sync::mpsc::UnboundedReceiver;
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, FileDispositionInfo, GetFileInformationByHandle,
+    DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_ID_128, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileDispositionInfo, FileIdInfo, GetFileInformationByHandleEx, MoveFileExW,
     SetFileInformationByHandle,
 };
 
@@ -91,17 +94,38 @@ fn installed(shell: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_absolute() && candidate.is_file())
 }
 
+/// A folder of the run's own, held open from right after it was made. The handle does not
+/// let others delete or rename the folder while it is held, and asks for no access that the
+/// shells, which run in it, would have to share.
+struct Folder {
+    path: PathBuf,
+    held: File,
+    id: Identity,
+}
+
 /// A new, empty folder of this run's own: never one that was there before.
-fn new_folder(shell: &str, keep: Keep, end: End) -> PathBuf {
+fn new_folder(shell: &str, keep: Keep, end: End) -> Folder {
     for n in 0..100 {
-        let folder = std::env::temp_dir().join(format!(
+        let path = std::env::temp_dir().join(format!(
             "timo-history-{}-{shell}-{keep:?}-{end:?}-{n}",
             std::process::id()
         ));
-        match std::fs::create_dir(&folder) {
-            Ok(()) => return folder,
+        match std::fs::create_dir(&path) {
+            Ok(()) => {
+                // Listing access makes Windows keep the share mode: a handle that may only
+                // read attributes does not stop a rename.
+                let held = OpenOptions::new()
+                    .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&path)
+                    .unwrap_or_else(|e| panic!("cannot hold {}: {e}", path.display()));
+                let id = identity(&held)
+                    .unwrap_or_else(|e| panic!("cannot identify {}: {e}", path.display()));
+                return Folder { path, held, id };
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => panic!("cannot make {}: {e}", folder.display()),
+            Err(e) => panic!("cannot make {}: {e}", path.display()),
         }
     }
     panic!("no new folder for {shell} {keep:?} {end:?}");
@@ -114,19 +138,37 @@ struct Made {
     held: File,
 }
 
-/// Which file a handle is: the volume and the file index Windows gives it.
-fn identity(file: &File) -> io::Result<(u32, u32, u32)> {
-    // SAFETY: a plain struct of integers, filled in by the call below.
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: an open file handle, and a struct of the size the call writes.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+/// Which file a handle is: the volume and the 128-bit file identifier Windows gives it. The
+/// 64-bit file index is not unique on ReFS (round 12 of the PR #64 review, finding 151).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Identity {
+    volume: u64,
+    file: [u8; 16],
+}
+
+fn identity(file: &File) -> io::Result<Identity> {
+    let mut info = FILE_ID_INFO {
+        VolumeSerialNumber: 0,
+        FileId: FILE_ID_128 {
+            Identifier: [0; 16],
+        },
+    };
+    // SAFETY: an open handle, and a struct of the size the class writes.
+    let got = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if got == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok((
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-    ))
+    Ok(Identity {
+        volume: info.VolumeSerialNumber,
+        file: info.FileId.Identifier,
+    })
 }
 
 /// Makes each of `names` new and empty in `folder`, adding each one made to `made`. A file
@@ -144,14 +186,15 @@ fn make(folder: &Path, names: &[&'static str], made: &mut Vec<Made>) {
     }
 }
 
-/// Removes the file at `made.path` if it is the file the run made: opened without following a
-/// link, compared by its file index, and removed through that same handle. Whether it was.
-fn remove(made: Made) -> io::Result<bool> {
+/// Removes what is at `path` if it is `id`: opened without following a link, compared by its
+/// identifier, and removed through that same handle. A folder goes only if it is empty.
+/// Whether it was removed; an identifier that cannot be read removes nothing.
+fn remove_if(path: &Path, id: Identity, flags: u32) -> io::Result<bool> {
     let now = OpenOptions::new()
         .access_mode(DELETE | FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&made.path)?;
-    if identity(&now)? != identity(&made.held)? {
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | flags)
+        .open(path)?;
+    if identity(&now)? != id {
         return Ok(false);
     }
     let delete = FILE_DISPOSITION_INFO { DeleteFile: true };
@@ -167,26 +210,60 @@ fn remove(made: Made) -> io::Result<bool> {
     if set == 0 {
         return Err(io::Error::last_os_error());
     }
-    // The file goes once both handles are closed.
-    drop(now);
-    drop(made.held);
     Ok(true)
 }
 
-/// Removes the files the run made, each only if it is still the file it made, then the folder
-/// if nothing else is in it.
-fn clean(folder: &Path, made: Vec<Made>) {
+/// Removes the file at `made.path` if it is the file the run made. It goes once both handles
+/// are closed.
+fn remove(made: Made) -> io::Result<bool> {
+    let id = identity(&made.held)?;
+    remove_if(&made.path, id, 0)
+}
+
+/// Removes the run's folder if it is still that folder and nothing is in it. The held handle,
+/// which does not let anyone delete the folder, is let go of first; the identifier read when
+/// it was made says whether what is at that name now is still the folder.
+fn remove_folder(folder: Folder) -> io::Result<bool> {
+    drop(folder.held);
+    remove_if(&folder.path, folder.id, FILE_FLAG_BACKUP_SEMANTICS)
+}
+
+/// Says what was left and why.
+fn left(path: &Path, removed: io::Result<bool>) {
+    match removed {
+        Ok(true) => {}
+        Ok(false) => println!("left {}: something else is at that name", path.display()),
+        Err(e) => println!("left {} ({e})", path.display()),
+    }
+}
+
+/// Removes the files the run made, each only if it is still the file it made.
+fn clean_files(made: Vec<Made>) {
     for made in made {
         let path = made.path.clone();
-        match remove(made) {
-            Ok(true) => {}
-            Ok(false) => println!("left {}: another file is at that name", path.display()),
-            Err(e) => println!("left {} ({e})", path.display()),
-        }
+        left(&path, remove(made));
     }
-    if let Err(e) = std::fs::remove_dir(folder) {
-        println!("left {} ({e})", folder.display());
+}
+
+/// Removes the files the run made, then the folder if it is still the run's and empty.
+fn clean(folder: Folder, made: Vec<Made>) {
+    clean_files(made);
+    let path = folder.path.clone();
+    left(&path, remove_folder(folder));
+}
+
+/// Gives `from` the name `to`, only if nothing has that name.
+fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    let wide = |path: &Path| -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    };
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: two NUL-terminated paths; no flag, so an existing name is not replaced.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
     }
+    Ok(())
 }
 
 /// Reads the terminal's events into `seen` until `done` says so or `WAIT` passed. Whether it
@@ -306,10 +383,10 @@ fn kept(shell: &Path, keep: Keep, end: End) -> Seen {
     let folder = new_folder(&name, keep, end);
     let mut made = Vec::new();
     let seen = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        make(&folder, &keep.files(), &mut made);
-        run(shell, keep, end, &folder)
+        make(&folder.path, &keep.files(), &mut made);
+        run(shell, keep, end, &folder.path)
     }));
-    clean(&folder, made);
+    clean(folder, made);
     seen.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
@@ -370,32 +447,100 @@ fn run(shell: &Path, keep: Keep, end: End, folder: &Path) -> Seen {
 }
 
 /// The clean-up removes a file the run made, and leaves a file that took its name: it was
-/// moved away, and another file was put there (round 11, finding 140).
+/// moved away, and another file was put there (round 11, finding 140). The test makes its own
+/// files new and removes each of them, and its folder, by identity too (round 12, finding
+/// 150).
 #[test]
 fn only_the_files_the_run_made_are_removed() {
     let folder = new_folder("clean", Keep::SaveIncrementally, End::ByTimo);
     let mut made = Vec::new();
-    make(&folder, &["ours.txt", "taken.txt"], &mut made);
-    let moved = folder.join("moved.txt");
-    std::fs::rename(folder.join("taken.txt"), &moved).unwrap();
-    std::fs::write(folder.join("taken.txt"), b"not the run's").unwrap();
-    clean(&folder, made);
+    make(&folder.path, &["ours.txt", "taken.txt"], &mut made);
+    let taken = folder.path.join("taken.txt");
+    let moved = Made {
+        path: folder.path.join("moved.txt"),
+        held: made[1].held.try_clone().unwrap(),
+    };
+    move_new(&taken, &moved.path).unwrap();
+    let mut put = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&taken)
+        .unwrap();
+    io::Write::write_all(&mut put, b"not the run's").unwrap();
+    let put = Made {
+        path: taken.clone(),
+        held: put,
+    };
+
+    clean_files(made);
     assert!(
-        !folder.join("ours.txt").exists(),
+        !folder.path.join("ours.txt").exists(),
         "the run's own file is removed"
     );
     assert_eq!(
-        std::fs::read(folder.join("taken.txt")).unwrap(),
+        std::fs::read(&taken).unwrap(),
         b"not the run's",
         "the file put at that name is left"
     );
     assert!(
-        folder.exists(),
-        "the folder is left, since files remain in it"
+        moved.path.exists(),
+        "the moved file is left at its new name"
     );
-    std::fs::remove_file(folder.join("taken.txt")).unwrap();
-    std::fs::remove_file(&moved).unwrap();
-    std::fs::remove_dir(&folder).unwrap();
+
+    assert!(remove(put).unwrap());
+    assert!(remove(moved).unwrap());
+    let path = folder.path.clone();
+    assert!(remove_folder(folder).unwrap());
+    assert!(!path.exists());
+}
+
+/// Identifiers that share their lower 64 bits are told apart: on ReFS only the full 128 bits
+/// name one file (round 12, finding 151).
+#[test]
+fn identifiers_that_differ_only_in_their_upper_bits_are_different_files() {
+    let lower = [7u8; 8];
+    let mut one = [0u8; 16];
+    let mut other = [1u8; 16];
+    one[..8].copy_from_slice(&lower);
+    other[..8].copy_from_slice(&lower);
+    let one = Identity {
+        volume: 9,
+        file: one,
+    };
+    let other = Identity {
+        volume: 9,
+        file: other,
+    };
+    assert_ne!(one, other);
+    let same = Identity {
+        volume: 9,
+        file: one.file,
+    };
+    assert_eq!(one, same);
+}
+
+/// A folder the run holds cannot be renamed by anyone else, and is not removed while something
+/// is in it (round 12, finding 150).
+#[test]
+fn the_run_s_folder_stays_where_it_is_and_goes_only_when_empty() {
+    let folder = new_folder("held", Keep::SaveIncrementally, End::ByTimo);
+    let elsewhere = folder.path.with_extension("moved");
+    assert!(
+        move_new(&folder.path, &elsewhere).is_err(),
+        "the held folder was renamed"
+    );
+    let mut made = Vec::new();
+    make(&folder.path, &["inside.txt"], &mut made);
+    let inside = made.pop().unwrap();
+    let id = folder.id;
+    let path = folder.path.clone();
+    assert!(
+        remove_if(&path, id, FILE_FLAG_BACKUP_SEMANTICS).is_err(),
+        "a folder with a file in it is not removed"
+    );
+    assert!(remove(inside).unwrap());
+    assert!(remove_folder(folder).unwrap());
+    assert!(!path.exists());
 }
 
 #[test]

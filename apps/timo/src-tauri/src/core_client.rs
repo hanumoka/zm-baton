@@ -93,11 +93,14 @@ pub async fn earlier_core() -> Earlier {
 fn earlier_refusal(earlier: &Earlier) -> Option<String> {
     match earlier {
         Earlier::NotRunning => None,
+        // Only who serves the pipe is known: neither that it is a core nor what ending it
+        // would end (round 12 of the PR #64 review, finding 152).
         Earlier::Running { pid } => Some(format!(
-            "이전 판의 티모 코어(프로세스 {pid})가 이 Windows 세션에서 돌고 있습니다. \
-             이 창은 그 코어와 통신할 수 없어 그 터미널을 보여 주지 못합니다. \
-             새 코어는 띄우지 않았습니다. 작업 관리자에서 그 프로세스를 끝내면 \
-             그 터미널에서 돌던 것도 함께 끝납니다. 끝낸 뒤 창을 다시 열어 주세요."
+            "이전 판의 티모 코어가 쓰던 통로를 이 Windows 세션의 프로세스 {pid}가 열고 있습니다. \
+             이전 판의 티모 코어일 수 있습니다. 이 창은 그 프로세스와 통신하지 않으므로 \
+             그 터미널을 보여 주지 못하고, 새 코어도 띄우지 않았습니다. \
+             그 프로세스가 무엇인지 작업 관리자에서 확인해 주세요. 그 프로세스를 끝내도 \
+             그 터미널에서 돌던 프로그램은 끝나지 않을 수 있습니다. 그 통로가 닫힌 뒤 창을 다시 열어 주세요."
         )),
         Earlier::Unknown(why) => Some(format!(
             "이전 판의 티모 코어 통로가 있지만 누가 열었는지 확인하지 못했습니다. \
@@ -421,6 +424,7 @@ pub async fn end_own_core(pid: u32) -> Result<(), String> {
 }
 
 /// How asking the core to end went.
+#[derive(Debug)]
 pub enum Ending {
     /// The core closed the connection and its process ended within the wait.
     Ended {
@@ -436,6 +440,9 @@ pub enum Ending {
         /// What it listed when it began to end (`ShuttingDown`); None if it did not answer
         /// within the wait, while it may still have been checking what runs.
         listed: Option<Programs>,
+        /// Whether it said it read the terminal's output to its end (its `Finished`): a core
+        /// that said so may still not have ended (round 12 of the PR #64 review, finding 153).
+        output_read_to_end: Option<bool>,
         /// What the OS last said of the core's process: None if it was not asked, because
         /// the core had not closed the connection yet; `Unknown` if it could not say.
         last: Option<core_procs::Liveness>,
@@ -497,15 +504,21 @@ impl Core {
                 listed: listed.unwrap_or_else(unknown),
                 output_read_to_end: read,
             },
-            Err(_) => Ending::NotEnded { listed, last },
+            Err(_) => Ending::NotEnded {
+                listed,
+                output_read_to_end: read,
+                last,
+            },
         }
     }
 
     /// Asks a core whose process is not known to end, as `shutdown` does, and waits up to
-    /// `wait` for it to close the connection. Whether it ended cannot be checked.
-    pub async fn ask_to_end_unchecked(&mut self, wait: Duration) {
+    /// `wait` for it to close the connection. Whether it ended cannot be checked. Whether it
+    /// said it read the terminal's output to its end (round 12, finding 153).
+    pub async fn ask_to_end_unchecked(&mut self, wait: Duration) -> Option<bool> {
         let (mut listed, mut read) = (None, None);
         let _ = tokio::time::timeout(wait, self.ask_to_end(&mut listed, &mut read)).await;
+        read
     }
 
     /// Sends `Shutdown` and reads the answers until the core closes the connection. `listed`
@@ -548,10 +561,73 @@ mod tests {
         assert_eq!(earlier_refusal(&Earlier::NotRunning), None);
         let running = earlier_refusal(&Earlier::Running { pid: 4321 }).unwrap();
         assert!(running.contains("4321"), "{running}");
-        assert!(running.contains("새 코어는 띄우지 않았습니다"), "{running}");
+        assert!(running.contains("새 코어도 띄우지 않았습니다"), "{running}");
+        // Only who serves the pipe is known (round 12, finding 152).
+        assert!(running.contains("끝나지 않을 수 있습니다"), "{running}");
+        assert!(!running.contains("함께 끝납니다"), "{running}");
         let unknown = earlier_refusal(&Earlier::Unknown("why".into())).unwrap();
         assert!(unknown.contains("확인하지 못했습니다"), "{unknown}");
         assert!(unknown.contains("새 코어는 띄우지 않았습니다"), "{unknown}");
+    }
+
+    /// A core that answered both `ShuttingDown` and `Finished` but did not close the
+    /// connection within the wait: the window keeps what it was told of the output, whether
+    /// it knows the core's process or not (round 12 of the PR #64 review, finding 153).
+    #[tokio::test]
+    async fn what_the_core_said_of_the_output_is_kept_when_it_does_not_end_in_time() {
+        /// A core that answers `Shutdown` and keeps the connection open until the test ends.
+        fn answering_core() -> (Core, tokio::sync::oneshot::Sender<()>) {
+            let (window_side, core_side) = tokio::io::duplex(64 * 1024);
+            let (done, wait) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let mut conn = Framed::new(core_side, FrameCodec::new());
+                while let Some(Ok(frame)) = conn.next().await {
+                    if frame == Frame::Control(Control::Shutdown) {
+                        let listed = Control::ShuttingDown(unknown());
+                        conn.send(Frame::Control(listed)).await.unwrap();
+                        let finished = Control::Finished {
+                            output_read_to_end: false,
+                        };
+                        conn.send(Frame::Control(finished)).await.unwrap();
+                        let _ = wait.await;
+                        return;
+                    }
+                }
+            });
+            let core = Core {
+                conn: Framed::new(Box::new(window_side), FrameCodec::new()),
+                pid: None,
+            };
+            (core, done)
+        }
+
+        let (mut core, done) = answering_core();
+        // An odd pid: no real process has it, and it is not asked while the connection is open.
+        let process = ProgramInfo {
+            pid: 3,
+            name: "timo-core.exe".into(),
+            start_time: 1,
+        };
+        let ending = core.shutdown(Duration::from_millis(300), &process).await;
+        assert!(
+            matches!(
+                ending,
+                Ending::NotEnded {
+                    listed: Some(_),
+                    output_read_to_end: Some(false),
+                    last: None
+                }
+            ),
+            "{ending:?}"
+        );
+        drop(done);
+
+        let (mut core, done) = answering_core();
+        assert_eq!(
+            core.ask_to_end_unchecked(Duration::from_millis(300)).await,
+            Some(false)
+        );
+        drop(done);
     }
 
     /// A core of another protocol version answers the handshake: the window refuses it and

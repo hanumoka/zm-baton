@@ -32,7 +32,12 @@ use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 /// that runs in the terminal (zm-docs DEC-0300). The core no longer answers
 /// `ProgramsChanged`. A version 3 window would send what was agreed, which a version 4 core
 /// would not check.
-pub const PROTOCOL_VERSION: u32 = 4;
+///
+/// 5: the core tells the request to quit whether it read the output to its end (`Finished`),
+/// and the window process holds a mutex of its own in the Windows session. A version 4 window
+/// does not hold it: one could attach beside a version 5 window, and the quit of one would end
+/// the terminal under the other (round 12 of the PR #64 review, finding 149).
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Largest frame either side accepts. Output is sent in chunks well below this.
 pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;

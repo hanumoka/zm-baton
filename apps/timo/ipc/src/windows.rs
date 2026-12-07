@@ -24,7 +24,9 @@ use std::os::windows::io::AsRawHandle;
 use std::ptr;
 use std::time::{Duration, Instant};
 
-use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+use tokio::net::windows::named_pipe::{
+    ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
+};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_BUSY, GetLastError, HANDLE, LocalFree,
 };
@@ -341,13 +343,23 @@ pub async fn connect(endpoint: &Endpoint) -> Result<(BoxConn, Option<u32>), Conn
 /// served by this user in this Windows session. Another user's pipe, or one served from
 /// another session, is not this session's core and is passed over. Sends nothing on the pipe.
 pub async fn earlier_core(endpoint: &Endpoint) -> Earlier {
-    for name in &endpoint.earlier {
+    earlier_core_with(&endpoint.earlier, |name| ClientOptions::new().open(name)).await
+}
+
+/// `earlier_core`, opening each name with `open`. A pipe that would not open says nothing of
+/// who serves it: only one that does not exist is passed over. Windows refuses to open a pipe
+/// for another user, and also for this user when an elevated process serves it (round 12 of
+/// the PR #64 review, finding 148).
+async fn earlier_core_with(
+    names: &[String],
+    mut open: impl FnMut(&str) -> io::Result<NamedPipeClient>,
+) -> Earlier {
+    for name in names {
         let deadline = Instant::now() + Duration::from_secs(2);
         let client = loop {
-            match ClientOptions::new().open(name) {
+            match open(name) {
                 Ok(client) => break Some(client),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => break None,
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => break None,
                 Err(e)
                     if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
                         && Instant::now() < deadline =>
@@ -521,6 +533,17 @@ mod tests {
             "{:?}",
             denied.err()
         );
+    }
+
+    /// A pipe under an earlier name that Windows will not open is not taken for none: who
+    /// serves it is not known (round 12 of the PR #64 review, finding 148).
+    #[tokio::test]
+    async fn an_earlier_pipe_that_will_not_open_is_not_known() {
+        let names = vec![r"\\.\pipe\timo-test-not-opened".to_owned()];
+        let denied = earlier_core_with(&names, |_| Err(io::Error::from_raw_os_error(5))).await;
+        assert!(matches!(denied, Earlier::Unknown(_)), "{denied:?}");
+        let none = earlier_core_with(&names, |_| Err(io::Error::from_raw_os_error(2))).await;
+        assert_eq!(none, Earlier::NotRunning);
     }
 
     /// A core of an earlier build, under the name it used, is found and named by its process;
