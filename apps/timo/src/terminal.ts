@@ -23,7 +23,9 @@ interface Hooks {
 }
 
 /** A notice of Timo's own; kept as an object, to take that one from the list. */
-type Notice = { text: string };
+/** A notice. `plain` is what it says once keys no longer reach the core: no key does what it
+ *  said then (round 21 of the PR #64 review, finding 237). */
+type Notice = { text: string; plain?: string };
 
 /** Same as the core's scrollback (core/src/terminal.rs SCROLLBACK_LINES). */
 const SCROLLBACK_LINES = 2000;
@@ -72,7 +74,8 @@ const AHEAD = 1024 * 1024;
  * in the alternate screen, which keeps no lines above it, its line feed scrolled the first
  * line away (round 20 of the PR #64 review, finding 225); its cursor save also took the one
  * the program had (finding 218, H-150). They are the notices of the screen shown: a new record
- * or a new shell starts a new list.
+ * or a new shell starts a new list. Each is said once xterm.js read the output that came before
+ * it (round 21, finding 237).
  */
 export class TerminalView {
   private readonly term: Terminal;
@@ -89,17 +92,27 @@ export class TerminalView {
   private record = 0;
   /** Why the core did not attach this connection, if it said; kept for the warning. */
   private refused: string | null = null;
+  /** The screen shown: a new record or a new shell starts another, with its own notices. */
+  private screen = 0;
+  /** The connection whose record is the screen shown. */
+  private shownBy = 0;
+  /**
+   * Why the connection of the screen shown closed, as its warning said, the output the screen
+   * could not draw too. Said again with what a retry says, until a new record replaces that
+   * screen: a failed retry took the warning's place (round 21 of the PR #64 review, finding
+   * 235).
+   */
+  private lastWords: string | null = null;
   /** What the connections sent and xterm.js was not handed yet, in order. */
   private readonly queue: { attempt: number; message: Message }[] = [];
   /** Output handed to xterm.js and not parsed yet, in bytes. */
   private ahead = 0;
   private pumping = false;
-  /** xterm.js refused output of this connection: the screen does not show all it got. */
-  private dropped = false;
   /** Timo's notices of the screen shown, oldest first. */
   private notices: Notice[] = [];
-  /** The notice of why the connection closes, and that of output not drawn: the warning at the
-   *  end of the connection says them again, and they go from the list then. */
+  /** The notice of why the connection closes, and that of output the screen shown could not
+   *  draw: the warning at the end of the connection says them again, and they go from the list
+   *  then. A new shell's screen has its own (round 21 of the PR #64 review, finding 236). */
   private reason: Notice | null = null;
   private droppedNotice: Notice | null = null;
   /**
@@ -162,7 +175,6 @@ export class TerminalView {
     this.replaying = true;
     this.shell = 'running';
     this.refused = null;
-    this.dropped = false;
     this.closed = false;
 
     const channel = new Channel<ArrayBuffer>();
@@ -183,7 +195,7 @@ export class TerminalView {
       if (attempt !== this.attempt) return;
       this.replaying = false;
       this.fitToWindow();
-      this.hooks.onProblem(String(error));
+      this.hooks.onProblem(this.withLastWords(String(error)));
     }
   }
 
@@ -229,20 +241,42 @@ export class TerminalView {
     }
   }
 
-  /** xterm.js refused a write of this connection: the screen misses it, which is said now and
-   *  at the end of the connection. */
+  /** xterm.js refused a write of this connection: the screen shown misses it, which is said now
+   *  and at the end of the connection. Once per screen: a new shell's screen says it again
+   *  (round 21 of the PR #64 review, finding 236). */
   private refusedWrite(): void {
-    if (this.dropped) return;
-    this.dropped = true;
+    if (this.droppedNotice) return;
     this.droppedNotice = this.say(DROPPED);
   }
 
   /** Says a notice under the terminal, after those of the screen shown. */
-  private say(text: string): Notice {
-    const notice = { text };
+  private say(text: string, plain?: string): Notice {
+    const notice = { text, plain };
     this.notices = [...this.notices, notice];
     this.showNotices();
     return notice;
+  }
+
+  /** Says `plain`, and what `key` does while keys reach the core. */
+  private sayWithKey(plain: string, key: string): void {
+    if (this.closed) this.say(plain);
+    else this.say(`${plain} ${key}`, plain);
+  }
+
+  /**
+   * Runs `said` once xterm.js read the output that came before, if the connection and the screen
+   * are still those it is about. Said at once, the end of the shell, with Enter to start a new
+   * one, came while 851,977 bytes of its last output were still being read (round 21 of the PR
+   * #64 review, finding 237).
+   */
+  private inTurn(current: () => boolean, refused: () => void, said: () => void): void {
+    const screen = this.screen;
+    whenRead(this.term, () => current() && screen === this.screen, said, refused);
+  }
+
+  /** `text`, then why the connection of the screen shown closed (`lastWords`). */
+  private withLastWords(text: string): string {
+    return this.lastWords === null ? text : `${text}\n${this.lastWords}`;
   }
 
   private showNotices(): void {
@@ -251,6 +285,7 @@ export class TerminalView {
 
   /** The screen shown starts again: a new record, or a new shell. */
   private clearNotices(): void {
+    this.screen++;
     this.notices = [];
     this.reason = null;
     this.droppedNotice = null;
@@ -314,6 +349,8 @@ export class TerminalView {
         this.replaying = true;
         this.shell = 'running';
         this.shown = true;
+        this.shownBy = attempt;
+        this.lastWords = null;
         this.clearNotices();
         startRecord(this.term, event.cols, event.rows, current, refused);
         break;
@@ -337,10 +374,12 @@ export class TerminalView {
       }
       case 'shell_exited': {
         // At its place in the output, live or within the record: a window that reads the
-        // record says it too.
-        this.shell = 'ended';
+        // record says it too. Enter starts a new shell once the last output was read.
         const code = event.code === null ? '' : ` (종료 코드 ${event.code})`;
-        this.say(`셸이 끝났습니다${code}. Enter를 누르면 새 셸을 엽니다.`);
+        this.inTurn(current, refused, () => {
+          this.shell = 'ended';
+          this.sayWithKey(`셸이 끝났습니다${code}.`, 'Enter를 누르면 새 셸을 엽니다.');
+        });
         break;
       }
       case 'disconnected':
@@ -357,11 +396,20 @@ export class TerminalView {
             this.attempt++;
             this.live = false;
             this.replaying = false;
-            this.notices = this.notices.filter(
-              (notice) => notice !== this.reason && notice !== this.droppedNotice,
-            );
+            const words = disconnectedText(this.refused, this.droppedNotice !== null);
+            // No key reaches a core now: a notice says only what happened (finding 237).
+            this.notices = this.notices
+              .filter((notice) => notice !== this.reason && notice !== this.droppedNotice)
+              .map((notice) => (notice.plain === undefined ? notice : { text: notice.plain }));
+            this.reason = null;
+            this.droppedNotice = null;
             this.showNotices();
-            this.hooks.onProblem(disconnectedText(this.refused, this.dropped));
+            if (attempt === this.shownBy) {
+              this.lastWords = words;
+              this.hooks.onProblem(words);
+            } else {
+              this.hooks.onProblem(this.withLastWords(words));
+            }
           },
           refused,
         );
@@ -371,9 +419,11 @@ export class TerminalView {
         this.clearNotices();
         break;
       case 'refused':
-        // Said now, and kept for the warning if the connection then closes.
+        // Said, and kept for the warning if the connection then closes.
         this.refused = event.message;
-        this.reason = this.say(`티모 코어: ${event.message}`);
+        this.inTurn(current, refused, () => {
+          this.reason = this.say(`티모 코어: ${event.message}`);
+        });
         break;
       case 'let_go':
       // The window let go of the terminal to end it (round 16 of the PR #64 review, finding
@@ -381,14 +431,18 @@ export class TerminalView {
       // finding 197): the connection closes next.
       case 'ended':
         this.refused = event.message;
-        this.reason = this.say(`티모: ${event.message}`);
+        this.inTurn(current, refused, () => {
+          this.reason = this.say(`티모: ${event.message}`);
+        });
         break;
       case 'core_error':
-        if (this.shell === 'starting') {
-          this.restartFailed(event.message);
-        } else {
-          this.say(`티모 코어: ${event.message}`);
-        }
+        this.inTurn(current, refused, () => {
+          if (this.shell === 'starting') {
+            this.restartFailed(event.message);
+          } else {
+            this.say(`티모 코어: ${event.message}`);
+          }
+        });
         break;
     }
   }
@@ -396,6 +450,6 @@ export class TerminalView {
   /** A new shell could not be started: Enter tries again. */
   private restartFailed(message: string): void {
     this.shell = 'ended';
-    this.say(`새 셸을 열지 못했습니다: ${message}. Enter를 누르면 다시 시도합니다.`);
+    this.sayWithKey(`새 셸을 열지 못했습니다: ${message}.`, 'Enter를 누르면 다시 시도합니다.');
   }
 }

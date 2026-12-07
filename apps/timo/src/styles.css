@@ -9,35 +9,79 @@ body,
 }
 
 .app {
+  /* Two lines of 13px at 1.5, their padding and the border. */
+  --status-height: 52px;
   display: flex;
   flex-direction: column;
   height: 100%;
 }
 
-/* The terminal keeps the size of the record it shows; what the window has no room for is cut. */
+/*
+ * The terminal keeps the size of the record it shows; when the window is smaller, the screen
+ * scrolls, so every cell can be read and selected (round 21 of the PR #64 review, finding 234).
+ */
 .screen {
   position: relative;
   flex: 1 1 auto;
   min-height: 0;
-  overflow: hidden;
+  overflow: auto;
 }
 
+/*
+ * Where the terminal is fitted: the window less the bar, whether the screen shows scroll bars
+ * or not. Sized by the screen, the scroll bars of a terminal larger than the window would make
+ * the window ask for another size.
+ */
 .terminal {
   position: absolute;
-  inset: 8px;
+  top: 8px;
+  left: 8px;
+  width: calc(100vw - 16px);
+  height: calc(100vh - var(--status-height) - 16px);
+}
+
+/* Where a terminal smaller than the window leaves room, the page's colour, not xterm.js's black. */
+.terminal .xterm-viewport {
+  background-color: #1b1d21;
 }
 
 /* Two lines high, whatever it says: what it says never changes the terminal's size. */
 .status {
   flex: none;
+  display: flex;
+  align-items: flex-start;
   box-sizing: border-box;
-  height: calc(3em + 13px);
-  overflow-y: auto;
-  padding: 6px 12px;
+  height: var(--status-height);
   border-top: 1px solid #2f343c;
   color: #b8bcc4;
   font-size: 13px;
   line-height: 1.5;
+}
+
+.said {
+  flex: 1 1 auto;
+  box-sizing: border-box;
+  height: 100%;
+  overflow-y: auto;
+  padding: 6px 12px;
+}
+
+/* Shown while earlier notices are read and a newer one came above them. */
+.newest {
+  flex: none;
+  margin: 6px 12px 0 0;
+  padding: 0 12px;
+  border: 1px solid #5a6270;
+  border-radius: 4px;
+  background: #2a2e35;
+  color: #e6e6e6;
+  font: inherit;
+  cursor: pointer;
+}
+
+.newest:focus-visible {
+  outline: 2px solid #7aa2f7;
+  outline-offset: -2px;
 }
 
 .problem {

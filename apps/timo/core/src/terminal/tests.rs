@@ -308,19 +308,40 @@ fn the_end_comes_after_the_last_output_however_late_it_is() {
     assert!(lock(&shared).may_restart().unwrap());
 }
 
+/// A program the shell left keeps the terminal and gets the keys. A size asked for meanwhile
+/// waits for the next shell: the console drew its screen again at a smaller size, and the last
+/// lines the shell wrote were gone from every window, also from a larger one that attached
+/// later (round 21 of the PR #64 review, finding 232). The same holds once the output ended,
+/// until the session is let go of: a console that is closing refuses a size, and the next
+/// shell started at the old one (finding 233).
 #[test]
-fn what_the_shell_left_keeps_the_terminal_its_keys_and_its_size() {
+fn what_the_shell_left_keeps_the_terminal_and_its_keys_and_a_size_waits() {
     let drained = Arc::new(Drained::default());
     let (terminal, keys, seen) = terminal_with(Arc::clone(&drained));
     let shared = Arc::clone(&terminal.shared);
+    let mut live = terminal.attach().unwrap().events;
     let wait = {
         let (shared, drained) = (Arc::clone(&shared), Arc::clone(&drained));
         thread::spawn(move || shell_ended(&shared, 0, Ok(Some(0)), &drained))
     };
     assert!(eventually(|| lock(&shared).left));
-    // A program the shell left is still attached: the terminal is kept for it.
+    // A program the shell left is still attached: the terminal is kept for it, at its size.
     terminal.resize(30, 100).unwrap();
-    assert_eq!(*lock(&seen.sizes), [(30, 100)], "the size reaches it");
+    assert!(lock(&seen.sizes).is_empty(), "the console keeps its size");
+    assert!(events(&mut live).is_empty(), "no size is sent");
+    {
+        let inner = lock(&shared);
+        assert_eq!(
+            (inner.rows, inner.cols, inner.wanted),
+            (24, 80, Some((30, 100)))
+        );
+        let resized = inner
+            .record
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::Resize { .. }));
+        assert!(!resized, "no size is recorded");
+    }
     terminal.input(b"k");
     assert_eq!(keys.recv_timeout(Duration::from_secs(1)).unwrap(), b"k");
     assert!(
@@ -336,7 +357,10 @@ fn what_the_shell_left_keeps_the_terminal_its_keys_and_its_size() {
     drained.set();
     wait.join().unwrap();
     assert!(seen.closed.load(Ordering::SeqCst));
-    assert_eq!(lock(&shared).ended, Some(Some(0)));
+    assert!(lock(&seen.sizes).is_empty());
+    let inner = lock(&shared);
+    assert_eq!(inner.ended, Some(Some(0)));
+    assert_eq!(inner.wanted, Some((30, 100)), "the next shell starts at it");
 }
 
 #[test]
@@ -673,6 +697,9 @@ fn a_request_that_stops_while_it_lists_lets_the_later_ones_go_on() {
     );
 }
 
+/// A size the console refuses changes nothing a window shows, and is tried again when asked
+/// again. It is kept for the next shell: a console that is closing refuses it, and the next
+/// shell started at the old size (round 21 of the PR #64 review, finding 233).
 #[test]
 fn a_size_the_pty_refuses_changes_nothing_and_is_tried_again() {
     let (terminal, _keys, seen) = terminal();
@@ -683,9 +710,14 @@ fn a_size_the_pty_refuses_changes_nothing_and_is_tried_again() {
     assert_eq!(
         {
             let inner = lock(&terminal.shared);
-            (inner.rows, inner.cols, inner.record.steps.len())
+            (
+                inner.rows,
+                inner.cols,
+                inner.record.steps.len(),
+                inner.wanted,
+            )
         },
-        (24, 80, 0)
+        (24, 80, 0, Some((30, 100)))
     );
     seen.refuse.store(false, Ordering::SeqCst);
     terminal.resize(30, 100).unwrap();

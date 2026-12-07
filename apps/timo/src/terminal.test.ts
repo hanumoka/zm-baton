@@ -63,6 +63,9 @@ const inside = (view: TerminalView) => view as unknown as Inside;
 /** The commands the page sent to the window process, by name. */
 const sent = (name: string) => vi.mocked(invoke).mock.calls.filter(([command]) => command === name).length;
 
+/** Resolves once xterm.js read what was written before. */
+const flush = (term: Terminal) => new Promise<void>((done) => term.write('', done));
+
 /** Waits until `seen` holds, as xterm.js parses in turns of its own. */
 async function until(seen: () => boolean, ms = 30_000): Promise<void> {
   const start = Date.now();
@@ -219,6 +222,7 @@ describe("Timo's notices", () => {
     send(event({ type: 'live' }));
     send(event({ type: 'shell_exited', code: 0 }));
     send(event({ type: 'ended', message: '끝났습니다.' }));
+    await until(() => notices().length === 2);
     expect(notices()).toEqual(['셸이 끝났습니다 (종료 코드 0). Enter를 누르면 새 셸을 엽니다.', '티모: 끝났습니다.']);
     send(event({ type: 'disconnected' }));
     await until(() => problems.some((problem) => problem !== null));
@@ -227,8 +231,9 @@ describe("Timo's notices", () => {
     expect(shown[3]).toBe('KEEP-ME');
     expect(shown.join('')).not.toContain('끝났습니다');
     expect(problems.at(-1)).toContain('끝났습니다.');
-    // Why the connection closed is in the warning; that the shell ended stays a notice.
-    expect(notices()).toEqual(['셸이 끝났습니다 (종료 코드 0). Enter를 누르면 새 셸을 엽니다.']);
+    // Why the connection closed is in the warning; that the shell ended stays a notice, without
+    // the key that no longer reaches a core (round 21, finding 237).
+    expect(notices()).toEqual(['셸이 끝났습니다 (종료 코드 0).']);
   });
 
   it('leave the alternate screen whole, ended on its last line in a scroll region (round 20, finding 225)', async () => {
@@ -253,13 +258,59 @@ describe("Timo's notices", () => {
     send(event({ type: 'attached', cols: 20, rows: 5 }));
     send(event({ type: 'shell_exited', code: null }));
     send(event({ type: 'live' }));
+    await until(() => notices().length > 0);
     expect(notices()).toEqual(['셸이 끝났습니다. Enter를 누르면 새 셸을 엽니다.']);
     send(output('\x1bc'));
     send(event({ type: 'shell_started' }));
     expect(notices()).toEqual([]);
+    // A notice of the screen before the next record is not said on the next one.
     send(event({ type: 'core_error', message: '문제' }));
     send(event({ type: 'attached', cols: 20, rows: 5 }));
+    await flush(term);
     expect(notices()).toEqual([]);
+  });
+
+  it("are said once the output before them was read: the shell's end and Enter too (round 21, finding 237)", async () => {
+    const term = new Terminal({ cols: 80, rows: 5, allowProposedApi: true });
+    const { view, notices, send } = await attached(term);
+    send(event({ type: 'attached', cols: 80, rows: 5 }));
+    send(event({ type: 'live' }));
+    await until(() => inside(view).live);
+    const piece = new Uint8Array(64 * 1024).fill(0x78);
+    for (let i = 0; i < 14; i++) send(output(piece));
+    send(output('\r\ntimo-mark-237'));
+    send(event({ type: 'shell_exited', code: 0 }));
+    expect(notices()).toEqual([]);
+    const restarts = sent('restart_shell');
+    term.input('\r');
+    expect(sent('restart_shell')).toBe(restarts);
+    await until(() => notices().length > 0);
+    expect(lines(term).join('\n')).toContain('timo-mark-237');
+    expect(notices()).toEqual(['셸이 끝났습니다 (종료 코드 0). Enter를 누르면 새 셸을 엽니다.']);
+  });
+
+  it("say again that a new shell's screen misses output (round 21, finding 236)", async () => {
+    const term = new Terminal({ cols: 20, rows: 5, allowProposedApi: true });
+    const write = term.write.bind(term);
+    let refuse = false;
+    term.write = ((data: string | Uint8Array, callback?: () => void) => {
+      if (refuse && typeof data !== 'string' && data.length > 0) throw new Error('write data discarded');
+      write(data, callback);
+    }) as Terminal['write'];
+    const { notices, send } = await attached(term);
+    send(event({ type: 'attached', cols: 20, rows: 5 }));
+    send(event({ type: 'live' }));
+    refuse = true;
+    send(output('lost'));
+    refuse = false;
+    expect(notices()).toEqual([DROPPED]);
+    send(output('\x1bc'));
+    send(event({ type: 'shell_started' }));
+    expect(notices()).toEqual([]);
+    refuse = true;
+    send(output('lost again'));
+    refuse = false;
+    expect(notices()).toEqual([DROPPED]);
   });
 
   it('say that the screen misses output when xterm.js refuses a step of the record (round 20, finding 226)', async () => {
@@ -280,6 +331,55 @@ describe("Timo's notices", () => {
     send(event({ type: 'disconnected' }));
     await until(() => problems.some((problem) => problem !== null));
     expect(problems.at(-1)).toContain('그리지 못했습니다');
+  });
+});
+
+describe('a retry that fails', () => {
+  it('says it with why the connection of the screen shown closed, until a new record (round 21, finding 235)', async () => {
+    const term = new Terminal({ cols: 40, rows: 6, allowProposedApi: true });
+    const write = term.write.bind(term);
+    let refuse = false;
+    term.write = ((data: string | Uint8Array, callback?: () => void) => {
+      if (refuse && typeof data !== 'string' && data.length > 0) throw new Error('write data discarded');
+      write(data, callback);
+    }) as Terminal['write'];
+    const { view, problems, notices, send } = await attached(term);
+    send(event({ type: 'attached', cols: 40, rows: 6 }));
+    send(event({ type: 'live' }));
+    refuse = true;
+    send(output('lost'));
+    refuse = false;
+    send(event({ type: 'ended', message: '모두 받았습니다.' }));
+    send(event({ type: 'disconnected' }));
+    await until(() => problems.some((problem) => problem !== null));
+    expect(notices()).toEqual([]);
+
+    // The retry fails twice: the warning stays with what it says.
+    for (const error of ['no core', 'still no core']) {
+      vi.mocked(invoke).mockRejectedValueOnce(new Error(error));
+      await view.attach();
+      expect(problems.at(-1)).toContain(error);
+      expect(problems.at(-1)).toContain('모두 받았습니다.');
+      expect(problems.at(-1)).toContain('그리지 못했습니다');
+    }
+
+    // A connection the core refuses shows no record: the warning stays too.
+    await view.attach();
+    let channel = tauri.channels.at(-1)!;
+    channel.onmessage(event({ type: 'refused', message: '거절' }));
+    channel.onmessage(event({ type: 'disconnected' }));
+    await until(() => (problems.at(-1) ?? '').includes('거절'));
+    expect(problems.at(-1)).toContain('모두 받았습니다.');
+
+    // A new record replaces the screen: its own end says only its own.
+    await view.attach();
+    channel = tauri.channels.at(-1)!;
+    channel.onmessage(event({ type: 'attached', cols: 40, rows: 6 }));
+    channel.onmessage(event({ type: 'live' }));
+    channel.onmessage(event({ type: 'disconnected' }));
+    await until(() => problems.at(-1) !== null);
+    expect(problems.at(-1)).not.toContain('모두 받았습니다.');
+    expect(problems.at(-1)).not.toContain('그리지 못했습니다');
   });
 });
 

@@ -670,6 +670,14 @@ type Window = tokio_util::codec::Framed<tokio::io::DuplexStream, timo_ipc::Frame
 /// (round 20 of the PR #64 review, finding 228).
 const STEP: Duration = Duration::from_secs(10);
 
+/// Waits for `future` within `STEP`: a change that stops it fails here, not by hanging the run
+/// (round 21 of the PR #64 review, finding 238).
+async fn in_time<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(STEP, future)
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not finish within {STEP:?}"))
+}
+
 /// A window connected to `terminal` through the server, which said hello and asked to attach.
 async fn window(
     terminal: &Arc<Terminal>,
@@ -738,16 +746,17 @@ async fn end_then_write(
     after: &'static [u8],
 ) {
     let ending = Arc::clone(terminal);
-    tokio::task::spawn_blocking(move || {
+    let end = tokio::task::spawn_blocking(move || {
         let end = ending.begin_end_with(|_| Some(Vec::new()));
         late.send(after.to_vec()).unwrap();
         drop(late);
         assert!(output.join().unwrap());
         assert!(end.finish());
         ending.close_clients();
-    })
-    .await
-    .unwrap();
+    });
+    in_time("the end, with the output thread", end)
+        .await
+        .unwrap();
 }
 
 /// Whether the count of windows the end waits for stays above 0 for 100 ms.
@@ -766,7 +775,7 @@ async fn still_waited_for(count: &mut tokio::sync::watch::Receiver<usize>) -> bo
 /// only once `attach` returned, the window was not waited for, and got 65,536 of 1,048,589
 /// bytes (round 18 of the PR #64 review, finding 207). The attach is held by a gate, not timed
 /// with sleeps (round 19, finding 223), and the output comes only once the end was taken
-/// (finding 221). Each wait has a limit (round 20, finding 228).
+/// (finding 221). Each wait has a limit (round 20, finding 228; round 21, finding 238).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_window_attached_as_the_end_comes_is_waited_for() {
     use timo_ipc::Control;
@@ -807,13 +816,14 @@ async fn a_window_attached_as_the_end_comes_is_waited_for() {
         .await
         .expect("let go of once the window closed")
         .unwrap();
-    server.await.unwrap();
+    in_time("the server", server).await.unwrap();
 }
 
 /// Two windows live before the end both get the output the shell wrote after the end was
 /// taken, before `Ended`; the end waits for the slow one once the fast one closed (round 20 of
 /// the PR #64 review, finding 231: the test above has one window, and the end-to-end test of
-/// two windows cannot tell output written after the end was taken).
+/// two windows cannot tell output written after the end was taken). Each wait has a limit
+/// (round 21, finding 238).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn both_windows_get_the_output_written_after_the_end() {
     use timo_ipc::Control;
@@ -833,7 +843,9 @@ async fn both_windows_get_the_output_written_after_the_end() {
     let (_, bytes) = read_until(&mut fast, Control::Ended).await;
     assert!(has(&bytes, b"timo-after-end-231"), "the fast window");
     drop(fast);
-    fast_server.await.unwrap();
+    in_time("the fast window's server", fast_server)
+        .await
+        .unwrap();
     let mut count = attached.subscribe();
     assert!(
         still_waited_for(&mut count).await,
@@ -847,5 +859,7 @@ async fn both_windows_get_the_output_written_after_the_end() {
         .await
         .expect("let go of once the slow window closed")
         .unwrap();
-    slow_server.await.unwrap();
+    in_time("the slow window's server", slow_server)
+        .await
+        .unwrap();
 }

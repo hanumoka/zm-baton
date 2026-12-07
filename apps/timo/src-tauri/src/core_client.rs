@@ -820,10 +820,11 @@ mod tests {
     /// 188); version 7 exits without waiting for the windows attached (round 17, finding 197);
     /// version 8 may be a core that does not wait for a window that attaches as the end comes
     /// (round 19, finding 215); version 9 sends every window a size asked for once the shell
-    /// ended (round 20, finding 224).
+    /// ended (round 20, finding 224); version 10 applies one while a program the shell left
+    /// holds the console (round 21, finding 232).
     #[tokio::test]
     async fn a_core_of_another_version_is_refused_and_asked_nothing() {
-        for protocol in [5, 6, 7, 8, 9, PROTOCOL_VERSION + 1] {
+        for protocol in [5, 6, 7, 8, 9, 10, PROTOCOL_VERSION + 1] {
             refused_and_asked_nothing(protocol).await;
         }
     }

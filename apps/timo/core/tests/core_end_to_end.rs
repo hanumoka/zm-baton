@@ -497,11 +497,15 @@ fn a_program_the_shell_left_on_its_console_keeps_the_terminal_until_it_ends() {
 
 async fn a_program_left_keeps_the_terminal() {
     let endpoint = Endpoint::for_test(&format!("e2e-left-{}", std::process::id())).unwrap();
-    // The shell starts a program on its console that outlives it, by about three seconds,
-    // and ends.
+    // The shell starts a program on its console that outlives it, by about five seconds, says
+    // so, and ends.
     let command: timo_core::ShellCommand = Arc::new(|| {
         let mut command = Command::new("cmd");
-        command.args(["/d", "/c", "start /b ping -n 4 127.0.0.1 >nul & exit 3"]);
+        command.args([
+            "/d",
+            "/c",
+            "start /b ping -n 6 127.0.0.1 >nul & echo timo-left & exit 3",
+        ]);
         command
     });
     let core = {
@@ -510,11 +514,22 @@ async fn a_program_left_keeps_the_terminal() {
     };
     let mut conn = open(&endpoint).await;
     let started = Instant::now();
-    let _ = attach(&mut conn).await;
+    let mut screen = attach(&mut conn).await;
+    read_until(&mut conn, &mut screen, |text| text.contains("timo-left")).await;
+    // Once the shell ended, a smaller window asks for its size: the console keeps its size for
+    // the program left, and no window is told; the size waits for the next shell (round 21 of
+    // the PR #64 review, finding 232). The shell ends as soon as it said so.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    conn.send(Frame::Control(Control::Resize { cols: 59, rows: 10 }))
+        .await
+        .unwrap();
     let code = timeout(WAIT, async {
         loop {
             match conn.next().await {
                 Some(Ok(Frame::Control(Control::ShellExited { code }))) => return code,
+                Some(Ok(Frame::Control(Control::Resized { rows: 10, cols: 59 }))) => {
+                    panic!("a size while a program the shell left holds the terminal")
+                }
                 Some(Ok(_)) => {}
                 other => panic!("connection ended: {other:?}"),
             }
@@ -528,14 +543,19 @@ async fn a_program_left_keeps_the_terminal() {
         "the end was told while the program it left was still attached: {:?}",
         started.elapsed()
     );
-    // Then a new shell may start.
+    // Then a new shell may start, at the size asked for: the window is told before
+    // `ShellStarted`.
     conn.send(Frame::Control(Control::Restart)).await.unwrap();
+    let mut resized = false;
     let answer = timeout(WAIT, async {
         loop {
             match conn.next().await {
                 Some(Ok(Frame::Control(
                     control @ (Control::Error { .. } | Control::ShellStarted),
                 ))) => return control,
+                Some(Ok(Frame::Control(Control::Resized { rows: 10, cols: 59 }))) => {
+                    resized = true;
+                }
                 Some(Ok(_)) => {}
                 other => panic!("connection ended: {other:?}"),
             }
@@ -544,6 +564,7 @@ async fn a_program_left_keeps_the_terminal() {
     .await
     .expect("no answer to Restart");
     assert!(matches!(answer, Control::ShellStarted), "{answer:?}");
+    assert!(resized, "the new shell is not at the size asked for");
     shut_down(&mut conn).await;
     timeout(WAIT, core)
         .await

@@ -72,7 +72,14 @@ use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 /// recorded the size and sent it to every window, which dropped the lines below the cursor
 /// (round 20, finding 224). A version 9 window writes Timo's notices into the terminal, over
 /// the lines below the cursor (finding 225); this build shows them under the terminal.
-pub const PROTOCOL_VERSION: u32 = 10;
+///
+/// 11: the core keeps a size asked for for the next shell from the moment the OS said the shell
+/// ended, also while a program the shell left holds the console, and keeps the size asked for
+/// last when the console refuses it. A version 10 core applied it to that console, which drew
+/// the screen again smaller, and every window lost the last lines; and a size the closing
+/// console refused was forgotten, so the next shell started at the old size (round 21,
+/// findings 232 and 233).
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// The message of the `Error` a core answers `Attach` with once it accepted a request to end
 /// its terminal: the window would only see the terminal end, so it is told why instead and

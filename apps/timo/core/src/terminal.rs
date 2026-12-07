@@ -12,8 +12,8 @@
 //!   on as it is. A read that was interrupted is tried again; one that fails otherwise ends
 //!   the reading, and the clients are told that output from there on is not shown;
 //! - wait (`shell_ended`): waits for the shell to end. Once Windows has said so, the terminal
-//!   stays as it is for the programs the shell left on its console, which still get keys and
-//!   the size. Windows closes the console once no program is attached to it (`conpty`), and
+//!   stays as it is for the programs the shell left on its console, which still get keys; a
+//!   size asked for from then on waits for the next shell (`Terminal::resize`). Windows closes the console once no program is attached to it (`conpty`), and
 //!   its output then ends. Once it has been read to the end, the wait thread takes the
 //!   session and tells the clients, at that place in the output and in the record
 //!   (`Step::Exited`), under one lock. If the OS cannot say whether the shell ended, the
@@ -23,8 +23,8 @@
 //! from one locked moment, so nothing is lost or sent twice. Size changes reach every client
 //! the same way, between the output they came between (`Event::Resized`): a window changes its
 //! size only when the core tells it, so it reads every byte at the size the record has for it.
-//! Once the shell ended with all of its output, a size asked for waits for the next shell: the
-//! last screen stays at the size it was written at (`Terminal::resize`).
+//! Once the OS said the shell ended, a size asked for waits for the next shell: the last screen
+//! stays at the size it was written at (`Terminal::resize`).
 //!
 //! The core answers the terminal queries it knows itself, attached window or not (see
 //! `replies`); the window leaves those to the core. So an answer never depends on a window
@@ -121,7 +121,7 @@ struct Inner {
     record: Record,
     rows: u16,
     cols: u16,
-    /// The size a window asked for once the last shell ended: the next shell starts at it.
+    /// The size a window asked for last, applied or not: the next shell starts at it.
     wanted: Option<(u16, u16)>,
     subscribers: Vec<UnboundedSender<Event>>,
     session: Option<Session>,
@@ -444,21 +444,28 @@ impl Terminal {
     /// the record keeps the size its output was written at (round 14 of the PR #64 review,
     /// finding 170).
     ///
-    /// Once the shell ended with all of its output, no program has the console: the size is
-    /// kept for the next shell (`restart`), and the record, the clients and the screen keep
-    /// the last screen at the size it was written at. A window changes its size when the core
-    /// says so, and xterm.js drops the lines below the cursor when it gets fewer rows: a
-    /// smaller window that attached then took the last lines of that screen from every window,
-    /// also from one that attached later (round 20 of the PR #64 review, finding 224).
+    /// Once the OS said the shell ended, the size is kept for the next shell (`restart`), and
+    /// the record, the clients, the screen and the console keep the last screen at the size it
+    /// was written at. A window changes its size when the core says so, and xterm.js drops the
+    /// lines below the cursor when it gets fewer rows: a smaller window that attached then took
+    /// the last lines of that screen from every window, also from one that attached later
+    /// (round 20 of the PR #64 review, finding 224). Also while a program the shell left holds
+    /// the console (`left`): that program keeps the size too, so it and the windows still see
+    /// one size, and no program redraws what the shell wrote (round 21, finding 232).
+    ///
+    /// The size asked for last is kept for the next shell whatever happens here: a console
+    /// that is closing refuses it, and the next shell started at the old size (round 21,
+    /// finding 233).
     pub fn resize(&self, rows: u16, cols: u16) -> io::Result<()> {
         let mut inner = lock(&self.shared);
         if inner.quit.is_some() {
             return Ok(());
         }
         let (rows, cols) = (rows.max(1), cols.max(1));
-        let Some(session) = &inner.session else {
-            inner.wanted = Some((rows, cols));
-            return Ok(());
+        inner.wanted = Some((rows, cols));
+        let session = match &inner.session {
+            Some(session) if !inner.left => session,
+            _ => return Ok(()),
         };
         if (rows, cols) == (inner.rows, inner.cols) {
             return Ok(());
