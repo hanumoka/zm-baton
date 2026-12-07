@@ -23,9 +23,10 @@ export function App() {
   const view = useRef<TerminalView | null>(null);
   /** A key of the window's own pressed while the input method still had a syllable. */
   const pending = useRef<WindowKey | null>(null);
-  /** The input method gave up a syllable that xterm.js has yet to send. */
-  const sending = useRef(false);
-  /** The last part of the bar that had the keyboard. */
+  /** That key, once the input method gave the syllable up, until it acts in a task of its own. */
+  const waiting = useRef<{ key: WindowKey; task: number } | null>(null);
+  /** The part of the bar that has the keyboard, kept as it goes with the keyboard: null once
+   *  the keyboard left it while it stayed. */
   const lastInBar = useRef<Element | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
@@ -41,14 +42,18 @@ export function App() {
     });
     view.current = terminal;
     void terminal.attach();
-    // A key pressed while a syllable was composed acts once the input method gave it up.
-    // xterm.js sends that syllable in a task it asked for first (its own listener came first).
+    // A key pressed while a syllable was composed acts once the input method gave it up, in a
+    // task of its own: the browser is still placing the text cursor in the terminal's input box
+    // as this event is dispatched (round 23 of the PR #64 review, finding 251).
     const composed = () => {
-      sending.current = true;
-      setTimeout(() => (sending.current = false), 0);
       const key = pending.current;
       pending.current = null;
-      if (key !== null) later(key);
+      if (key === null) return;
+      const task = window.setTimeout(() => {
+        waiting.current = null;
+        act(key);
+      }, 0);
+      waiting.current = { key, task };
     };
     const box = host.current!;
     box.addEventListener('compositionend', composed);
@@ -60,7 +65,8 @@ export function App() {
 
   // A part of the bar that had the keyboard went (a button the bar no longer shows): the
   // keyboard goes to the bar, or to the terminal while the bar says nothing. It had gone to the
-  // page, where no key reached the terminal (round 23 of the PR #64 review, finding 254).
+  // page, where no key reached the terminal (round 23 of the PR #64 review, finding 254). Not
+  // when the keyboard had left it before: what was chosen then stays (round 24, finding 263).
   useLayoutEffect(() => {
     const was = lastInBar.current;
     if (was === null || was.isConnected) return;
@@ -86,6 +92,9 @@ export function App() {
     if (!acts(key)) return;
     if (key === 'notices') {
       said.current!.focus();
+      // The terminal's input box kept the text cursor: what the input method still sent would
+      // go there, and take the keyboard back to the terminal (round 24, finding 260).
+      window.getSelection()?.removeAllRanges();
       return;
     }
     const to = moved(key, screen.current!)!;
@@ -93,20 +102,18 @@ export function App() {
   }
 
   /**
-   * Acts once xterm.js sent the syllable the input method gave up: it does so in a task of its
-   * own, and empties its input once it loses the keyboard. Moved at once, the keyboard took that
-   * syllable with it (round 23 of the PR #64 review, finding 251). Only then: the browser
-   * handles keys before such a task, so a key pressed right after would reach the terminal.
+   * A key of the window's own, taken before the terminal, or false to leave it to it. One
+   * pressed while the input method composes waits for it to give the syllable up (`composed`).
+   * Any other acts at once: the syllable that xterm.js has yet to send then still reaches the
+   * shell, once (`Composed`; round 24 of the PR #64 review, finding 260).
    */
-  function later(key: WindowKey): void {
-    setTimeout(() => act(key), 0);
-  }
-
-  /** A key of the window's own, taken before the terminal, or false to leave it to it. */
   function takeKey(event: KeyboardEvent): boolean {
     const key = windowKey(event);
-    // A later key: what waited for the input method is dropped.
-    if (event.type === 'keydown') pending.current = null;
+    if (event.type === 'keydown') {
+      // A later key: what waited for the input method is dropped.
+      pending.current = null;
+      if (keyBeforeTask(event, key)) return true;
+    }
     if (key === null || !acts(key)) return false;
     if (composing(event)) {
       // The input method has the key: it gives up its syllable, and the key acts then. Not
@@ -114,11 +121,27 @@ export function App() {
       if (event.type === 'keydown') pending.current = key;
       return true;
     }
-    if (event.type === 'keydown') {
-      if (key === 'notices' && sending.current) later(key);
-      else act(key);
-    }
+    if (event.type === 'keydown') act(key);
     event.preventDefault();
+    return true;
+  }
+
+  /**
+   * A key pressed before the key that waited for the input method acted: that one acts now. If
+   * it took the keyboard to the bar, this key is the bar's: Enter does what the bar's Enter does,
+   * and no key reaches the terminal. True if this key was taken so. It had reached the shell
+   * that runs, an Enter too (round 24 of the PR #64 review, finding 260).
+   */
+  function keyBeforeTask(event: KeyboardEvent, key: WindowKey | null): boolean {
+    const early = waiting.current;
+    if (early === null) return false;
+    clearTimeout(early.task);
+    waiting.current = null;
+    act(early.key);
+    if (document.activeElement !== said.current) return false;
+    if (key !== null && acts(key)) act(key);
+    else if (event.key === 'Enter' && view.current?.pressEnter()) view.current.focus();
+    if (!composing(event)) event.preventDefault();
     return true;
   }
 
@@ -143,6 +166,14 @@ export function App() {
         className="status"
         onFocus={(event) => {
           lastInBar.current = event.target;
+        }}
+        onBlur={(event) => {
+          // A part that goes loses the keyboard too, and is gone by the time this runs; one
+          // the keyboard left is still there (finding 263).
+          const left = event.target;
+          queueMicrotask(() => {
+            if (left.isConnected && lastInBar.current === left) lastInBar.current = null;
+          });
         }}
         onKeyDown={(event) => {
           if (event.key === 'Escape') {

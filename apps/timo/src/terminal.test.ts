@@ -435,6 +435,29 @@ describe('a retry the core refuses', () => {
     expect(problems.at(-1)).toContain('티모 코어: Timo is quitting');
     expect(problems.at(-1)).toContain(warning);
   });
+
+  it('leaves the keyboard with the retry when the window process answers the attach afterwards (round 24, finding 262)', async () => {
+    const term = new Terminal({ cols: 40, rows: 6, allowProposedApi: true });
+    const focus = vi.spyOn(term, 'focus');
+    const view = new TerminalView(
+      null,
+      { onProblem: () => {}, onRetrying: () => {}, onNotices: () => {} },
+      term,
+    );
+    let answer = () => {};
+    vi.mocked(invoke).mockImplementationOnce(
+      () => new Promise<undefined>((done) => (answer = () => done(undefined))),
+    );
+    const before = tauri.channels.length;
+    const attaching = view.attach();
+    tauri.channels[before].onmessage(event({ type: 'refused', message: 'Timo is quitting' }));
+    answer();
+    await attaching;
+    expect(focus).not.toHaveBeenCalled();
+    // An attach the core did not refuse gives the terminal the keyboard.
+    await view.attach();
+    expect(focus).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('the keys a notice names', () => {

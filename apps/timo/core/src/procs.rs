@@ -33,7 +33,7 @@ use timo_ipc::ProgramInfo;
 
 mod hold;
 mod job;
-pub use hold::{Hold, Suspended};
+pub use hold::{Hold, Stopped, Suspended, stop_others};
 pub use job::Job;
 
 /// One process as the OS describes it at one moment.

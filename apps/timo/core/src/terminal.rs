@@ -230,6 +230,14 @@ impl Inner {
         self.broadcast(Event::Problem(message));
     }
 
+    /// `problem`, unless the same was told already: a window that is dragged asks for many
+    /// sizes.
+    fn problem_once(&mut self, message: String) {
+        if !self.problems.contains(&message) {
+            self.problem(message);
+        }
+    }
+
     fn shell_exited(&mut self, code: Option<u32>) {
         self.ended = Some(code);
         self.record.push_exit(code);
@@ -454,11 +462,14 @@ impl Terminal {
     /// one size, and no program redraws what the shell wrote (round 21, finding 232). Also once
     /// Windows said the shell ended and the wait thread did not say so yet (`left` comes after
     /// its wait returned): in that gap the size reached the console (round 22, finding 240).
-    /// While the size is handed to the console, the shell is held still
-    /// (`Process::hold_still`): it cannot end by itself between the question and the change,
-    /// so a program it left that waits for its end asks for the size only after the console
-    /// was given the new one (round 23, finding 249). The console applies it on a thread of
-    /// its own; where the shell can still end meanwhile is in the hardening backlog (H-153).
+    /// While the size is handed to the console, the shell and every other process of the
+    /// terminal's job are held still (`Process::hold_still`): the shell cannot end by itself
+    /// between the question and the change, and no program writes in between, also when
+    /// another process ended the shell (round 23, finding 249; round 24, finding 258). A
+    /// program it left asks for the size only after the console was given the new one. What
+    /// could not be stopped, or let go on, is told as a problem, once each (round 24, finding
+    /// 266): the size is handed over all the same. The console applies it on a thread of its
+    /// own; where a program can still read the old size is in the hardening backlog (H-153).
     ///
     /// The size asked for last is kept for the next shell whatever happens here: a console
     /// that is closing refuses it, and the next shell started at the old size (round 21,
@@ -477,12 +488,20 @@ impl Terminal {
         if (rows, cols) == (inner.rows, inner.cols) {
             return Ok(());
         }
-        let still = session.process.hold_still();
-        if matches!(still, session::Still::Ended) {
-            return Ok(());
-        }
-        session.pty.resize(rows, cols)?;
+        let mut still = session.process.hold_still(&self.job);
+        let resized = (!still.ended).then(|| session.pty.resize(rows, cols));
+        let mut problems = std::mem::take(&mut still.refused);
+        problems.extend(still.go_on());
         drop(still);
+        for problem in problems {
+            inner.problem_once(format!(
+                "while the window's size was handed to the console, {problem}"
+            ));
+        }
+        let Some(resized) = resized else {
+            return Ok(());
+        };
+        resized?;
         inner.rows = rows;
         inner.cols = cols;
         inner.screens.set_size(non_zero(rows), non_zero(cols));

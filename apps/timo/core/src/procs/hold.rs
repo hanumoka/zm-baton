@@ -1,18 +1,23 @@
-//! A handle the core keeps on its shell's process, to wait on it, find its console and end it.
+//! A handle the core keeps on its shell's process, to wait on it, find its console and end it,
+//! and the other processes of a terminal's job held still a moment (`stop_others`).
 //!
 //! While a handle on a process is open, Windows gives its pid to no other process, also after
 //! the process ended.
 
+use std::collections::HashSet;
 use std::io;
 use std::os::windows::io::RawHandle;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INVALID_PARAMETER, HANDLE,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, GetProcessId, INFINITE, TerminateProcess,
+    GetCurrentProcess, GetExitCodeProcess, GetProcessId, INFINITE, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, TerminateProcess,
     WaitForSingleObject,
 };
 
@@ -35,6 +40,25 @@ const STATUS_PROCESS_IS_TERMINATING: i32 = 0xC000_010A_u32 as i32;
 unsafe extern "system" {
     fn NtSuspendProcess(process: HANDLE) -> i32;
     fn NtResumeProcess(process: HANDLE) -> i32;
+}
+
+/// Stops every thread of the process behind `handle`, which has PROCESS_SUSPEND_RESUME.
+fn suspend(handle: HANDLE) -> Suspended {
+    // SAFETY: a valid process handle; without that access Windows refuses, and says so.
+    match unsafe { NtSuspendProcess(handle) } {
+        status if status >= 0 => Suspended::Yes,
+        STATUS_PROCESS_IS_TERMINATING => Suspended::Ending,
+        status => Suspended::No(status),
+    }
+}
+
+/// Lets the threads `suspend` stopped go on. Err with Windows' status if it refused.
+fn resume(handle: HANDLE) -> Result<(), i32> {
+    // SAFETY: as in `suspend`.
+    match unsafe { NtResumeProcess(handle) } {
+        status if status >= 0 => Ok(()),
+        status => Err(status),
+    }
 }
 
 /// A handle of the core's own on one process, and the console it is attached to once that
@@ -146,21 +170,16 @@ impl Hold {
     /// Stops every thread of the process until `resume`, so that it cannot end meanwhile: a
     /// process ends only by a thread of its own, or by another process that ends it.
     /// `Ending` if Windows says it ended or is ending (`STATUS_PROCESS_IS_TERMINATING`); then
-    /// nothing was stopped.
+    /// nothing was stopped. The handle CreateProcess gave the shell has the access it takes
+    /// (PROCESS_SUSPEND_RESUME).
     pub fn suspend(&self) -> Suspended {
-        // SAFETY: a valid process handle with the access CreateProcess gave the shell's
-        // handle, which includes PROCESS_SUSPEND_RESUME.
-        match unsafe { NtSuspendProcess(self.handle) } {
-            status if status >= 0 => Suspended::Yes,
-            STATUS_PROCESS_IS_TERMINATING => Suspended::Ending,
-            status => Suspended::No(status),
-        }
+        suspend(self.handle)
     }
 
-    /// Lets the threads `suspend` stopped go on.
-    pub fn resume(&self) {
-        // SAFETY: as in `suspend`.
-        unsafe { NtResumeProcess(self.handle) };
+    /// Lets the threads `suspend` stopped go on. Err with Windows' status if it refused: then
+    /// they may stay stopped.
+    pub fn resume(&self) -> Result<(), i32> {
+        resume(self.handle)
     }
 
     /// Ends the process through this handle.
@@ -169,6 +188,132 @@ impl Hold {
         // handle, which includes PROCESS_TERMINATE. A process that ended already is left so.
         unsafe { TerminateProcess(self.handle, 1) };
     }
+}
+
+/// How many times `stop_others` reads the job's list again, for processes that a process in
+/// the job started before it was stopped itself.
+const LIST_READINGS: usize = 8;
+
+/// The processes of a terminal's job that `stop_others` stopped, and what it could not stop.
+/// Dropping this lets them go on.
+#[derive(Default)]
+pub struct Stopped {
+    processes: Vec<(u32, HANDLE)>,
+    refused: Vec<String>,
+}
+
+impl Stopped {
+    /// What could not be stopped, and why, as told to the user.
+    pub fn refused(&self) -> &[String] {
+        &self.refused
+    }
+
+    /// Lets every process stopped go on. Those Windows did not let go on, and why, as told to
+    /// the user: they may stay stopped.
+    pub fn go_on(&mut self) -> Vec<String> {
+        let mut stuck = Vec::new();
+        for (pid, handle) in self.processes.drain(..) {
+            if let Err(status) = resume(handle) {
+                stuck.push(format!(
+                    "process {pid} could not be let go on (status {status:#010x})"
+                ));
+            }
+            // SAFETY: a handle from OpenProcess, closed once.
+            unsafe { CloseHandle(handle) };
+        }
+        stuck
+    }
+
+    /// Stops the process `pid`, if Windows says it is in `job`.
+    fn stop(&mut self, job: &super::Job, pid: u32) {
+        let access = PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION;
+        // SAFETY: plain call; a null result is checked.
+        let handle = unsafe { OpenProcess(access, 0, pid) };
+        if handle.is_null() {
+            let e = io::Error::last_os_error();
+            // Unless no process has the pid any more: then it ended.
+            if e.raw_os_error() != Some(ERROR_INVALID_PARAMETER as i32) {
+                self.refused.push(format!(
+                    "process {pid} could not be opened to stop it ({e})"
+                ));
+            }
+            return;
+        }
+        let mut inside = 0;
+        // SAFETY: valid process and job handles, and an out pointer.
+        let asked = unsafe { IsProcessInJob(handle, job.handle(), &mut inside) };
+        let kept = if asked == 0 {
+            let e = io::Error::last_os_error();
+            self.refused.push(format!(
+                "whether process {pid} is in the terminal could not be found out ({e})"
+            ));
+            false
+        } else if inside == 0 {
+            // The pid went to a process outside the terminal: left alone (DEC-0300).
+            false
+        } else {
+            match suspend(handle) {
+                Suspended::Yes => {
+                    self.processes.push((pid, handle));
+                    true
+                }
+                Suspended::Ending => false,
+                Suspended::No(status) => {
+                    self.refused.push(format!(
+                        "process {pid} could not be stopped (status {status:#010x})"
+                    ));
+                    false
+                }
+            }
+        };
+        if !kept {
+            // SAFETY: a handle from OpenProcess, closed once.
+            unsafe { CloseHandle(handle) };
+        }
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        let _ = self.go_on();
+    }
+}
+
+/// Stops every process in `job` but those in `skip` and this one, also those that a process in
+/// it started before it was stopped itself: the job's list is read again while a reading
+/// finds another, up to `LIST_READINGS` readings. A pid of the list is stopped only through a
+/// handle on which Windows says the process is in the job: a pid that went to a process
+/// outside the terminal meanwhile is left alone (DEC-0300). Nothing is ended.
+pub fn stop_others(job: &super::Job, skip: &[u32]) -> Stopped {
+    let mut stopped = Stopped::default();
+    let mut seen: HashSet<u32> = skip.iter().copied().collect();
+    seen.insert(std::process::id());
+    for reading in 0..=LIST_READINGS {
+        let pids = match job.pids() {
+            Ok(pids) => pids,
+            Err(e) => {
+                stopped.refused.push(format!(
+                    "the terminal's processes could not be listed ({e})"
+                ));
+                break;
+            }
+        };
+        let new: Vec<u32> = pids.into_iter().filter(|&pid| seen.insert(pid)).collect();
+        if new.is_empty() {
+            break;
+        }
+        if reading == LIST_READINGS {
+            stopped.refused.push(format!(
+                "processes kept starting in the terminal: {} were not stopped",
+                new.len()
+            ));
+            break;
+        }
+        for pid in new {
+            stopped.stop(job, pid);
+        }
+    }
+    stopped
 }
 
 #[cfg(test)]

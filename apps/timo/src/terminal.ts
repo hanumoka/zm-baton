@@ -4,6 +4,7 @@ import { Unicode11Addon } from '@xterm/addon-unicode11';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 
+import { Composed } from './composed';
 import {
   CORE_QUERIES,
   type ShellState,
@@ -87,6 +88,10 @@ export class TerminalView {
   private readonly term: Terminal;
   private readonly fit = new FitAddon();
   private readonly observer: ResizeObserver | null = null;
+  /** What the input method gave up and xterm.js has yet to send (drawn terminals only). */
+  private readonly composed: Composed | null = null;
+  /** Takes away the listener `composed` needs on the host. */
+  private unlisten: (() => void) | null = null;
   /** The record has been read and the connection is open: keys and sizes go to the core. */
   private live = false;
   /** From an attach until its record has been read: the record decides the size. */
@@ -168,10 +173,25 @@ export class TerminalView {
     }
 
     this.term.attachCustomKeyEventHandler((event) => !(this.hooks.onKey?.(event) ?? false));
-    this.term.onData((data) => this.input(data, textBytes));
+    this.term.onData((data) => {
+      this.composed?.sent(data);
+      this.input(data, textBytes);
+    });
     this.term.onBinary((data) => this.input(data, binaryBytes));
     if (host) {
       this.term.open(host);
+      // After xterm.js's own listeners on its input box, which `open` added; and on the way to
+      // the box, before xterm.js's own listener empties it as it loses the keyboard.
+      const box = this.term.textarea!;
+      const composed = new Composed(box, (text) => this.input(text, textBytes));
+      this.composed = composed;
+      box.addEventListener('compositionstart', () => composed.start());
+      box.addEventListener('compositionend', () => composed.end());
+      const leaving = (event: FocusEvent) => {
+        if (event.target === box) composed.leaving();
+      };
+      host.addEventListener('blur', leaving, true);
+      this.unlisten = () => host.removeEventListener('blur', leaving, true);
       this.fit.fit();
       this.observer = new ResizeObserver(() => this.fitToWindow());
       this.observer.observe(host);
@@ -205,6 +225,9 @@ export class TerminalView {
     try {
       await invoke('attach', { onMessage: channel });
       if (attempt !== this.attempt) return;
+      // Unless the core refused it before a record: the problem shown and its retry keep the
+      // keyboard (round 24 of the PR #64 review, finding 262).
+      if (this.refused !== null && attempt !== this.shownBy) return;
       this.term.focus();
     } catch (error) {
       if (attempt !== this.attempt) return;
@@ -236,6 +259,7 @@ export class TerminalView {
     this.attempt++;
     this.queue.length = 0;
     this.observer?.disconnect();
+    this.unlisten?.();
     this.term.dispose();
   }
 

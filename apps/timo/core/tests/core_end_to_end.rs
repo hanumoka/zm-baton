@@ -29,7 +29,7 @@ use tokio::time::timeout;
 use tokio_util::codec::Framed;
 
 mod folders;
-use folders::{Own, new_folder};
+use folders::Own;
 
 type Conn = Framed<BoxConn, FrameCodec>;
 
@@ -514,18 +514,17 @@ const LEFT_PARENT: &str = "TIMO_E2E_LEFT_PARENT";
 /// the shell's process ended, writes its last line on row 24, puts the cursor back on row 1 and
 /// says so there, and holds the console until the test lets it go (a file `go` in the shell's
 /// directory). Both are this test binary again (`left_on_the_console_shell`,
-/// `left_on_the_console_program`), and none of their waits is timed: the program left runs
-/// until the test is done with it (round 22 of the PR #64 review, finding 247: a program that
-/// ended before the size was asked for passed a core that sent it; round 23, finding 252: a
-/// program alone on the console is not yet a shell Windows says ended).
+/// `left_on_the_console_program`). No wait of theirs is a fixed delay: the program left waits
+/// for the shell's end as Windows signals it, then for the file `go`, so it runs until the test
+/// is done with it. Each wait ends at `WAIT` (30 s) all the same: then the program ends with
+/// code 9 (round 22 of the PR #64 review, finding 247: a program that ended before the size
+/// was asked for passed a core that sent it; round 23, finding 252: a program alone on the
+/// console is not yet a shell Windows says ended; round 24, finding 265).
 async fn a_program_left_keeps_the_terminal() {
     let endpoint = Endpoint::for_test(&format!("e2e-left-{}", std::process::id())).unwrap();
-    let own = Own {
-        dir: new_folder("timo-e2e-left"),
-        files: &[LEFT_MARK, "go"],
-    };
+    let mut own = Own::new("timo-e2e-left");
     let dir = own.dir.clone();
-    std::fs::write(dir.join(LEFT_MARK), b"").unwrap();
+    own.make(LEFT_MARK, b"");
     let command: timo_core::ShellCommand = {
         let dir = dir.clone();
         Arc::new(move || {
@@ -580,7 +579,7 @@ async fn a_program_left_keeps_the_terminal() {
     .expect("no list");
 
     // Then the program leaves, Windows closes the console, and the end is told.
-    std::fs::write(dir.join("go"), b"").unwrap();
+    own.make("go", b"");
     let code = timeout(WAIT, async {
         loop {
             match conn.next().await {
