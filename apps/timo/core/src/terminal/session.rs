@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::windows::io::AsRawHandle;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -590,32 +591,38 @@ fn end_session(session: Option<Session>, found: &[Found], job: &Job) -> bool {
 }
 
 /// Reads the terminal's output until it ends (`read_output`), and says in `drained` how it
-/// ended. If the reading panics, `drained` says that it failed and the clients are told:
-/// otherwise an end would wait for the output for ever (round 13 of the PR #64 review,
-/// finding 159). A console that is still open leaves `drained` unset.
+/// ended. A console that is still open leaves `drained` unset.
+///
+/// If the reading panics, the panic stops there: otherwise an end would wait for the output
+/// for ever (round 13 of the PR #64 review, finding 159). Then
+/// 1. if this reader's generation is still the terminal's, what it read and `SevenBit` still
+///    holds goes on to the clients and the record once, as at an end of the output, and the
+///    clients are told that the reading stopped (round 14, findings 167 and 171); a reader of
+///    an earlier generation touches nothing of the terminal's;
+/// 2. `drained` says that the reading failed, whatever the generation.
+///
+/// A panic in the first step is caught too, so the second always happens.
 pub(super) fn drain(
     reader: &mut dyn io::Read,
     shared: &Mutex<Inner>,
     generation: u64,
     drained: &Drained,
 ) {
-    struct Stopped<'a> {
-        shared: &'a Mutex<Inner>,
-        drained: &'a Drained,
-    }
-    impl Drop for Stopped<'_> {
-        fn drop(&mut self) {
-            if thread::panicking() {
-                lock(self.shared).problem(READING_STOPPED.into());
-                self.drained.set_failed();
-            }
+    let read = panic::catch_unwind(AssertUnwindSafe(|| read_output(reader, shared, generation)));
+    match read {
+        Ok(true) => drained.set(),
+        Ok(false) => drained.set_failed(),
+        Err(_) => {
+            let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+                let mut inner = lock(shared);
+                if inner.generation == generation {
+                    let replies = inner.output_end();
+                    inner.reply(replies);
+                    inner.problem(READING_STOPPED.into());
+                }
+            }));
+            drained.set_failed();
         }
-    }
-    let _stopped = Stopped { shared, drained };
-    if read_output(reader, shared, generation) {
-        drained.set();
-    } else {
-        drained.set_failed();
     }
 }
 

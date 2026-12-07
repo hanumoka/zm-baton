@@ -97,13 +97,20 @@ pub enum TermEvent {
     CoreError {
         message: String,
     },
+    /// The core did not attach the window because it is ending its terminal: why, in Korean.
+    /// The page keeps it to say again if the connection then closes (round 14 of the PR #64
+    /// review, finding 172).
+    Refused {
+        message: String,
+    },
 }
 
 /// What the page says when the core does not attach it because it is ending its terminal
-/// (round 13 of the PR #64 review, finding 156).
+/// (round 13 of the PR #64 review, finding 156), and what pressing 「완전히 종료」 again checks
+/// (`procs::keep_for_later`, round 14, finding 174).
 const ENDING_TEXT: &str = "이 터미널을 끝내는 중이라 다시 붙지 않았습니다. \
      끝내라고 한 뒤에 나온 출력은 이 창에 보이지 않습니다. \
-     트레이의 「완전히 종료」를 다시 누르면 남은 것을 확인합니다.";
+     트레이의 「완전히 종료」를 다시 누르면, 앞서 끝내라고 할 때 읽어 둔 프로그램 가운데      아직 도는 것을 확인합니다.";
 
 fn message(kind: u8, body: &[u8]) -> Response {
     let mut bytes = Vec::with_capacity(body.len() + 1);
@@ -124,7 +131,7 @@ fn event_for(control: Control) -> Option<TermEvent> {
         Control::Live => TermEvent::Live,
         Control::ShellExited { code } => TermEvent::ShellExited { code },
         Control::ShellStarted => TermEvent::ShellStarted,
-        Control::Error { message } if message == ATTACH_WHILE_ENDING => TermEvent::CoreError {
+        Control::Error { message } if message == ATTACH_WHILE_ENDING => TermEvent::Refused {
             message: ENDING_TEXT.into(),
         },
         Control::Error { message } => TermEvent::CoreError { message },
@@ -215,14 +222,23 @@ mod tests {
     }
 
     /// A core that is ending its terminal does not attach the window, and the page says why
-    /// in Korean (round 13, finding 156).
+    /// in Korean (round 13, finding 156), as an event of its own, which the page keeps (round
+    /// 14, finding 172).
     #[test]
     fn an_attach_refused_while_the_terminal_ends_is_said_in_korean() {
         let refused = Control::Error {
             message: ATTACH_WHILE_ENDING.into(),
         };
-        let Some(TermEvent::CoreError { message }) = event_for(refused) else {
+        let Some(event) = event_for(refused) else {
             panic!("no notice");
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(
+            json.starts_with(r#"{"type":"refused","message":"#),
+            "{json}"
+        );
+        let TermEvent::Refused { message } = event else {
+            panic!("not a refusal");
         };
         assert!(message.contains("끝내는 중이라"), "{message}");
         let other = Control::Error {

@@ -184,12 +184,89 @@ async fn the_request_to_quit_is_told_whether_the_output_was_read_to_its_end() {
 }
 
 /// A reader whose thread stops in the middle of a read.
-struct Panics;
+struct Panics(Option<Vec<u8>>);
 
 impl io::Read for Panics {
-    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-        panic!("the reading stopped");
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.0.take() {
+            Some(bytes) => {
+                buf[..bytes.len()].copy_from_slice(&bytes);
+                Ok(bytes.len())
+            }
+            None => panic!("the reading stopped"),
+        }
     }
+}
+
+/// How a reading ends after its first read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ending {
+    NoMoreOutput,
+    Fails,
+    Panics,
+}
+
+/// A reading that reads "a" and the first two bytes of 「한」, then ends as `ending` says:
+/// what the clients and the record got, what the clients were told, and what `drained` says.
+fn read_then(ending: Ending) -> (Vec<u8>, Vec<u8>, Vec<String>, Option<bool>) {
+    const READ: &[u8] = b"a\xed\x95";
+    let drained = Arc::new(Drained::default());
+    let (terminal, _keys, _seen) = terminal_with(Arc::clone(&drained));
+    let mut live = terminal.attach().unwrap().events;
+    let (shared, reading) = (Arc::clone(&terminal.shared), Arc::clone(&drained));
+    let generation = lock(&shared).generation;
+    thread::spawn(move || match ending {
+        Ending::NoMoreOutput => drain(&mut Reads::new([Ok(READ)]), &shared, generation, &reading),
+        Ending::Fails => drain(
+            &mut Reads::new([Ok(READ), Err(io::Error::other("gone"))]),
+            &shared,
+            generation,
+            &reading,
+        ),
+        Ending::Panics => drain(
+            &mut Panics(Some(READ.to_vec())),
+            &shared,
+            generation,
+            &reading,
+        ),
+    })
+    .join()
+    .expect("the panic stops in the thread");
+    let told = events(&mut live);
+    let problems = told
+        .iter()
+        .filter_map(|event| match event {
+            Event::Problem(message) => Some(message.clone()),
+            _ => None,
+        })
+        .collect();
+    let record = recorded(&lock(&terminal.shared).record);
+    let said = drained.wait_until(std::time::Instant::now());
+    (output_of(&told), record, problems, said)
+}
+
+/// What a reading read before it ended reaches the clients and the record once, whether the
+/// output ended, a read failed or the reading panicked; the character it held back goes on as
+/// it is. Only a failure or a panic is told, and only an end of the output says that the
+/// output was read to its end (round 14 of the PR #64 review, finding 167).
+#[test]
+fn what_was_read_before_the_reading_ended_goes_on_however_it_ended() {
+    for ending in [Ending::NoMoreOutput, Ending::Fails, Ending::Panics] {
+        let (output, record, problems, said) = read_then(ending);
+        assert_eq!(output, b"a\xed\x95", "{ending:?}: the clients");
+        assert_eq!(record, b"a\xed\x95", "{ending:?}: the record");
+        assert_eq!(
+            problems.len(),
+            usize::from(ending != Ending::NoMoreOutput),
+            "{ending:?}: {problems:?}"
+        );
+        assert_eq!(said, Some(ending == Ending::NoMoreOutput), "{ending:?}");
+    }
+    let (_, _, problems, _) = read_then(Ending::Panics);
+    assert!(
+        problems[0].contains("thread reading it stopped"),
+        "{problems:?}"
+    );
 }
 
 /// A thread reading the output that stops before it says how the output ended does not leave
@@ -201,8 +278,10 @@ fn a_reading_that_stops_is_an_output_not_read_to_its_end() {
     let (terminal, _keys, _seen) = terminal_with(Arc::clone(&drained));
     let mut live = terminal.attach().unwrap().events;
     let (shared, reading) = (Arc::clone(&terminal.shared), Arc::clone(&drained));
-    let stopped = thread::spawn(move || drain(&mut Panics, &shared, 0, &reading)).join();
-    assert!(stopped.is_err(), "the reading stopped");
+    let generation = lock(&shared).generation;
+    thread::spawn(move || drain(&mut Panics(None), &shared, generation, &reading))
+        .join()
+        .expect("the panic stops in the thread");
     assert_eq!(drained.wait_until(std::time::Instant::now()), Some(false));
     let first = terminal.begin_end_with(|_| Some(Vec::new()));
     let later = terminal.begin_end_with(|_| panic!("a later request lists nothing"));
@@ -215,6 +294,31 @@ fn a_reading_that_stops_is_an_output_not_read_to_its_end() {
         ),
         "{told:?}"
     );
+}
+
+/// A reader of an earlier generation that panics says that its own reading failed, and tells
+/// the terminal of a later shell nothing (round 14 of the PR #64 review, finding 171).
+#[test]
+fn a_reading_of_an_earlier_shell_that_stops_tells_the_terminal_nothing() {
+    let (terminal, _keys, _seen) = terminal();
+    let mut live = terminal.attach().unwrap().events;
+    let earlier = Arc::new(Drained::default());
+    let (shared, reading) = (Arc::clone(&terminal.shared), Arc::clone(&earlier));
+    let generation = lock(&shared).generation + 1;
+    thread::spawn(move || {
+        drain(
+            &mut Panics(Some(b"old".to_vec())),
+            &shared,
+            generation,
+            &reading,
+        )
+    })
+    .join()
+    .expect("the panic stops in the thread");
+    assert_eq!(earlier.wait_until(std::time::Instant::now()), Some(false));
+    assert!(events(&mut live).is_empty());
+    assert!(lock(&terminal.shared).problems.is_empty());
+    assert!(recorded(&lock(&terminal.shared).record).is_empty());
 }
 
 /// The wait for the listed programs starts no pass once its deadline passed, and the pass it
@@ -318,6 +422,37 @@ async fn a_window_that_attaches_while_the_terminal_ends_is_told_why_and_gets_not
         "{refused:?}"
     );
 
+    // What the refused window may still send changes nothing of the terminal (round 14,
+    // finding 170).
+    let size = {
+        let inner = lock(&terminal.shared);
+        (inner.rows, inner.cols)
+    };
+    reopened
+        .send(Frame::Input(b"x".to_vec().into()))
+        .await
+        .unwrap();
+    let resize = Control::Resize { cols: 82, rows: 25 };
+    reopened.send(Frame::Control(resize)).await.unwrap();
+    reopened
+        .send(Frame::Control(Control::QueryPrograms))
+        .await
+        .unwrap();
+    reopened
+        .send(Frame::Control(Control::Attach {}))
+        .await
+        .unwrap();
+    let listed = next(&mut reopened).await;
+    assert!(
+        matches!(&listed, Frame::Control(Control::Programs(programs)) if !programs.known),
+        "{listed:?}"
+    );
+    let again = next(&mut reopened).await;
+    assert!(
+        matches!(&again, Frame::Control(Control::Error { message }) if message == ATTACH_WHILE_ENDING),
+        "{again:?}"
+    );
+
     late.send(b"late".to_vec()).unwrap();
     drop(late);
     assert!(matches!(
@@ -328,7 +463,19 @@ async fn a_window_that_attaches_while_the_terminal_ends_is_told_why_and_gets_not
     ));
     quit_server.await.unwrap();
     assert!(recorded(&lock(&terminal.shared).record).ends_with(b"late"));
-    // The reopened window got nothing after the refusal.
+    {
+        let inner = lock(&terminal.shared);
+        assert_eq!((inner.rows, inner.cols), size, "the size stayed");
+        assert!(
+            !inner
+                .record
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::Resize { .. })),
+            "the record has no size change"
+        );
+    }
+    // The reopened window got nothing more.
     let after = tokio::time::timeout(Duration::from_millis(200), reopened.next()).await;
     assert!(after.is_err(), "{after:?}");
     drop(reopened);

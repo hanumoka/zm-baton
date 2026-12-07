@@ -406,8 +406,14 @@ impl Terminal {
     /// Changes the size, and tells every client at this place in the output. The programs
     /// in the terminal, the shell's or those it left, get the size first: if the console
     /// cannot take it, nothing changes, and the same size asked for again is tried again.
+    /// Once Timo took the end, a size asked for changes nothing: the console may be gone, and
+    /// the record keeps the size its output was written at (round 14 of the PR #64 review,
+    /// finding 170).
     pub fn resize(&self, rows: u16, cols: u16) -> io::Result<()> {
         let mut inner = lock(&self.shared);
+        if inner.quit.is_some() {
+            return Ok(());
+        }
         let (rows, cols) = (rows.max(1), cols.max(1));
         if (rows, cols) == (inner.rows, inner.cols) {
             return Ok(());

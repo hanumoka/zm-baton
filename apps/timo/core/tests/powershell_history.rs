@@ -19,32 +19,36 @@
 //! 132). One call makes each file and opens the handle the run keeps, so the run knows from
 //! the start which file it made (round 13, finding 157). While the run holds it, the shells
 //! write it by its name, and nobody can rename or remove it, so what they write goes to the
-//! file the run made (round 13, finding 158). At the end the run lets go of it and removes
-//! what is at that name only if Windows says it is the same file, by its volume and its
-//! 128-bit identifier (round 11, finding 140; round 12, finding 151). The run makes no
-//! folder: a folder cannot be made and opened by one call (round 13, finding 157). The shells
-//! write their files as UTF-8, so a temp folder with a name outside ASCII works too (round 11,
-//! finding 143).
+//! file the run made (round 13, finding 158). The shells get the temp folder by the path
+//! Windows gives for it, which has no link in it; before a shell starts, the run checks that
+//! the path of each file leads to the file it holds through folders none of which is a link,
+//! and stops if not. While it holds the files, Windows renames none of the folders above them
+//! and makes none of them a junction (round 14, finding 168). A second handle to each file,
+//! opened from the first and not by a name, is that file to the end: the run removes the file
+//! through it, under whatever name it has then, and nothing else (round 11, finding 140;
+//! round 14, finding 169). The run makes no folder; the test of the path makes its own stand-in
+//! folders, each made and opened by one call. The shells write their files as UTF-8, so a temp
+//! folder with a name outside ASCII works too (round 11, finding 143).
 
-use std::fs::{File, OpenOptions};
-use std::io;
-use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+#[path = "powershell_history/files.rs"]
+mod files;
+
+use std::cell::RefCell;
+use std::fs::OpenOptions;
+use std::io::{self, Read};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use files::{
+    Files, Folder, Hold, Made, clean, fixed, keep, make, make_folder, make_with, move_new,
+    no_link_above, point, real_folder, remove, remove_folder, remove_kept,
+};
 use timo_core::Terminal;
 use timo_core::conpty::Command;
 use timo_core::terminal::Event;
 use tokio::sync::mpsc::UnboundedReceiver;
-use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_128, FILE_ID_INFO,
-    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileDispositionInfo, FileIdInfo, GetFileInformationByHandleEx, MoveFileExW,
-    SetFileInformationByHandle,
-};
 
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -96,182 +100,6 @@ fn installed(shell: &str) -> Option<PathBuf> {
         .into_iter()
         .chain(own)
         .find(|candidate| candidate.is_absolute() && candidate.is_file())
-}
-
-/// Where a run's files are: in the temp folder, each name after a prefix of the run's own.
-struct Files {
-    prefix: PathBuf,
-}
-
-impl Files {
-    fn path(&self, name: &str) -> PathBuf {
-        let mut path = self.prefix.clone().into_os_string();
-        path.push(name);
-        PathBuf::from(path)
-    }
-}
-
-/// How the run holds a file it made. Each handle may read the file's data, which is what
-/// makes Windows keep its share mode: a handle that may only read attributes does not stop a
-/// rename.
-#[derive(Clone, Copy)]
-enum Hold {
-    /// The shells may read and write the file by its name, and nobody may rename or remove it
-    /// while it is held (round 13 of the PR #64 review, finding 158).
-    InPlace,
-    /// It may also be renamed or removed: for the test of the clean-up, which moves one away.
-    Movable,
-}
-
-impl Hold {
-    fn share(self) -> u32 {
-        match self {
-            Self::InPlace => FILE_SHARE_READ | FILE_SHARE_WRITE,
-            Self::Movable => FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        }
-    }
-}
-
-/// A file the run made: its name, the handle the call that made it returned, and the identity
-/// read through that handle.
-struct Made {
-    path: PathBuf,
-    held: File,
-    id: Identity,
-}
-
-/// Which file a handle is: the volume and the 128-bit file identifier Windows gives it. The
-/// 64-bit file index is not unique on ReFS (round 12 of the PR #64 review, finding 151).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Identity {
-    volume: u64,
-    file: [u8; 16],
-}
-
-fn identity(file: &File) -> io::Result<Identity> {
-    let mut info = FILE_ID_INFO {
-        VolumeSerialNumber: 0,
-        FileId: FILE_ID_128 {
-            Identifier: [0; 16],
-        },
-    };
-    // SAFETY: an open handle, and a struct of the size the class writes.
-    let got = unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileIdInfo,
-            (&mut info as *mut FILE_ID_INFO).cast(),
-            size_of::<FILE_ID_INFO>() as u32,
-        )
-    };
-    if got == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(Identity {
-        volume: info.VolumeSerialNumber,
-        file: info.FileId.Identifier,
-    })
-}
-
-/// Makes each of `names` new and empty, under a prefix of the run's own in the temp folder
-/// (`label` and a number), and holds it as `hold` says. A name that is taken leaves that file
-/// as it is: the files made under that prefix are removed again, and the next number is tried.
-fn make(label: &str, names: &[&str], hold: Hold) -> (Files, Vec<Made>) {
-    'prefixes: for n in 0..100 {
-        let files = Files {
-            prefix: std::env::temp_dir()
-                .join(format!("timo-history-{}-{label}-{n}-", std::process::id())),
-        };
-        let mut made = Vec::new();
-        for name in names {
-            let path = files.path(name);
-            let opened = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .access_mode(FILE_READ_DATA | FILE_READ_ATTRIBUTES)
-                .share_mode(hold.share())
-                .open(&path);
-            match opened {
-                Ok(held) => {
-                    let id = identity(&held)
-                        .unwrap_or_else(|e| panic!("cannot identify {}: {e}", path.display()));
-                    made.push(Made { path, held, id });
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    clean(made);
-                    continue 'prefixes;
-                }
-                Err(e) => {
-                    clean(made);
-                    panic!("cannot make {} new: {e}", path.display());
-                }
-            }
-        }
-        return (files, made);
-    }
-    panic!("no new names for {label}");
-}
-
-/// Removes what is at `path` if it is `id`: opened without following a link, compared by its
-/// identifier, and removed through that same handle. Whether it was removed; an identifier
-/// that cannot be read removes nothing.
-fn remove_if(path: &Path, id: Identity) -> io::Result<bool> {
-    let now = OpenOptions::new()
-        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    if identity(&now)? != id {
-        return Ok(false);
-    }
-    let delete = FILE_DISPOSITION_INFO { DeleteFile: true };
-    // SAFETY: an open handle with delete access, and the struct the class names.
-    let set = unsafe {
-        SetFileInformationByHandle(
-            now.as_raw_handle(),
-            FileDispositionInfo,
-            (&delete as *const FILE_DISPOSITION_INFO).cast(),
-            size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    };
-    if set == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(true)
-}
-
-/// Removes the file at `made.path` if it is the file the run made. The run's handle, which
-/// may not let anyone remove the file, is let go of first; the identity read when it was made
-/// says whether what is at that name now is still that file.
-fn remove(made: Made) -> io::Result<bool> {
-    drop(made.held);
-    remove_if(&made.path, made.id)
-}
-
-/// Removes the files the run made, each only if it is still the file it made, and says what
-/// was left and why.
-fn clean(made: Vec<Made>) {
-    for made in made {
-        let path = made.path.clone();
-        match remove(made) {
-            Ok(true) => {}
-            Ok(false) => println!("left {}: something else is at that name", path.display()),
-            Err(e) => println!("left {} ({e})", path.display()),
-        }
-    }
-}
-
-/// Gives `from` the name `to`, only if nothing has that name.
-fn move_new(from: &Path, to: &Path) -> io::Result<()> {
-    let wide = |path: &Path| -> Vec<u16> {
-        use std::os::windows::ffi::OsStrExt;
-        path.as_os_str().encode_wide().chain(Some(0)).collect()
-    };
-    let (from, to) = (wide(from), wide(to));
-    // SAFETY: two NUL-terminated paths; no flag, so an existing name is not replaced.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// Reads the terminal's events into `seen` until `done` says so or `WAIT` passed. Whether it
@@ -391,20 +219,37 @@ fn checked_setup(name: &str, keep: Keep, files: &Files) -> String {
     version.to_owned()
 }
 
-/// Runs one combination with files of its own and removes the files it made.
+/// The temp folder, by the path Windows gives for it (`files::real_folder`).
+fn temp() -> PathBuf {
+    let temp = std::env::temp_dir();
+    real_folder(&temp).unwrap_or_else(|e| panic!("the temp folder {}: {e}", temp.display()))
+}
+
+/// Runs one combination with files of its own and removes the files it made. If the path of a
+/// file may not lead to the file the run holds, it stops before the shell starts.
 fn kept(shell: &Path, keep: Keep, end: End) -> Seen {
     let name = shell.file_name().unwrap().to_string_lossy().into_owned();
+    let folder = temp();
     let (files, made) = make(
+        &folder,
         &format!("{name}-{keep:?}-{end:?}"),
         &keep.files(),
         Hold::InPlace,
-    );
-    let seen = std::panic::catch_unwind(AssertUnwindSafe(|| run(shell, keep, end, &files)));
+    )
+    .unwrap_or_else(|not| panic!("{name}: {}", not.why));
+    if let Err(e) = fixed(&made) {
+        let left = clean(made);
+        panic!(
+            "{name}: a path the shell would write by may not lead to the file the run holds              ({e}); no shell started; left: {left:?}"
+        );
+    }
+    let seen =
+        std::panic::catch_unwind(AssertUnwindSafe(|| run(shell, keep, end, &folder, &files)));
     clean(made);
     seen.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-fn run(shell: &Path, keep: Keep, end: End, files: &Files) -> Seen {
+fn run(shell: &Path, keep: Keep, end: End, folder: &Path, files: &Files) -> Seen {
     let name = shell.display();
     let mut command = Command::new(shell);
     command.args([
@@ -414,7 +259,7 @@ fn run(shell: &Path, keep: Keep, end: End, files: &Files) -> Seen {
         "-Command",
         &setup(keep, files),
     ]);
-    command.cwd(std::env::temp_dir());
+    command.cwd(folder);
     let terminal = Terminal::start(30, 120, Arc::new(move || command.clone()))
         .unwrap_or_else(|e| panic!("{name}: cannot start: {e}"));
     let mut events = terminal.attach().unwrap().events;
@@ -458,49 +303,60 @@ fn run(shell: &Path, keep: Keep, end: End, files: &Files) -> Seen {
     }
 }
 
-/// The clean-up removes a file the run made, and leaves a file that took its name: it was
-/// moved away, and another file was put there (round 11, finding 140). The test makes the
-/// files it uses new and removes each of them by identity too (round 12, finding 150). Its
-/// files may be moved, unlike those of a run.
+/// The clean-up removes the files the run made, under whatever names they have then, and
+/// leaves the files that took their names (round 11, finding 140). It removes each through a
+/// handle opened from the one that made it, and compares no names and no identifiers: a file
+/// that has a name or an identifier the run's file had is not the run's (round 14, finding
+/// 169). One file of the run is moved away and another file is put at its name; another is
+/// removed by someone else, and a file is put at its name. Its files may be moved, unlike those
+/// of a run.
 #[test]
 fn only_the_files_the_run_made_are_removed() {
-    let (files, made) = make("clean", &["ours.txt", "taken.txt"], Hold::Movable);
-    let taken = files.path("taken.txt");
-    let moved = Made {
-        path: files.path("moved.txt"),
-        held: made[1].held.try_clone().unwrap(),
-        id: made[1].id,
-    };
-    move_new(&taken, &moved.path).unwrap();
-    let mut put = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&taken)
-        .unwrap();
-    io::Write::write_all(&mut put, b"not the run's").unwrap();
-    let put = Made {
-        path: taken.clone(),
-        id: identity(&put).unwrap(),
-        held: put,
-    };
+    let (files, made) = make(
+        &temp(),
+        "clean",
+        &["ours.txt", "moved.txt", "gone.txt"],
+        Hold::Movable,
+    )
+    .unwrap();
+    let moved_to = files.path("elsewhere.txt");
+    move_new(&files.path("moved.txt"), &moved_to).unwrap();
+    std::fs::remove_file(files.path("gone.txt")).unwrap();
+    let put: Vec<Made> = ["moved.txt", "gone.txt"]
+        .into_iter()
+        .map(|name| {
+            let path = files.path(name);
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            io::Write::write_all(&mut file, b"not the run's").unwrap();
+            Made::new(path, file).unwrap()
+        })
+        .collect();
 
-    clean(made);
+    let left = clean(made);
+    assert!(left.is_empty(), "{left:?}");
     assert!(
         !files.path("ours.txt").exists(),
         "the run's own file is removed"
     );
-    assert_eq!(
-        std::fs::read(&taken).unwrap(),
-        b"not the run's",
-        "the file put at that name is left"
-    );
     assert!(
-        moved.path.exists(),
-        "the moved file is left at its new name"
+        !moved_to.exists(),
+        "the run's file is removed under its new name"
     );
-
-    assert!(remove(put).unwrap());
-    assert!(remove(moved).unwrap());
+    for put in put {
+        assert_eq!(
+            std::fs::read(&put.path).unwrap(),
+            b"not the run's",
+            "the file put at {} is left",
+            put.path.display()
+        );
+        let path = put.path.clone();
+        remove(put).unwrap();
+        assert!(!path.exists());
+    }
 }
 
 /// A file a run holds is written by its name, as the shells write it, and nobody can rename or
@@ -508,7 +364,7 @@ fn only_the_files_the_run_made_are_removed() {
 /// review, finding 158).
 #[test]
 fn a_file_the_run_holds_keeps_its_name_and_takes_what_is_written() {
-    let (files, mut made) = make("held", &["held.txt"], Hold::InPlace);
+    let (files, mut made) = make(&temp(), "held", &["held.txt"], Hold::InPlace).unwrap();
     let path = files.path("held.txt");
     assert!(
         move_new(&path, &files.path("elsewhere.txt")).is_err(),
@@ -520,7 +376,7 @@ fn a_file_the_run_holds_keeps_its_name_and_takes_what_is_written() {
     );
     std::fs::write(&path, b"written by name").unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"written by name");
-    assert!(remove(made.pop().unwrap()).unwrap());
+    remove(made.pop().unwrap()).unwrap();
     assert!(!path.exists());
 }
 
@@ -529,8 +385,9 @@ fn a_file_the_run_holds_keeps_its_name_and_takes_what_is_written() {
 /// uses names of another prefix (round 13 of the PR #64 review, finding 157).
 #[test]
 fn a_file_already_at_a_name_the_run_would_use_is_left_as_it_is() {
+    let folder = temp();
     let first = Files {
-        prefix: std::env::temp_dir().join(format!("timo-history-{}-taken-0-", std::process::id())),
+        prefix: folder.join(format!("timo-history-{}-taken-0-", std::process::id())),
     };
     let mut there = OpenOptions::new()
         .write(true)
@@ -538,47 +395,136 @@ fn a_file_already_at_a_name_the_run_would_use_is_left_as_it_is() {
         .open(first.path("b.txt"))
         .unwrap();
     io::Write::write_all(&mut there, b"not the run's").unwrap();
-    let there = Made {
-        path: first.path("b.txt"),
-        id: identity(&there).unwrap(),
-        held: there,
-    };
+    let there = Made::new(first.path("b.txt"), there).unwrap();
 
-    let (files, made) = make("taken", &["a.txt", "b.txt"], Hold::InPlace);
+    let (files, made) = make(&folder, "taken", &["a.txt", "b.txt"], Hold::InPlace).unwrap();
     assert_ne!(files.prefix, first.prefix, "another prefix");
     assert!(
         !first.path("a.txt").exists(),
         "what the run made under the taken prefix is removed"
     );
     assert_eq!(std::fs::read(&there.path).unwrap(), b"not the run's");
-    clean(made);
+    assert!(clean(made).is_empty());
     assert!(!files.path("a.txt").exists() && !files.path("b.txt").exists());
-    assert!(remove(there).unwrap());
+    remove(there).unwrap();
 }
 
-/// Identifiers that share their lower 64 bits are told apart: on ReFS only the full 128 bits
-/// name one file (round 12, finding 151).
+/// If no second handle can be opened to a file it made, `make` removes the files it made
+/// before, leaves that file and names it, makes no more, and returns: it does not panic, and
+/// leaves nothing unsaid (round 14 of the PR #64 review, finding 173). The failure is made up
+/// for the second of three files; the test keeps the handle it did open, to remove that file.
 #[test]
-fn identifiers_that_differ_only_in_their_upper_bits_are_different_files() {
-    let lower = [7u8; 8];
-    let mut one = [0u8; 16];
-    let mut other = [1u8; 16];
-    one[..8].copy_from_slice(&lower);
-    other[..8].copy_from_slice(&lower);
-    let one = Identity {
-        volume: 9,
-        file: one,
+fn a_file_with_no_handle_to_remove_it_by_is_left_and_named() {
+    let opened = RefCell::new(None);
+    let made = make_with(
+        &temp(),
+        "unkept",
+        &["a.txt", "b.txt", "c.txt"],
+        Hold::InPlace,
+        |file, number| {
+            let kept = keep(file)?;
+            if number == 1 {
+                opened.replace(Some(kept));
+                return Err(io::Error::other("made up by the test"));
+            }
+            Ok(kept)
+        },
+    );
+    let Err(not) = made else {
+        panic!("every file was made")
     };
-    let other = Identity {
-        volume: 9,
-        file: other,
+    let left = not.left.expect("the file left is named");
+    let named = left.display().to_string();
+    assert!(named.ends_with("b.txt"), "{named}");
+    assert!(
+        not.why.contains(&named) && not.why.contains("made up by the test"),
+        "{}",
+        not.why
+    );
+    let sibling = |name: &str| PathBuf::from(format!("{}{name}", &named[..named.len() - 5]));
+    assert!(
+        !sibling("a.txt").exists(),
+        "the file made before it is removed"
+    );
+    assert!(left.exists(), "the file is left");
+    assert!(!sibling("c.txt").exists(), "no more is made");
+    remove_kept(opened.take().unwrap()).unwrap();
+    assert!(!left.exists());
+}
+
+/// The path the shells get leads to the file the run holds for the whole run, even when the
+/// temp folder is reached through a link that is then changed (round 14 of the PR #64 review,
+/// finding 168). The test makes its own stand-ins in the temp folder: a folder `outer` with a
+/// folder `inner` in it, and a junction `link` to `inner`, which it takes for the temp folder.
+/// 1. The run's folder is `inner` by its own path, not by the path through `link`.
+/// 2. The check passes for the file the run holds, and refuses the path through `link`.
+/// 3. While the file is held, Windows renames neither `inner` nor `outer` (error 5), and does
+///    not make `inner` a junction (error 145).
+/// 4. `link` is made to lead to `outer`: what is written by the run's path still goes to the
+///    file the run holds.
+#[test]
+fn the_path_the_shells_get_leads_to_the_held_file_while_a_link_to_it_changes() {
+    let temp = temp();
+    let named = |name: &str| {
+        temp.join(format!(
+            "timo-history-{}-stand-in-{name}",
+            std::process::id()
+        ))
     };
-    assert_ne!(one, other);
-    let same = Identity {
-        volume: 9,
-        file: one.file,
-    };
-    assert_eq!(one, same);
+    let outer = make_folder(&named("outer")).unwrap();
+    let inner = make_folder(&outer.path.join("inner"));
+    let link = make_folder(&named("link"));
+    let checked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        through_a_link(&outer, inner.as_ref().unwrap(), link.as_ref().unwrap())
+    }));
+    // The junction first: removing it leaves the folder it leads to, which is removed next.
+    let mut left = Vec::new();
+    for folder in [link, inner].into_iter().flatten().chain([outer]) {
+        let path = folder.path.clone();
+        if let Err(e) = remove_folder(folder) {
+            left.push(format!("{} ({e})", path.display()));
+        }
+    }
+    checked.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    assert!(left.is_empty(), "left {left:?}");
+}
+
+fn through_a_link(outer: &Folder, inner: &Folder, link: &Folder) {
+    point(link, &inner.path).unwrap();
+    let folder = real_folder(&link.path).unwrap();
+    assert_eq!(folder, inner.path, "the run's folder by its own path");
+    let (files, made) = make(&folder, "stand-in", &["held.txt"], Hold::InPlace).unwrap();
+    let checked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let held = files.path("held.txt");
+        fixed(&made).unwrap();
+        let through_link = link.path.join(held.file_name().unwrap());
+        let refused = no_link_above(&through_link).unwrap_err();
+        assert!(refused.to_string().contains("is a link"), "{refused}");
+
+        for folder in [inner, outer] {
+            let mut moved = folder.path.clone().into_os_string();
+            moved.push("-moved");
+            let renamed = move_new(&folder.path, Path::new(&moved)).unwrap_err();
+            assert_eq!(
+                renamed.raw_os_error(),
+                Some(5),
+                "{}: {renamed}",
+                folder.path.display()
+            );
+        }
+        let pointed = point(inner, &outer.path).unwrap_err();
+        assert_eq!(pointed.raw_os_error(), Some(145), "{pointed}");
+
+        point(link, &outer.path).unwrap();
+        std::fs::write(&held, b"written by the run's path").unwrap();
+        let mut got = Vec::new();
+        (&made[0].held).read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"written by the run's path");
+        assert!(!through_link.exists(), "the link leads elsewhere now");
+    }));
+    let left = clean(made);
+    checked.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[test]

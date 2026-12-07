@@ -66,8 +66,12 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
                             events = Some(attachment.events);
                             send_record(&mut conn, attachment.record, attachment.problems).await
                         }
-                        // The terminal is being ended: the client is told why, and gets
-                        // nothing more (round 13 of the PR #64 review, finding 156).
+                        // The terminal is being ended: the client is told why, and is not
+                        // attached (round 13 of the PR #64 review, finding 156). It gets no
+                        // output. What it may still send (round 14, finding 170): keys, which
+                        // are dropped; a size, which changes nothing; `QueryPrograms`, which
+                        // is answered unknown; `Attach`, which gets this answer again; and
+                        // `Shutdown`, which waits for the same end and gets its answers.
                         None => {
                             let message = ATTACH_WHILE_ENDING.into();
                             send(&mut conn, Control::Error { message }).await

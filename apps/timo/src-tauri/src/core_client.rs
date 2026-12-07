@@ -631,9 +631,17 @@ mod tests {
     }
 
     /// A core of another protocol version answers the handshake: the window refuses it and
-    /// sends it nothing more, so it never asks that core to shut down.
+    /// sends it nothing more, so it never asks that core to shut down. Version 5 is the core
+    /// that attaches a window while it ends its terminal (round 14 of the PR #64 review,
+    /// finding 166).
     #[tokio::test]
     async fn a_core_of_another_version_is_refused_and_asked_nothing() {
+        for protocol in [5, PROTOCOL_VERSION + 1] {
+            refused_and_asked_nothing(protocol).await;
+        }
+    }
+
+    async fn refused_and_asked_nothing(protocol: u32) {
         let (window_side, core_side) = tokio::io::duplex(64 * 1024);
         let core = tokio::spawn(async move {
             let mut conn = Framed::new(core_side, FrameCodec::new());
@@ -643,7 +651,7 @@ mod tests {
                 "{hello:?}"
             );
             let welcome = Control::Welcome {
-                protocol: PROTOCOL_VERSION - 1,
+                protocol,
                 core_pid: 1,
             };
             conn.send(Frame::Control(welcome)).await.unwrap();
@@ -656,7 +664,7 @@ mod tests {
         let answer = handshake(Box::new(window_side), None).await;
         assert!(
             matches!(&answer, Err(ReachError::Refused(why)) if why.contains("protocol")),
-            "the window used a core of another version"
+            "the window used a core of version {protocol}"
         );
         drop(answer);
         let after = core.await.unwrap();

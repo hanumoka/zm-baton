@@ -38,6 +38,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-# Win32_Storage_FileSystem: the PowerShell history test removes only the files it made, told
-# from a file put at the same name by Windows's file index (tests/powershell_history.rs).
-windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+# Win32_Storage_FileSystem: the PowerShell history test makes, holds and removes only its own
+# files, and reads the path Windows gives for a folder (tests/powershell_history/files.rs).
+# Win32_System_IO: that test makes a junction of its own, to check the path through one.
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_System_IO"] }

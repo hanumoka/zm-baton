@@ -12,7 +12,7 @@ import {
   inputAction,
   textBytes,
 } from './input';
-import { type CoreEvent, readMessage } from './messages';
+import { type CoreEvent, disconnectedText, readMessage } from './messages';
 import { endRecord, resizeAt, startRecord } from './replay';
 
 interface Hooks {
@@ -65,6 +65,8 @@ export class TerminalView {
   private attempt = 0;
   /** The record number within the connection: a `live` counts only for its own record. */
   private record = 0;
+  /** Why the core did not attach this connection, if it said; kept for the warning. */
+  private refused: string | null = null;
 
   constructor(
     host: HTMLElement,
@@ -101,6 +103,7 @@ export class TerminalView {
     this.live = false;
     this.replaying = true;
     this.shell = 'running';
+    this.refused = null;
 
     const channel = new Channel<ArrayBuffer>();
     channel.onmessage = (message) => {
@@ -215,10 +218,17 @@ export class TerminalView {
         this.live = false;
         this.replaying = false;
         this.fitToWindow();
-        this.hooks.onProblem('티모 코어와 연결이 끊겼습니다. 코어가 끝났을 수 있습니다.');
+        this.hooks.onProblem(disconnectedText(this.refused));
         break;
       case 'shell_started':
         this.shell = 'running';
+        break;
+      case 'refused':
+        // Said in the terminal, and kept for the warning if the connection then closes.
+        this.refused = event.message;
+        this.term.write(`${CANCEL}
+[티모 코어: ${event.message}]
+`);
         break;
       case 'core_error':
         if (this.shell === 'starting') {

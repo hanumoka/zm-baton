@@ -12,9 +12,22 @@ export type CoreEvent =
   | { type: 'shell_exited'; code: number | null }
   | { type: 'shell_started' }
   | { type: 'disconnected' }
-  | { type: 'core_error'; message: string };
+  | { type: 'core_error'; message: string }
+  | { type: 'refused'; message: string };
 
 export type Message = { kind: 'output'; bytes: Uint8Array } | { kind: 'event'; event: CoreEvent };
+
+/**
+ * What the window says when its connection to the core closed. If the core had said why it did
+ * not attach this window (`refused`), that stays at the start: the warning covers the terminal
+ * where it was written (round 14 of the PR #64 review, finding 172).
+ */
+export function disconnectedText(refused: string | null): string {
+  const closed = '티모 코어와 연결이 끊겼습니다. 코어가 끝났을 수 있습니다.';
+  return refused === null ? closed : `${refused}
+
+그 뒤 ${closed}`;
+}
 
 const OUTPUT = 0;
 const EVENT = 1;

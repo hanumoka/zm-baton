@@ -37,7 +37,13 @@ use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 /// and the window process holds a mutex of its own in the Windows session. A version 4 window
 /// does not hold it: one could attach beside a version 5 window, and the quit of one would end
 /// the terminal under the other (round 12 of the PR #64 review, finding 149).
-pub const PROTOCOL_VERSION: u32 = 5;
+///
+/// 6: once the core accepted a request to end its terminal, it attaches no window and answers
+/// `Attach` with `ATTACH_WHILE_ENDING` (round 13, finding 156). A version 5 core attaches
+/// one, which then gets the last output only for the half second the core gives its
+/// connections at its end, so a window of this build must not use it (round 14, finding 166).
+/// A version 5 window, which shows that answer in English, is refused too.
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// The message of the `Error` a core answers `Attach` with once it accepted a request to end
 /// its terminal. A window attached then would get the last output only for the half second the

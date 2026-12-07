@@ -148,6 +148,8 @@ async fn attach_and_end(conn: &mut Conn) -> (Screen, Option<Option<u32>>) {
 /// A window of another protocol version is refused in the handshake: the core reads nothing
 /// it sends after its `Hello`, so its `Shutdown` ends nothing. The core may close the
 /// connection before the `Shutdown` is written, so that write may fail; the `Hello` may not.
+/// The version before this one is a window of version 5, which shows in English why a core
+/// that is ending does not attach it (round 14 of the PR #64 review, finding 166).
 async fn another_version_is_refused(endpoint: &Endpoint) {
     let conn = connect(endpoint).await.unwrap();
     let mut conn = Framed::new(conn, FrameCodec::new());
