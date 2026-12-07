@@ -1,0 +1,33 @@
+{
+  "name": "timo",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Timo (working name) window page: React and xterm.js inside Tauri (zm-docs DEC-0289)",
+  "scripts": {
+    "dev": "cargo build -p timo-core && tauri dev",
+    "build:app": "cargo build --release -p timo-core && tauri build --no-bundle",
+    "dev:web": "vite",
+    "build:web": "tsc --noEmit -p . && vite build",
+    "typecheck": "tsc --noEmit -p .",
+    "test": "vitest run",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.13.0",
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/addon-unicode11": "0.9.0",
+    "@xterm/xterm": "6.0.0",
+    "react": "19.3.0",
+    "react-dom": "19.3.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.0",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.1.2",
+    "typescript": "7.0.2",
+    "vite": "8.4.1",
+    "vitest": "5.0.3"
+  }
+}

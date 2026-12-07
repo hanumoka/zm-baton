@@ -1,0 +1,65 @@
+//! `timo-core`: started by the Timo window when no core is running for this user.
+
+use std::process::ExitCode;
+
+use timo_core::{ServeError, default_shell, is_window_marker, serve};
+use timo_ipc::{BindError, Endpoint};
+
+fn main() -> ExitCode {
+    if let Err(e) = load_dlls_only_from_trusted_folders() {
+        eprintln!("timo-core: cannot narrow the DLL search: {e}");
+    }
+    // The window's marker is the only argument; it changes nothing in the core.
+    if let Some(argument) = std::env::args_os()
+        .skip(1)
+        .find(|argument| !is_window_marker(argument))
+    {
+        eprintln!("timo-core: unknown argument {argument:?}");
+        return ExitCode::FAILURE;
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("timo-core: cannot start: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = runtime.block_on(async {
+        let endpoint = match Endpoint::for_current_user() {
+            Ok(endpoint) => endpoint,
+            Err(e) => {
+                eprintln!("timo-core: cannot find this user's endpoint: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match serve(&endpoint, default_shell()).await {
+            Ok(()) => ExitCode::SUCCESS,
+            // Two windows started a core at the same time; the other one won.
+            Err(ServeError::Bind(BindError::AlreadyRunning)) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("timo-core: {e} ({})", endpoint.describe());
+                ExitCode::FAILURE
+            }
+        }
+    });
+    // The console threads may still be blocked reading; ending the process ends them.
+    std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 })
+}
+
+/// A DLL that Windows loads by name later on would also be looked for in the current folder
+/// and in PATH, so a DLL planted there would run inside the core. From here on, DLLs load
+/// only from this executable's folder and the system folders.
+fn load_dlls_only_from_trusted_folders() -> std::io::Result<()> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, SetDefaultDllDirectories,
+    };
+    // SAFETY: plain call with a documented flag.
+    if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}

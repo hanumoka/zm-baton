@@ -1,0 +1,57 @@
+[package]
+name = "timo-core"
+description = "The Timo core: keeps the terminal running while windows come and go"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "timo-core"
+path = "src/main.rs"
+
+[dependencies]
+timo-ipc.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+sysinfo.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+vt100 = "0.18"
+# The same parser vt100 reads with, to find where the PTY output may be cut (src/stream.rs).
+vte = { version = "0.15", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+# Wdk_System_Threading: a process's parent, read through the same handle as its start time.
+# Win32_System_Diagnostics_ToolHelp: the list of every process, which says where it ends.
+# Win32_System_Console: the pseudoconsole the shell runs in (src/conpty.rs).
+# Win32_System_JobObjects: the job every program started in the terminal belongs to
+# (src/procs/job.rs).
+# Win32_System_LibraryLoader: the DLL search, and ReleasePseudoConsole, which windows-sys does
+# not declare. Wdk_Foundation, Wdk_Storage_FileSystem, Win32_Storage_FileSystem and
+# Win32_System_IO: the output pipe, made as CreatePipe makes it, with the core's end read by
+# overlapped calls (src/pipe.rs).
+windows-sys = { workspace = true, features = [
+  "Wdk_Foundation",
+  "Wdk_Storage_FileSystem",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_LibraryLoader",
+  "Wdk_System_Threading",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Console",
+  "Win32_System_JobObjects",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# The end-to-end tests make a folder together with a handle on it (NtCreateFile:
+# Wdk_Foundation, Wdk_Storage_FileSystem, Win32_Security, Win32_System_IO), and move or remove a
+# file or folder of theirs only through the handle it came with, opened again with no name
+# (SetFileInformationByHandle: Win32_Storage_FileSystem; tests/folders/mod.rs).
+windows-sys = { workspace = true, features = [
+  "Wdk_Foundation",
+  "Wdk_Storage_FileSystem",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+] }
