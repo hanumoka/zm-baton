@@ -454,8 +454,11 @@ impl Terminal {
     /// one size, and no program redraws what the shell wrote (round 21, finding 232). Also once
     /// Windows said the shell ended and the wait thread did not say so yet (`left` comes after
     /// its wait returned): in that gap the size reached the console (round 22, finding 240).
-    /// That is asked of Windows under the terminal's lock, before the size changes: a shell
-    /// that ends between the two ends after the size changed, as one that ends just after.
+    /// While the size is handed to the console, the shell is held still
+    /// (`Process::hold_still`): it cannot end by itself between the question and the change,
+    /// so a program it left that waits for its end asks for the size only after the console
+    /// was given the new one (round 23, finding 249). The console applies it on a thread of
+    /// its own; where the shell can still end meanwhile is in the hardening backlog (H-153).
     ///
     /// The size asked for last is kept for the next shell whatever happens here: a console
     /// that is closing refuses it, and the next shell started at the old size (round 21,
@@ -468,13 +471,18 @@ impl Terminal {
         let (rows, cols) = (rows.max(1), cols.max(1));
         inner.wanted = Some((rows, cols));
         let session = match &inner.session {
-            Some(session) if !inner.left && !session.process.has_ended() => session,
+            Some(session) if !inner.left => session,
             _ => return Ok(()),
         };
         if (rows, cols) == (inner.rows, inner.cols) {
             return Ok(());
         }
+        let still = session.process.hold_still();
+        if matches!(still, session::Still::Ended) {
+            return Ok(());
+        }
         session.pty.resize(rows, cols)?;
+        drop(still);
         inner.rows = rows;
         inner.cols = cols;
         inner.screens.set_size(non_zero(rows), non_zero(cols));

@@ -16,6 +16,27 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObject,
 };
 
+/// What `Hold::suspend` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Suspended {
+    /// Every thread of the process is stopped until `Hold::resume`.
+    Yes,
+    /// Windows says the process ended or is ending: nothing was stopped.
+    Ending,
+    /// Windows refused, with this status: nothing was stopped.
+    No(i32),
+}
+
+/// What Windows answers to stopping a process that ended or is ending.
+const STATUS_PROCESS_IS_TERMINATING: i32 = 0xC000_010A_u32 as i32;
+
+// Not in windows-sys; ntdll exports them on every Windows Timo runs on (DEC-0301 3).
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtSuspendProcess(process: HANDLE) -> i32;
+    fn NtResumeProcess(process: HANDLE) -> i32;
+}
+
 /// A handle of the core's own on one process, and the console it is attached to once that
 /// was found (`console`).
 pub struct Hold {
@@ -120,6 +141,26 @@ impl Hold {
                 )))
             }
         }
+    }
+
+    /// Stops every thread of the process until `resume`, so that it cannot end meanwhile: a
+    /// process ends only by a thread of its own, or by another process that ends it.
+    /// `Ending` if Windows says it ended or is ending (`STATUS_PROCESS_IS_TERMINATING`); then
+    /// nothing was stopped.
+    pub fn suspend(&self) -> Suspended {
+        // SAFETY: a valid process handle with the access CreateProcess gave the shell's
+        // handle, which includes PROCESS_SUSPEND_RESUME.
+        match unsafe { NtSuspendProcess(self.handle) } {
+            status if status >= 0 => Suspended::Yes,
+            STATUS_PROCESS_IS_TERMINATING => Suspended::Ending,
+            status => Suspended::No(status),
+        }
+    }
+
+    /// Lets the threads `suspend` stopped go on.
+    pub fn resume(&self) {
+        // SAFETY: as in `suspend`.
+        unsafe { NtResumeProcess(self.handle) };
     }
 
     /// Ends the process through this handle.

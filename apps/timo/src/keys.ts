@@ -8,12 +8,21 @@
  *   window, the way Windows Terminal scrolls with them; Home goes to the top left, End to the
  *   bottom left, where a prompt starts. Taken only while the terminal is larger
  *   in that direction: otherwise they go to the shell, where PowerShell selects words with
- *   Ctrl+Shift and the arrows.
+ *   Ctrl+Shift and the arrows. While it is larger they stay the window's, also at the edge it
+ *   cannot go past: a key held to scroll would otherwise go on into the program once the edge
+ *   is reached (round 23 of the PR #64 review, finding 253). To give them to the program, make
+ *   the window large enough for the terminal.
  */
 
 export type Move = 'up' | 'down' | 'left' | 'right' | 'page-up' | 'page-down' | 'top' | 'bottom';
 
 type Pressed = Pick<KeyboardEvent, 'ctrlKey' | 'shiftKey' | 'altKey' | 'metaKey' | 'code'>;
+
+/** Whether the input method has the key: it is composing a syllable, as the Korean one does.
+ *  Browsers name such a key 229 also on the key that starts a syllable. */
+export function composing(key: Pick<KeyboardEvent, 'isComposing' | 'keyCode'>): boolean {
+  return key.isComposing || key.keyCode === 229;
+}
 
 const MOVES: Record<string, Move> = {
   ArrowUp: 'up',

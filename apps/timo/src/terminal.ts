@@ -219,6 +219,19 @@ export class TerminalView {
     this.term.focus();
   }
 
+  /** Enter as typed in the terminal, if the notices say now what it does there (a new shell):
+   *  true if it did that. Otherwise nothing, so that it never reaches a shell that runs. */
+  pressEnter(): boolean {
+    if (!this.endKeys()) return false;
+    this.input('\r', textBytes);
+    return true;
+  }
+
+  /** Whether the keys of an ended shell work now, and the notices say what they do. */
+  private endKeys(): boolean {
+    return this.live && !this.closed && this.shell === 'ended';
+  }
+
   dispose(): void {
     this.attempt++;
     this.queue.length = 0;
@@ -298,7 +311,7 @@ export class TerminalView {
    *  again said Enter would start a new shell before its `live`, and Enter did nothing then
    *  (round 22 of the PR #64 review, finding 243). */
   private showNotices(): void {
-    const keys = this.live && !this.closed && this.shell === 'ended';
+    const keys = this.endKeys();
     this.hooks.onNotices(
       this.notices.map(({ plain, key }) => (keys && key !== undefined ? `${plain} ${key}` : plain)),
     );
@@ -352,8 +365,14 @@ export class TerminalView {
         this.shell = 'starting';
         this.showNotices();
         const attempt = this.attempt;
+        const screen = this.screen;
+        // Only while this restart is still awaited on the same screen: a failure that came
+        // after the new shell started took that shell's keys away (round 23 of the PR #64
+        // review, finding 257).
         void invoke('restart_shell').catch((error) => {
-          if (attempt === this.attempt) this.restartFailed(String(error));
+          if (attempt === this.attempt && screen === this.screen && this.shell === 'starting') {
+            this.restartFailed(String(error));
+          }
         });
         break;
       }
@@ -452,8 +471,17 @@ export class TerminalView {
         this.clearNotices();
         break;
       case 'refused':
-        // Said, and kept for the warning if the connection then closes.
+        // Kept for the warning if the connection then closes.
         this.refused = event.message;
+        if (attempt !== this.shownBy) {
+          // This connection shows no record: the attach ended here, as one that failed. The
+          // retry button comes back, with the warning about the screen shown; the core may
+          // keep the connection open (round 23 of the PR #64 review, finding 255).
+          this.replaying = false;
+          this.fitToWindow();
+          this.showProblem(this.withLastWords(`티모 코어: ${event.message}`));
+          break;
+        }
         this.inTurn(current, refused, () => {
           this.reason = this.say(`티모 코어: ${event.message}`);
         });

@@ -28,6 +28,9 @@ use timo_ipc::{
 use tokio::time::timeout;
 use tokio_util::codec::Framed;
 
+mod folders;
+use folders::{Own, new_folder};
+
 type Conn = Framed<BoxConn, FrameCodec>;
 
 const ROWS: u16 = 30;
@@ -504,19 +507,25 @@ fn a_program_the_shell_left_on_its_console_keeps_the_terminal_until_it_ends() {
 /// (`cargo test -- --ignored`), they do nothing.
 const LEFT_MARK: &str = "timo-e2e-left";
 
-/// The shell starts a program on its console and ends. That program waits until it alone holds
-/// the console, writes its last line on row 24, puts the cursor back on row 1 and says so there,
-/// and holds the console until the test lets it go (a file `go` in the shell's directory). Both
-/// are this test binary again (`left_on_the_console_shell`, `left_on_the_console_program`): no
-/// wait is timed, and the program left runs until the test is done with it (round 22 of the PR
-/// #64 review, finding 247: a program that ended before the size was asked for passed a core
-/// that sent it).
+/// The parent's pid, which the shell of the test of a program left gives the program it leaves.
+const LEFT_PARENT: &str = "TIMO_E2E_LEFT_PARENT";
+
+/// The shell starts a program on its console and ends. That program waits until Windows says
+/// the shell's process ended, writes its last line on row 24, puts the cursor back on row 1 and
+/// says so there, and holds the console until the test lets it go (a file `go` in the shell's
+/// directory). Both are this test binary again (`left_on_the_console_shell`,
+/// `left_on_the_console_program`), and none of their waits is timed: the program left runs
+/// until the test is done with it (round 22 of the PR #64 review, finding 247: a program that
+/// ended before the size was asked for passed a core that sent it; round 23, finding 252: a
+/// program alone on the console is not yet a shell Windows says ended).
 async fn a_program_left_keeps_the_terminal() {
     let endpoint = Endpoint::for_test(&format!("e2e-left-{}", std::process::id())).unwrap();
-    let dir = std::env::temp_dir().join(format!("timo-e2e-left-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let own = Own {
+        dir: new_folder("timo-e2e-left"),
+        files: &[LEFT_MARK, "go"],
+    };
+    let dir = own.dir.clone();
     std::fs::write(dir.join(LEFT_MARK), b"").unwrap();
-    let _ = std::fs::remove_file(dir.join("go"));
     let command: timo_core::ShellCommand = {
         let dir = dir.clone();
         Arc::new(move || {
@@ -591,7 +600,8 @@ async fn a_program_left_keeps_the_terminal() {
     // A larger window that attaches now reads the last line where it was written.
     let mut later = open(&endpoint).await;
     let (last, ended) = attach_and_end(&mut later).await;
-    assert!(last.text().contains("timo-final-row"), "{}", last.text());
+    let row_24 = last.parser.screen().rows(0, 80).nth(23).unwrap_or_default();
+    assert!(row_24.starts_with("timo-final-row"), "{}", last.text());
     assert_eq!(ended, Some(Some(3)));
     drop(later);
 
@@ -625,7 +635,7 @@ async fn a_program_left_keeps_the_terminal() {
         .expect("the core did not stop")
         .unwrap()
         .unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(own);
 }
 
 /// Run as the shell by the test of a program left: starts `left_on_the_console_program` on its
@@ -643,6 +653,7 @@ fn left_on_the_console_shell() {
             "left_on_the_console_program",
             "--nocapture",
         ])
+        .env(LEFT_PARENT, std::process::id().to_string())
         .spawn()
         .unwrap();
     std::process::exit(3);
@@ -653,14 +664,27 @@ fn left_on_the_console_shell() {
 #[ignore = "a helper: the shell of the test of a program left starts it"]
 fn left_on_the_console_program() {
     use std::io::Write;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
     use windows_sys::Win32::System::Console::{
-        ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetConsoleProcessList, GetStdHandle,
-        STD_OUTPUT_HANDLE, SetConsoleMode,
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE,
+        SetConsoleMode,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
 
     if !std::path::Path::new(LEFT_MARK).exists() {
         return;
     }
+    let Some(parent) = std::env::var(LEFT_PARENT)
+        .ok()
+        .and_then(|pid| pid.parse().ok())
+    else {
+        std::process::exit(8);
+    };
+    // Out of the test's folder, so that a test that failed removes it while this still waits.
+    let go = std::env::current_dir().unwrap().join("go");
+    let _ = std::env::set_current_dir(std::env::temp_dir());
     let deadline = Instant::now() + WAIT;
     let until = |done: &dyn Fn() -> bool| {
         while !done() {
@@ -670,14 +694,17 @@ fn left_on_the_console_program() {
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    // Until the shell left the console: then this program alone is attached to it. Windows
-    // says the shell ended at about the same time, well before the test reads what follows.
-    until(&|| {
-        let mut attached = [0u32; 8];
-        // SAFETY: a buffer of that many process ids.
-        unsafe { GetConsoleProcessList(attached.as_mut_ptr(), attached.len() as u32) == 1 }
-    });
-    std::thread::sleep(Duration::from_millis(200));
+    // Until Windows says the shell's process ended. The core keeps a handle on it, so its pid
+    // names no other process meanwhile, also once it ended.
+    // SAFETY: a pid, and the access asked for; the handle is closed when this process ends.
+    let shell = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, parent) };
+    if shell.is_null() {
+        std::process::exit(7);
+    }
+    // SAFETY: a valid process handle.
+    if unsafe { WaitForSingleObject(shell, WAIT.as_millis() as u32) } != WAIT_OBJECT_0 {
+        std::process::exit(9);
+    }
     // SAFETY: this process's own output handle, and the mode read from it.
     unsafe {
         let out = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -689,7 +716,7 @@ fn left_on_the_console_program() {
     out.write_all(b"\x1b[24;1Htimo-final-row\x1b[1;1Htimo-left-alone")
         .unwrap();
     out.flush().unwrap();
-    until(&|| std::path::Path::new("go").exists());
+    until(&|| go.exists());
     std::process::exit(0);
 }
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { moved, STEP, windowKey } from './keys';
+import { composing, moved, STEP, windowKey } from './keys';
 
 const press = (code: string, keys: Partial<Record<'ctrlKey' | 'shiftKey' | 'altKey' | 'metaKey', boolean>> = {}) => ({
   ctrlKey: true,
@@ -43,5 +43,13 @@ describe('the keys of the window (round 22, finding 244)', () => {
     for (const move of ['left', 'right', 'up', 'down', 'page-up', 'page-down', 'top', 'bottom'] as const) {
       expect(moved(move, box(300, 200))).toBeNull();
     }
+  });
+});
+
+describe('a key the input method has', () => {
+  it('is told apart, also the one that starts a syllable (round 23, finding 251)', () => {
+    expect(composing({ isComposing: true, keyCode: 78 })).toBe(true);
+    expect(composing({ isComposing: false, keyCode: 229 })).toBe(true);
+    expect(composing({ isComposing: false, keyCode: 78 })).toBe(false);
   });
 });

@@ -417,6 +417,26 @@ describe('a retry that runs', () => {
   });
 });
 
+describe('a retry the core refuses', () => {
+  it('ends there with the button back, saying both warnings, while the core keeps the connection (round 23, finding 255)', async () => {
+    const term = new Terminal({ cols: 40, rows: 6, allowProposedApi: true });
+    const { view, problems, retrying, send } = await attached(term);
+    send(event({ type: 'attached', cols: 40, rows: 6 }));
+    send(event({ type: 'live' }));
+    send(event({ type: 'ended', message: '모두 받았습니다.' }));
+    send(event({ type: 'disconnected' }));
+    await until(() => problems.some((problem) => problem !== null));
+    const warning = problems.at(-1)!;
+
+    await view.attach();
+    expect(retrying.at(-1)).toBe(true);
+    tauri.channels.at(-1)!.onmessage(event({ type: 'refused', message: 'Timo is quitting' }));
+    expect(retrying.at(-1)).toBe(false);
+    expect(problems.at(-1)).toContain('티모 코어: Timo is quitting');
+    expect(problems.at(-1)).toContain(warning);
+  });
+});
+
 describe('the keys a notice names', () => {
   it('are named once they work: a record read again says Enter from its live on (round 22, finding 243)', async () => {
     const term = new Terminal({ cols: 20, rows: 5, allowProposedApi: true });
@@ -464,6 +484,47 @@ describe('a restart', () => {
     expect(notices()[2]).toBe('새 셸을 열지 못했습니다: no shell. Enter를 누르면 다시 시도합니다.');
     term.input('\r');
     expect(sent('restart_shell')).toBe(restarts + 2);
+  });
+
+  it('that failed in the window process after the new shell started changes nothing (round 23, finding 257)', async () => {
+    const term = new Terminal({ cols: 20, rows: 5, allowProposedApi: true });
+    const { view, notices, send } = await attached(term);
+    send(event({ type: 'attached', cols: 20, rows: 5 }));
+    send(event({ type: 'live' }));
+    send(event({ type: 'shell_exited', code: 0 }));
+    await until(() => inside(view).live && notices().length > 0);
+    let refuse: (error: unknown) => void = () => {};
+    vi.mocked(invoke).mockImplementationOnce(
+      () => new Promise((_, no) => (refuse = no)) as ReturnType<typeof invoke>,
+    );
+    term.input('\r');
+    send(event({ type: 'shell_started' }));
+    await until(() => notices().length === 0);
+    refuse('late');
+    await new Promise((done) => setTimeout(done, 0));
+    expect(notices()).toEqual([]);
+    const keys = sent('send_input');
+    term.input('a');
+    expect(sent('send_input')).toBe(keys + 1);
+  });
+
+  it('starts from the notices too, as Enter in the terminal does, and only once the shell ended (round 23, finding 256)', async () => {
+    const term = new Terminal({ cols: 20, rows: 5, allowProposedApi: true });
+    const { view, notices, send } = await attached(term);
+    send(event({ type: 'attached', cols: 20, rows: 5 }));
+    send(event({ type: 'live' }));
+    await until(() => inside(view).live);
+    const keys = sent('send_input');
+    expect(view.pressEnter()).toBe(false);
+    expect(sent('send_input')).toBe(keys);
+
+    send(event({ type: 'shell_exited', code: 0 }));
+    await until(() => notices().length > 0);
+    const restarts = sent('restart_shell');
+    expect(view.pressEnter()).toBe(true);
+    expect(sent('restart_shell')).toBe(restarts + 1);
+    expect(view.pressEnter()).toBe(false);
+    expect(sent('restart_shell')).toBe(restarts + 1);
   });
 });
 

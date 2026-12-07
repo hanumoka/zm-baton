@@ -45,6 +45,25 @@ pub(super) struct Session {
     pub(super) drained: Arc<Drained>,
 }
 
+/// The shell as `Process::hold_still` left it.
+pub(super) enum Still<'a> {
+    /// Its threads are stopped until this is dropped: it cannot end meanwhile, unless another
+    /// process ends it.
+    Held(&'a procs::Hold),
+    /// Windows says it ended or is ending.
+    Ended,
+    /// Windows did not stop it, or there is no process (tests): it may end meanwhile.
+    Free,
+}
+
+impl Drop for Still<'_> {
+    fn drop(&mut self) {
+        if let Self::Held(hold) = self {
+            hold.resume();
+        }
+    }
+}
+
 /// The shell's process as the core holds it: to wait on it, find its console and end it.
 pub(super) struct Process {
     /// A handle of the core's own on it. None for a session with no process (tests).
@@ -67,13 +86,28 @@ impl Process {
         self.hold.as_ref()?.console()
     }
 
-    /// Whether Windows says the shell ended, also before the wait thread dealt with it: that
-    /// thread takes the terminal's lock only after its wait returned. False if Windows cannot
-    /// say, and for a session with no process (tests).
-    pub(super) fn has_ended(&self) -> bool {
-        self.hold
-            .as_ref()
-            .is_some_and(|hold| matches!(hold.wait_for(Duration::ZERO), Ok(true)))
+    /// Holds the shell still while the core changes its console, so that it cannot end by
+    /// itself in between: a program it left that waits for its end asks for the size only
+    /// after the console was given the new one. Asked once and acted on, a shell that ended
+    /// between the two left the program to write at the old size, which the change then took
+    /// away (round 23 of the PR #64 review, finding 249). `Ended` also when Windows said the shell ended and the wait
+    /// thread did not deal with it yet: that thread takes the terminal's lock only after its
+    /// wait returned (round 22, finding 240).
+    pub(super) fn hold_still(&self) -> Still<'_> {
+        let Some(hold) = &self.hold else {
+            return Still::Free;
+        };
+        let ended = || matches!(hold.wait_for(Duration::ZERO), Ok(true));
+        match hold.suspend() {
+            procs::Suspended::Yes if ended() => {
+                hold.resume();
+                Still::Ended
+            }
+            procs::Suspended::Yes => Still::Held(hold),
+            procs::Suspended::Ending => Still::Ended,
+            procs::Suspended::No(_) if ended() => Still::Ended,
+            procs::Suspended::No(_) => Still::Free,
+        }
     }
 
     /// The shell's pid, its own while the core holds it.

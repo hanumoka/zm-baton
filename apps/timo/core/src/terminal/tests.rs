@@ -392,6 +392,64 @@ fn a_size_asked_for_once_windows_said_the_shell_ended_waits_before_the_core_know
     assert!(inner.record.steps.is_empty(), "no size is recorded");
 }
 
+/// A shell that would end while its console changes size is held still until the change was
+/// handed over, and goes on after: a program it left that waits for its end reads the new size
+/// (round 23 of the PR #64 review, finding 249). A real shell that ends about a second after
+/// it starts; the change takes 2.5 s.
+#[test]
+fn a_shell_is_held_still_while_its_console_changes_size() {
+    use std::os::windows::io::AsRawHandle;
+
+    struct Slow {
+        shell: crate::procs::Hold,
+        ended_meanwhile: Arc<Mutex<Option<bool>>>,
+    }
+    impl session::Pty for Slow {
+        fn resize(&self, _rows: u16, _cols: u16) -> io::Result<()> {
+            thread::sleep(Duration::from_millis(2500));
+            let ended = matches!(self.shell.wait_for(Duration::ZERO), Ok(true));
+            *lock(&self.ended_meanwhile) = Some(ended);
+            Ok(())
+        }
+    }
+
+    let mut shell = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "ping -n 2 127.0.0.1 >nul"])
+        .spawn()
+        .unwrap();
+    let hold = || crate::procs::Hold::of(shell.as_raw_handle()).unwrap();
+    let ended_meanwhile = Arc::new(Mutex::new(None));
+    let (terminal, _keys, _seen) = terminal();
+    {
+        let mut inner = lock(&terminal.shared);
+        let session = inner.session.as_mut().unwrap();
+        session.process = Arc::new(Process { hold: Some(hold()) });
+        session.pty = Box::new(Slow {
+            shell: hold(),
+            ended_meanwhile: Arc::clone(&ended_meanwhile),
+        });
+    }
+    terminal.resize(10, 59).unwrap();
+    assert_eq!(
+        *lock(&ended_meanwhile),
+        Some(false),
+        "the shell ended meanwhile"
+    );
+    {
+        let inner = lock(&terminal.shared);
+        assert_eq!((inner.rows, inner.cols), (10, 59));
+    }
+    // Then it goes on, and ends.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while shell.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the shell was not let go"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn an_output_that_cannot_be_read_keeps_the_console_and_this_is_told() {
     let drained = Arc::new(Drained::default());
