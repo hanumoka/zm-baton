@@ -13,7 +13,7 @@ use tokio_util::codec::Framed;
 
 use crate::restore::Step;
 use crate::stream;
-use crate::terminal::{Event, Terminal};
+use crate::terminal::{Event, TakenEnd, Terminal};
 
 /// Output is sent in pieces this large or smaller, cut between characters.
 const CHUNK: usize = 64 * 1024;
@@ -100,7 +100,11 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
                         send(&mut conn, Control::Programs(programs)).await
                     }
                     Frame::Control(Control::Shutdown) => {
-                        shutdown(&mut conn, &terminal).await;
+                        // Taken as the request is read, under the terminal's lock: no window
+                        // attaches after it, also while what runs is listed (round 15 of the
+                        // PR #64 review, finding 177).
+                        let taken = terminal.take_end();
+                        shutdown(&mut conn, &terminal, taken).await;
                         stop.notify_one();
                         return;
                     }
@@ -194,9 +198,9 @@ async fn handshake(conn: &mut Conn) -> std::io::Result<()> {
 /// client by then, so this is where it learns that (round 11 of the PR #64 review, finding
 /// 138). The core stops afterwards even if taking the terminal failed: no shell can start in
 /// it any more.
-async fn shutdown(conn: &mut Conn, terminal: &Arc<Terminal>) {
-    let take = Arc::clone(terminal);
-    let ending = tokio::task::spawn_blocking(move || take.begin_end()).await;
+async fn shutdown(conn: &mut Conn, terminal: &Arc<Terminal>, taken: TakenEnd) {
+    let list = Arc::clone(terminal);
+    let ending = tokio::task::spawn_blocking(move || list.list_end(taken)).await;
     let programs = match &ending {
         Ok(ending) => ending.programs.clone(),
         Err(_) => Programs {

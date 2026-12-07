@@ -482,3 +482,31 @@ async fn a_window_that_attaches_while_the_terminal_ends_is_told_why_and_gets_not
     reopened_server.await.unwrap();
     output.join().unwrap();
 }
+
+/// The end is taken before what runs is listed, as the server reads the request: from then on
+/// no window attaches, and no size and no key reaches the terminal, while the request lists
+/// what runs; a later request waits for that list (round 15 of the PR #64 review, finding 177).
+#[test]
+fn once_the_end_is_taken_no_window_attaches_while_what_runs_is_listed() {
+    let (terminal, keys, _seen) = terminal();
+    let taken = terminal.take_end();
+    assert!(
+        terminal.attach().is_none(),
+        "a window attached once the end was taken"
+    );
+    terminal.resize(30, 100).unwrap();
+    terminal.input(b"x");
+    {
+        let inner = lock(&terminal.shared);
+        assert_eq!((inner.rows, inner.cols), (24, 80), "the size changed");
+        assert!(inner.subscribers.is_empty(), "a window is attached");
+    }
+    let later = terminal.take_end();
+    let ending = terminal.list_end_with(taken, |_| Some(Vec::new()));
+    assert!(terminal.attach().is_none());
+    let later = terminal.list_end_with(later, |_| panic!("a later request lists nothing"));
+    assert!(ending.programs.known && later.programs.known);
+    assert!(ending.finish());
+    assert!(later.finish());
+    assert!(keys.try_recv().is_err(), "a key reached the shell");
+}

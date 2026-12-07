@@ -105,12 +105,30 @@ pub enum TermEvent {
     },
 }
 
+/// What pressing 「완전히 종료」 again does: a request that went back keeps what it could not
+/// check for the next one (`quit::keep_for_later`, round 14 of the PR #64 review, finding 174;
+/// round 15, findings 182 and 183).
+const AGAIN: &str = "트레이의 「완전히 종료」를 다시 누르면 다시 묻고, 동의하면 다시 끝내라고 합니다. \
+     그때 앞서 읽어 둔 프로그램 가운데 아직 도는 것과, 앞서 확인하지 못한 것도 함께 알립니다.";
+
 /// What the page says when the core does not attach it because it is ending its terminal
-/// (round 13 of the PR #64 review, finding 156), and what pressing 「완전히 종료」 again checks
-/// (`procs::keep_for_later`, round 14, finding 174).
-const ENDING_TEXT: &str = "이 터미널을 끝내는 중이라 다시 붙지 않았습니다. \
-     끝내라고 한 뒤에 나온 출력은 이 창에 보이지 않습니다. \
-     트레이의 「완전히 종료」를 다시 누르면, 앞서 끝내라고 할 때 읽어 둔 프로그램 가운데      아직 도는 것을 확인합니다.";
+/// (round 13 of the PR #64 review, finding 156).
+fn ending_text() -> String {
+    format!(
+        "이 터미널을 끝내는 중이라 다시 붙지 않았습니다. \
+         끝내라고 한 뒤에 나온 출력은 이 창에 보이지 않습니다. {AGAIN}"
+    )
+}
+
+/// What the window says when it does not attach to a core it asked to end, which may not have
+/// read the request yet (round 15 of the PR #64 review, finding 177).
+fn asked_text() -> String {
+    format!(
+        "이 창이 이 터미널을 끝내라고 요청한 뒤라 다시 붙지 않았습니다. \
+         티모 코어는 아직 돌고 있습니다. \
+         끝내라고 한 뒤에 나온 출력은 이 창에 보이지 않습니다. {AGAIN}"
+    )
+}
 
 fn message(kind: u8, body: &[u8]) -> Response {
     let mut bytes = Vec::with_capacity(body.len() + 1);
@@ -132,7 +150,7 @@ fn event_for(control: Control) -> Option<TermEvent> {
         Control::ShellExited { code } => TermEvent::ShellExited { code },
         Control::ShellStarted => TermEvent::ShellStarted,
         Control::Error { message } if message == ATTACH_WHILE_ENDING => TermEvent::Refused {
-            message: ENDING_TEXT.into(),
+            message: ending_text(),
         },
         Control::Error { message } => TermEvent::CoreError { message },
         _ => return None,
@@ -146,6 +164,9 @@ pub async fn attach(
 ) -> Result<(), String> {
     let generation = session.stop();
     let mut core = core_client::connect_or_start().await?;
+    if core.was_asked_to_end() {
+        return Err(asked_text());
+    }
     core.send(Control::Attach {})
         .await
         .map_err(|e| format!("티모 코어에 붙지 못했습니다. ({e})"))?;
@@ -241,6 +262,11 @@ mod tests {
             panic!("not a refusal");
         };
         assert!(message.contains("끝내는 중이라"), "{message}");
+        // One space between words (round 15, finding 184).
+        for text in [message, asked_text()] {
+            assert!(!text.contains("  "), "{text}");
+            assert!(text.contains("앞서 확인하지 못한 것"), "{text}");
+        }
         let other = Control::Error {
             message: "cannot resize".into(),
         };

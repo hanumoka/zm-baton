@@ -31,8 +31,9 @@
 //! Each attempt to start a shell gets a generation number of its own; threads of any other
 //! generation do not touch the shared state.
 //!
-//! Ending the terminal (`Terminal::begin_end`) takes the shell at once, under the lock, so no
-//! restart and no key comes after it, and then lists what runs, to tell the window. The
+//! Ending the terminal (`Terminal::take_end`, then `Terminal::list_end`) takes the shell at
+//! once, under the lock, so no restart, no key, no size and no window comes after it, and then
+//! lists what runs, to tell the window. The
 //! person agreed to end everything that runs in the terminal (zm-docs DEC-0300). Once an end
 //! is taken, no shell starts and every later request waits for it. The wait thread then
 //! leaves the shell to the end (`Inner::serves`), and the output thread goes on passing what
@@ -496,34 +497,58 @@ impl Terminal {
     }
 
     /// Starts ending the terminal (zm-docs DEC-0300): the person agreed to end everything
-    /// that runs in it.
-    /// 1. Take the shell under the lock, so no restart and no key comes after it: from then on
-    ///    no shell starts, keys are dropped, and every later request waits for this one.
-    /// 2. List what runs, outside the lock (it takes a while), to tell the window.
-    ///
-    /// `Ending::finish` then ends what was taken. A request that comes once an end was taken
-    /// waits for that end.
+    /// that runs in it. `take_end` and then `list_end`.
     pub fn begin_end(&self) -> Ending {
+        self.list_end(self.take_end())
+    }
+
+    /// Step 1 of the end, under the lock only, so it is quick: take the shell, so no restart,
+    /// no key, no size and no window comes after it. From then on no shell starts, keys and
+    /// sizes are dropped, no window attaches, and every later request waits for this one. The
+    /// server calls it as it reads the request, before it hands the rest to a thread of its own:
+    /// a window that attached between the request and its listing lost the last output (round
+    /// 15 of the PR #64 review, finding 177).
+    pub fn take_end(&self) -> TakenEnd {
+        let mut inner = lock(&self.shared);
+        if let Some(quit) = &inner.quit {
+            return TakenEnd(Taken::Joined(Arc::clone(quit)));
+        }
+        let quit = Quit::new();
+        inner.quit = Some(Arc::clone(&quit));
+        TakenEnd(Taken::Owner {
+            session: inner.session.take(),
+            listing: Listing::new(&quit),
+        })
+    }
+
+    /// Step 2 of the end: list what runs, outside the lock (it takes a while), to tell the
+    /// window. `Ending::finish` then ends what was taken. A request that came once an end was
+    /// taken waits until that one listed what runs.
+    pub fn list_end(&self, taken: TakenEnd) -> Ending {
         let job = Arc::clone(&self.job);
-        self.begin_end_with(move |session| {
+        self.list_end_with(taken, move |session| {
             list_in(&job, session.map(|session| session.process.as_ref()))
         })
     }
 
-    fn begin_end_with(&self, list: impl FnOnce(Option<&Session>) -> Option<Vec<Found>>) -> Ending {
-        let (session, listing) = {
-            let mut inner = lock(&self.shared);
-            if let Some(quit) = &inner.quit {
-                let quit = Arc::clone(quit);
-                drop(inner);
-                return Ending::joined(&quit);
+    fn list_end_with(
+        &self,
+        taken: TakenEnd,
+        list: impl FnOnce(Option<&Session>) -> Option<Vec<Found>>,
+    ) -> Ending {
+        match taken.0 {
+            Taken::Joined(quit) => Ending::joined(&quit),
+            Taken::Owner { session, listing } => {
+                let found = list(session.as_ref());
+                Ending::owner(session, found, Arc::clone(&self.job), listing)
             }
-            let quit = Quit::new();
-            inner.quit = Some(Arc::clone(&quit));
-            (inner.session.take(), Listing::new(&quit))
-        };
-        let found = list(session.as_ref());
-        Ending::owner(session, found, Arc::clone(&self.job), listing)
+        }
+    }
+
+    /// `begin_end`, listing with `list`.
+    #[cfg(test)]
+    fn begin_end_with(&self, list: impl FnOnce(Option<&Session>) -> Option<Vec<Found>>) -> Ending {
+        self.list_end_with(self.take_end(), list)
     }
 
     /// Lets go of every client: each one gets the events it has not had yet, and then no more.
@@ -532,6 +557,19 @@ impl Terminal {
     pub fn close_clients(&self) {
         lock(&self.shared).subscribers.clear();
     }
+}
+
+/// An end taken by `Terminal::take_end`, to be listed by `Terminal::list_end`.
+pub struct TakenEnd(Taken);
+
+enum Taken {
+    /// This request was accepted: it took the shell, and says what ran once it listed it.
+    Owner {
+        session: Option<Session>,
+        listing: Listing,
+    },
+    /// Another request was accepted first.
+    Joined(Arc<Quit>),
 }
 
 /// What runs in the terminal (`procs::in_terminal`): the programs in its `job`, and those

@@ -50,6 +50,45 @@ const ANSWER_WAIT: Duration = Duration::from_secs(5);
 /// never started while the app quits and the quit flow never misses a core being started.
 pub static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// The core this window process asked to end: the process the OS reported behind the channel,
+/// and its start time if the OS said. Kept for the rest of the window process, so the window
+/// does not attach to that core again, also before the core read the request (round 15 of the
+/// PR #64 review, finding 177). When the OS did not report the process, the window relies on
+/// the core, which attaches no window once it read the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Asked {
+    pid: u32,
+    start_time: Option<u64>,
+}
+
+static ASKED: Mutex<Option<Asked>> = Mutex::new(None);
+
+fn asked() -> MutexGuard<'static, Option<Asked>> {
+    ASKED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether the process `pid` the OS reports behind the channel now may be the core `asked`
+/// was: the same pid, unless the OS gives both start times and they differ.
+fn may_be_asked(
+    asked: Option<Asked>,
+    pid: Option<u32>,
+    start_time: impl FnOnce(u32) -> Option<u64>,
+) -> bool {
+    match (asked, pid) {
+        (Some(asked), Some(pid)) if asked.pid == pid => match (asked.start_time, start_time(pid)) {
+            (Some(then), Some(now)) => then == now,
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
+fn start_time(pid: u32) -> Option<u64> {
+    core_procs::lookup(pid).map(|process| process.start_time)
+}
+
 /// Why the core could not be reached.
 pub enum ReachError {
     /// No connection: no core runs, the channel is not this user's, or an IO error.
@@ -457,6 +496,11 @@ fn unknown() -> Programs {
 }
 
 impl Core {
+    /// Whether this window process asked this core to end (see `Asked`).
+    pub fn was_asked_to_end(&self) -> bool {
+        may_be_asked(*asked(), self.pid, start_time)
+    }
+
     pub async fn send(&mut self, control: Control) -> io::Result<()> {
         self.conn.send(Frame::Control(control)).await
     }
@@ -513,12 +557,16 @@ impl Core {
     }
 
     /// Asks a core whose process is not known to end, as `shutdown` does, and waits up to
-    /// `wait` for it to close the connection. Whether it ended cannot be checked. Whether it
-    /// said it read the terminal's output to its end (round 12, finding 153).
-    pub async fn ask_to_end_unchecked(&mut self, wait: Duration) -> Option<bool> {
+    /// `wait` for it to close the connection. Whether it ended cannot be checked. What it
+    /// listed when it began to end (round 15, finding 182), and whether it said it read the
+    /// terminal's output to its end (round 12, finding 153).
+    pub async fn ask_to_end_unchecked(
+        &mut self,
+        wait: Duration,
+    ) -> (Option<Programs>, Option<bool>) {
         let (mut listed, mut read) = (None, None);
         let _ = tokio::time::timeout(wait, self.ask_to_end(&mut listed, &mut read)).await;
-        read
+        (listed, read)
     }
 
     /// Sends `Shutdown` and reads the answers until the core closes the connection. `listed`
@@ -526,6 +574,13 @@ impl Core {
     /// the window has closed the one that was, so this is where it learns whether the
     /// terminal's last output was read (round 11 of the PR #64 review, finding 138).
     async fn ask_to_end(&mut self, listed: &mut Option<Programs>, read: &mut Option<bool>) {
+        // Before it is sent: once part of it may have gone, the core may take it.
+        if let Some(pid) = self.pid {
+            *asked() = Some(Asked {
+                pid,
+                start_time: start_time(pid),
+            });
+        }
         if self.send(Control::Shutdown).await.is_err() {
             return;
         }
@@ -544,6 +599,34 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A core this window process asked to end is the same pid, unless the OS gives both
+    /// start times and they differ: a later process that took the pid is not it (round 15 of
+    /// the PR #64 review, finding 177).
+    #[test]
+    fn a_core_asked_to_end_is_known_by_its_pid_and_start_time() {
+        let asked = Some(Asked {
+            pid: 7,
+            start_time: Some(100),
+        });
+        assert!(may_be_asked(asked, Some(7), |_| Some(100)));
+        assert!(
+            !may_be_asked(asked, Some(7), |_| Some(200)),
+            "a later process"
+        );
+        assert!(
+            may_be_asked(asked, Some(7), |_| None),
+            "not known: taken for it"
+        );
+        assert!(!may_be_asked(asked, Some(8), |_| Some(100)));
+        assert!(!may_be_asked(asked, None, |_| Some(100)));
+        assert!(!may_be_asked(None, Some(7), |_| Some(100)));
+        let unknown_start = Some(Asked {
+            pid: 7,
+            start_time: None,
+        });
+        assert!(may_be_asked(unknown_start, Some(7), |_| Some(200)));
+    }
 
     /// On a Windows before 24H2 the window says why it starts no core (round 11, finding 142).
     #[test]
@@ -622,11 +705,11 @@ mod tests {
         );
         drop(done);
 
+        // What it listed is kept too (round 15 of the PR #64 review, finding 182).
         let (mut core, done) = answering_core();
-        assert_eq!(
-            core.ask_to_end_unchecked(Duration::from_millis(300)).await,
-            Some(false)
-        );
+        let (listed, read) = core.ask_to_end_unchecked(Duration::from_millis(300)).await;
+        assert!(listed.is_some(), "the list it sent");
+        assert_eq!(read, Some(false));
         drop(done);
     }
 

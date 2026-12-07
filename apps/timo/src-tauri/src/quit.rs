@@ -24,6 +24,7 @@
 //! Runs on its own thread: native dialogs block and must not run on the main thread.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use tauri::AppHandle;
@@ -106,13 +107,11 @@ fn run(app: &AppHandle) -> bool {
             listed,
             output_read_to_end,
         } => {
-            let watch = procs::with_kept(watched(&under, &listed, &shown.programs));
-            let left = block_on(procs::still_running_after(&watch));
             let gaps = Gaps {
                 output: Output::from(output_read_to_end),
                 ..gaps(&under, Some(&listed), &shown)
             };
-            report(app, &left, &gaps);
+            report_end(app, watched(&under, &listed, &shown.programs), &gaps);
             return true;
         }
         Ending::NotEnded {
@@ -126,8 +125,14 @@ fn run(app: &AppHandle) -> bool {
         known: false,
         programs: Vec::new(),
     });
+    // What a request that goes back here keeps for the next (round 15, finding 183).
+    let watch = watched(&under, &listed, &shown.programs);
+    let going_back = Gaps {
+        output,
+        ..gaps(&under, Some(&listed), &shown)
+    };
     let Some(own) = core_client::own_core(Some(core_process.pid)) else {
-        procs::keep_for_later(&watched(&under, &listed, &shown.programs));
+        keep_for_later(&watch, going_back);
         let text = format!(
             "{late}\n이 창이 띄운 코어가 아니어서 강제로 끝내지 않습니다. \
              트레이 아이콘은 남겨 둡니다. {AGAIN}"
@@ -137,7 +142,7 @@ fn run(app: &AppHandle) -> bool {
     };
     let text = format!("{late}\n{FORCE_QUESTION}");
     if !confirm(app, &text, "강제로 끝내기") {
-        procs::keep_for_later(&watched(&under, &listed, &shown.programs));
+        keep_for_later(&watch, going_back);
         return false;
     }
     // What the core said before it was ended by force (round 12 of the PR #64 review, finding
@@ -159,7 +164,8 @@ const FORCE_QUESTION: &str = "강제로 끝낼까요? 티모 코어 프로세스
 /// Said when a request to quit goes back without ending the core: what the next one checks
 /// (round 14 of the PR #64 review, finding 174).
 const AGAIN: &str = "「완전히 종료」를 다시 누르면, 이번에 읽어 둔 프로그램 가운데 \
-     아직 도는 것도 확인합니다. 그때 코어가 이미 끝났어도 확인합니다.";
+     아직 도는 것과 이번에 확인하지 못한 것도 함께 알립니다. \
+     그때 코어가 이미 끝났어도 알립니다.";
 
 /// What happened in the eight seconds, said before the question. The core answers twice: what
 /// it listed when it began to end (`ShuttingDown`, `listed`) and, once it ended the terminal,
@@ -208,8 +214,19 @@ fn not_read_text(output: Output) -> &'static str {
 /// core can be asked to end, and whether it did cannot be checked.
 fn unidentified(app: &AppHandle, mut core: Core, shown: &Shown) -> bool {
     window::close(app);
-    let output = Output::from(block_on(core.ask_to_end_unchecked(CORE_EXIT_WAIT)));
-    procs::keep_for_later(&shown.programs);
+    let (listed, read) = block_on(core.ask_to_end_unchecked(CORE_EXIT_WAIT));
+    let output = Output::from(read);
+    // What the core listed is kept too (round 15 of the PR #64 review, finding 182).
+    let none = Programs {
+        known: false,
+        programs: Vec::new(),
+    };
+    let watch = watched(&None, listed.as_ref().unwrap_or(&none), &shown.programs);
+    let going_back = Gaps {
+        output,
+        ..gaps(&None, listed.as_ref(), shown)
+    };
+    keep_for_later(&watch, going_back);
     let text = format!(
         "티모 코어에 끝내라고 요청했지만, 그 프로세스를 확인하지 못해 끝났는지 알 수 없습니다.{}\n\
          트레이 아이콘은 남겨 둡니다. {AGAIN}",
@@ -265,20 +282,74 @@ fn force_end(
         programs: Vec::new(),
     };
     let watch = watched(under, listed.unwrap_or(&empty), &shown.programs);
-    if let Err(why) = block_on(core_client::end_own_core(core.pid)) {
-        procs::keep_for_later(&watch);
-        inform(app, &format!("{why}\n트레이 아이콘은 남겨 둡니다. {AGAIN}"));
-        return false;
-    }
-    let left = block_on(procs::still_running_after(&procs::with_kept(watch)));
     // A core ended by force before it said whether it read the output to its end did not
     // say; one that said it read it ended while it let go of its connections.
     let gaps = Gaps {
         output,
         ..gaps(under, listed, shown)
     };
-    report(app, &left, &gaps);
+    if let Err(why) = block_on(core_client::end_own_core(core.pid)) {
+        keep_for_later(&watch, gaps);
+        inform(app, &format!("{why}\n트레이 아이콘은 남겨 둡니다. {AGAIN}"));
+        return false;
+    }
+    report_end(app, watch, &gaps);
     true
+}
+
+/// What requests to quit that went back without ending the core could not check: the
+/// programs to look at, and the lists they could not read and what they learned of the
+/// output. The next request in this window process checks the programs and says the rest,
+/// also when the core has gone by then (round 14 of the PR #64 review, finding 174; round 15,
+/// findings 182 and 183).
+#[derive(Debug, Default)]
+struct Kept {
+    programs: Vec<ProgramInfo>,
+    gaps: Gaps,
+}
+
+static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+
+fn kept() -> MutexGuard<'static, Option<Kept>> {
+    KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Keeps `programs`, each once, and `gaps` for the next request to quit.
+fn keep_for_later(programs: &[ProgramInfo], gaps: Gaps) {
+    let mut kept = kept();
+    let kept = kept.get_or_insert_with(Kept::default);
+    for program in programs {
+        if !kept.programs.contains(program) {
+            kept.programs.push(program.clone());
+        }
+    }
+    kept.gaps = kept.gaps.or(gaps);
+}
+
+/// What was kept, given once.
+fn take_kept() -> Kept {
+    kept().take().unwrap_or_default()
+}
+
+/// The lead of the list of what still runs once this request ended the core.
+const ENDED: &str = "종료한 뒤에도 다음 프로그램이 돌고 있습니다.";
+/// The lead when no core was ended now, and only what an earlier request kept is checked.
+const EARLIER: &str =
+    "앞서 「완전히 종료」에서 읽어 둔 프로그램 가운데 다음 프로그램이 아직 돌고 있습니다.";
+
+/// Once the core ended: looks at `watch` and what earlier requests kept, and tells what still
+/// runs, which lists this request could not read (`now`) and which the earlier ones could not.
+fn report_end(app: &AppHandle, mut watch: Vec<ProgramInfo>, now: &Gaps) {
+    let kept = take_kept();
+    for program in kept.programs {
+        if !watch.contains(&program) {
+            watch.push(program);
+        }
+    }
+    let left = block_on(procs::still_running_after(&watch));
+    if let Some(text) = after_text(&left, now, &kept.gaps, ENDED) {
+        inform(app, &text);
+    }
 }
 
 /// What the person was shown when asked.
@@ -308,7 +379,7 @@ fn watched(
 
 /// Which lists of what ran could not be read. Each one means that what still runs may be more
 /// than the programs checked, and the final message names it, with when it was read.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Gaps {
     /// When the person was asked.
     asked: bool,
@@ -342,6 +413,23 @@ impl From<Option<bool>> for Output {
     }
 }
 
+impl Gaps {
+    /// What either could not read; of the output, the worse.
+    fn or(self, other: Self) -> Self {
+        let output = match (self.output, other.output) {
+            (Output::NotRead, _) | (_, Output::NotRead) => Output::NotRead,
+            (Output::NotSaid, _) | (_, Output::NotSaid) => Output::NotSaid,
+            _ => Output::Read,
+        };
+        Self {
+            asked: self.asked || other.asked,
+            under: self.under || other.under,
+            listed: self.listed || other.listed,
+            output,
+        }
+    }
+}
+
 fn gaps(under: &Option<Vec<ProgramInfo>>, listed: Option<&Programs>, shown: &Shown) -> Gaps {
     Gaps {
         asked: shown.unknown,
@@ -351,20 +439,13 @@ fn gaps(under: &Option<Vec<ProgramInfo>>, listed: Option<&Programs>, shown: &Sho
     }
 }
 
-/// Tells what still runs after the core ended, and which lists could not be read.
-fn report(app: &AppHandle, left: &Left, gaps: &Gaps) {
-    if let Some(text) = left_text(left, gaps) {
-        inform(app, &text);
-    }
-}
-
-fn left_text(left: &Left, gaps: &Gaps) -> Option<String> {
+/// What still runs, under `lead`, and which lists this request could not read (`now`); then
+/// what earlier requests that went back could not (`earlier`, round 15 of the PR #64 review,
+/// finding 183). None if there is nothing to say.
+fn after_text(left: &Left, now: &Gaps, earlier: &Gaps, lead: &str) -> Option<String> {
     let mut lines = Vec::new();
     if !left.running.is_empty() {
-        lines.push(format!(
-            "종료한 뒤에도 다음 프로그램이 돌고 있습니다.\n{}",
-            names(&left.running)
-        ));
+        lines.push(format!("{lead}\n{}", names(&left.running)));
     }
     if !left.unknown.is_empty() {
         lines.push(format!(
@@ -372,6 +453,27 @@ fn left_text(left: &Left, gaps: &Gaps) -> Option<String> {
             names(&left.unknown)
         ));
     }
+    lines.extend(gap_lines(now));
+    let before = gap_lines(earlier);
+    if !before.is_empty() {
+        lines.push(format!(
+            "앞서 「완전히 종료」를 눌렀다가 되돌아갔을 때 확인하지 못한 것도 있습니다.\n{}",
+            before.join("\n")
+        ));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// `after_text` for this request only, once it ended the core.
+#[cfg(test)]
+fn left_text(left: &Left, gaps: &Gaps) -> Option<String> {
+    after_text(left, gaps, &Gaps::default(), ENDED)
+}
+
+/// A sentence for each list in `gaps` that could not be read, and for what was learned of the
+/// output.
+fn gap_lines(gaps: &Gaps) -> Vec<String> {
+    let mut lines = Vec::new();
     let mut not_read = Vec::new();
     if gaps.asked {
         not_read.push("종료를 물을 때 터미널에서 실행 중인 것을 알아내지 못했습니다.");
@@ -403,17 +505,23 @@ fn left_text(left: &Left, gaps: &Gaps) -> Option<String> {
                 .into(),
         ),
     }
-    (!lines.is_empty()).then(|| lines.join("\n"))
+    lines
 }
 
-/// The app ends, if the person `agreed`, with no core to end: what an earlier request kept
-/// (`procs::keep_for_later`) is checked first (round 14 of the PR #64 review, finding 174).
+/// The app ends, if the person `agreed`, with no core to end now: what earlier requests kept
+/// (`keep_for_later`) is checked and said first, also when no program was kept (round 14 of
+/// the PR #64 review, finding 174; round 15, finding 183). If the person does not agree, it is
+/// kept for the next request.
 fn closing(app: &AppHandle, agreed: bool) -> bool {
     if agreed {
-        let kept = procs::with_kept(Vec::new());
-        if !kept.is_empty() {
-            let left = block_on(procs::still_running_after(&kept));
-            report(app, &left, &Gaps::default());
+        let kept = take_kept();
+        let left = if kept.programs.is_empty() {
+            Left::default()
+        } else {
+            block_on(procs::still_running_after(&kept.programs))
+        };
+        if let Some(text) = after_text(&left, &Gaps::default(), &kept.gaps, EARLIER) {
+            inform(app, &text);
         }
     }
     agreed
@@ -539,257 +647,4 @@ fn inform(app: &AppHandle, text: &str) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn program(name: &str) -> ProgramInfo {
-        ProgramInfo {
-            pid: 1,
-            name: name.into(),
-            start_time: 0,
-        }
-    }
-
-    #[test]
-    fn every_question_says_that_everything_in_the_terminal_ends() {
-        let idle = Programs {
-            known: true,
-            programs: vec![],
-        };
-        let running = Programs {
-            known: true,
-            programs: vec![program("claude"), program("claude")],
-        };
-        let unknown = Programs {
-            known: false,
-            programs: vec![],
-        };
-        for programs in [Some(&idle), Some(&running), Some(&unknown), None] {
-            let text = question(programs);
-            assert!(text.contains(EVERYTHING_ENDS), "{text}");
-        }
-        assert!(question(Some(&idle)).contains("셸 말고는 보이지 않습니다"));
-        let text = question(Some(&running));
-        assert!(text.contains("실행 중인 프로그램: 「claude」\n"), "{text}");
-        assert!(question(Some(&unknown)).contains("알아내지 못했습니다"));
-        assert!(question(None).contains("알아내지 못했습니다"));
-    }
-
-    #[test]
-    fn what_still_runs_is_named_and_each_unread_list_is_said() {
-        let none = Gaps::default();
-        assert_eq!(left_text(&Left::default(), &none), None);
-        let left = Left {
-            running: vec![program("timo-core.exe"), program("ping")],
-            unknown: Vec::new(),
-        };
-        let text = left_text(&left, &none).unwrap();
-        assert!(text.contains("「timo-core.exe」, 「ping」"), "{text}");
-        assert!(!text.contains("확인하지 못했습니다"), "{text}");
-
-        let when = [
-            (
-                Gaps {
-                    asked: true,
-                    ..Gaps::default()
-                },
-                "종료를 물을 때",
-            ),
-            (
-                Gaps {
-                    under: true,
-                    ..Gaps::default()
-                },
-                "코어에 끝내라고 하기 전에",
-            ),
-            (
-                Gaps {
-                    listed: true,
-                    ..Gaps::default()
-                },
-                "코어가 끝나기 시작할 때",
-            ),
-        ];
-        for (gaps, said) in when {
-            let text = left_text(&Left::default(), &gaps).unwrap();
-            assert!(text.contains(said), "{text}");
-            assert!(
-                text.ends_with("모두 끝났는지는 확인하지 못했습니다."),
-                "{text}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_program_not_described_is_named_as_not_checked() {
-        let left = Left {
-            running: Vec::new(),
-            unknown: vec![program("node")],
-        };
-        let text = left_text(&left, &Gaps::default()).unwrap();
-        assert!(
-            text.contains("끝났는지 확인하지 못했습니다.\n「node」"),
-            "{text}"
-        );
-        assert!(!text.contains("돌고 있습니다"), "{text}");
-    }
-
-    #[test]
-    fn what_was_shown_is_kept_and_an_unknown_list_is_marked() {
-        let running = Programs {
-            known: true,
-            programs: vec![program("ping")],
-        };
-        let kept = shown(Some(&running));
-        assert_eq!(kept.programs, vec![program("ping")]);
-        assert!(!kept.unknown);
-        let unknown = Programs {
-            known: false,
-            programs: vec![program("ping")],
-        };
-        assert!(shown(Some(&unknown)).unknown);
-        assert!(shown(Some(&unknown)).programs.is_empty());
-        assert!(shown(None).unknown);
-    }
-
-    #[test]
-    fn what_was_shown_or_listed_is_checked_and_an_unknown_list_is_said() {
-        let p = |pid: u32| ProgramInfo {
-            pid,
-            name: format!("p{pid}"),
-            start_time: 1,
-        };
-        let listed = Programs {
-            known: true,
-            programs: vec![p(2), p(3)],
-        };
-        let watch = watched(&Some(vec![p(1), p(2)]), &listed, &[p(4), p(1)]);
-        let pids: Vec<u32> = watch.iter().map(|w| w.pid).collect();
-        assert_eq!(pids, vec![1, 2, 3, 4]);
-
-        let shown = Shown::default();
-        assert_eq!(gaps(&Some(vec![]), Some(&listed), &shown), Gaps::default());
-        // The core was not asked, or did not say: its list was not read either.
-        assert!(gaps(&Some(vec![]), None, &shown).listed);
-        assert!(gaps(&None, Some(&listed), &shown).under);
-        let unknown = Programs {
-            known: false,
-            programs: vec![],
-        };
-        assert!(gaps(&Some(vec![]), Some(&unknown), &shown).listed);
-        // A question that could not say what ran is kept, even when every later list was
-        // read.
-        let asked = Shown {
-            programs: vec![p(5)],
-            unknown: true,
-        };
-        assert!(gaps(&Some(vec![]), Some(&listed), &asked).asked);
-    }
-
-    /// The window was closed before the core was asked to end: the last message is where
-    /// the person learns that the terminal's last output was not read (round 11, finding 138).
-    #[test]
-    fn an_output_not_read_to_its_end_is_said_after_the_quit() {
-        assert_eq!(Output::from(Some(true)), Output::Read);
-        assert_eq!(Output::from(Some(false)), Output::NotRead);
-        assert_eq!(Output::from(None), Output::NotSaid);
-        let read = Gaps::default();
-        assert_eq!(left_text(&Left::default(), &read), None);
-        for (output, says) in [
-            (Output::NotRead, "끝까지 읽지 못했습니다"),
-            (Output::NotSaid, "끝까지 읽었는지 알리지 않았습니다"),
-        ] {
-            let gaps = Gaps {
-                output,
-                ..Gaps::default()
-            };
-            let text = left_text(&Left::default(), &gaps).unwrap();
-            assert!(text.contains(says), "{text}");
-            assert!(text.contains("빠졌을 수 있습니다"), "{text}");
-            assert!(!text.contains("모두 끝났는지"), "{text}");
-        }
-    }
-
-    /// With no core of this build, the question says there is no terminal only when no core
-    /// of an earlier build runs either (round 11, finding 139).
-    #[test]
-    fn no_terminal_is_said_only_when_no_earlier_core_runs() {
-        let (none, ok) = no_core_question(&Earlier::NotRunning);
-        assert!(none.contains("열려 있는 터미널이 없습니다"), "{none}");
-        assert_eq!(ok, "종료");
-        for earlier in [
-            Earlier::Running { pid: 4321 },
-            Earlier::Unknown("why".into()),
-        ] {
-            let (text, ok) = no_core_question(&earlier);
-            assert!(!text.contains("터미널이 없습니다"), "{text}");
-            assert!(text.contains("그대로 둡니다"), "{text}");
-            // Neither that it is a core nor that a terminal is open is known (round 13,
-            // finding 160).
-            assert!(!text.contains("터미널이 열려 있습니다"), "{text}");
-            assert_eq!(ok, "닫기");
-        }
-        assert!(
-            no_core_question(&Earlier::Running { pid: 4321 })
-                .0
-                .contains("4321")
-        );
-    }
-
-    /// What happened in the eight seconds follows the answers that came: the list only, the
-    /// output only, both or none (round 13 of the PR #64 review, finding 161).
-    #[test]
-    fn the_late_notice_says_which_answers_came() {
-        let none = late_text(false, Output::NotSaid, None);
-        assert!(none.contains("8초 안에 답하지 않았습니다"), "{none}");
-        assert!(!none.contains("읽지 못했다고"), "{none}");
-        for output in [Output::Read, Output::NotRead] {
-            let finished_only = late_text(false, output, None);
-            assert!(
-                !finished_only.contains("답하지 않았습니다"),
-                "{finished_only}"
-            );
-            assert!(
-                finished_only.contains("끝내기 시작했지만"),
-                "{finished_only}"
-            );
-            assert!(
-                finished_only.contains("목록은 받지 못했습니다"),
-                "{finished_only}"
-            );
-            assert_eq!(
-                finished_only.contains("읽지 못했다고 알렸습니다"),
-                output == Output::NotRead,
-                "{finished_only}"
-            );
-        }
-        let both = late_text(true, Output::NotRead, Some(Liveness::Running));
-        assert!(both.contains("8초 안에 끝나지 않았습니다"), "{both}");
-        assert!(!both.contains("목록은 받지 못했습니다"), "{both}");
-        assert!(both.contains("읽지 못했다고 알렸습니다"), "{both}");
-        let listed_only = late_text(true, Output::NotSaid, Some(Liveness::Unknown));
-        assert!(
-            listed_only.contains("운영체제가 그 프로세스를"),
-            "{listed_only}"
-        );
-        assert!(!listed_only.contains("읽지 못했다고"), "{listed_only}");
-    }
-
-    /// The question to end the core by force does not say that what ran in the terminal ends
-    /// with it (round 13, finding 165).
-    #[test]
-    fn the_force_question_says_only_the_core_is_ended() {
-        assert!(FORCE_QUESTION.contains("코어 프로세스만 끝냅니다"));
-        assert!(FORCE_QUESTION.contains("남을 수 있고"));
-        assert!(!FORCE_QUESTION.contains("함께 끝나고"));
-    }
-
-    #[test]
-    fn long_lists_are_cut_at_five_names() {
-        let programs: Vec<ProgramInfo> = (0..7).map(|i| program(&format!("p{i}"))).collect();
-        assert_eq!(
-            names(&programs),
-            "「p0」, 「p1」, 「p2」, 「p3」, 「p4」 외 2개"
-        );
-    }
-}
+mod tests;

@@ -5,7 +5,6 @@
 //! later process that reuses a pid is never taken for an earlier one. A process the OS does
 //! not describe is never taken for one that has ended.
 
-use std::sync::Mutex;
 use std::time::Duration;
 
 use timo_core::procs::{self as core_procs, Liveness};
@@ -62,14 +61,17 @@ const LOOK: Duration = Duration::from_secs(2);
 /// The pause between two looks.
 const PAUSE: Duration = Duration::from_millis(200);
 
-/// Looks at `programs` until none runs or two seconds passed, and returns those still running
-/// or not described (round 14 of the PR #64 review, finding 175):
-/// 1. The first look starts at once.
-/// 2. A pause never runs past the two seconds, and no look starts once they passed: the last
-///    look is the answer.
+/// Looks at `programs` until none runs or two seconds passed, and returns what the last look
+/// found still running or not described (round 14 of the PR #64 review, finding 175; round 15,
+/// finding 186):
+/// 1. The first look starts at once, and the next ones 0.2 seconds after the one before ends.
+/// 2. No pause runs past the two seconds. The last look is the first one that ends once they
+///    passed: if a pause reaches them, a look starts right then. Its answer is what is said.
+/// 3. No look starts after the last one.
 ///
-/// A look that started is not stopped, so the answer can come later than two seconds by the
-/// time one look over every program takes.
+/// So what is named as still running was running when the two seconds were up, or later. A
+/// look that started is not stopped: the answer can come later than two seconds by the time
+/// one look over every program takes.
 pub async fn still_running_after(programs: &[ProgramInfo]) -> Left {
     left_by(programs, Instant::now() + LOOK, still_running).await
 }
@@ -79,45 +81,14 @@ async fn left_by(
     deadline: Instant,
     look: impl Fn(&[ProgramInfo]) -> Left,
 ) -> Left {
-    let mut left = look(programs);
     loop {
+        let left = look(programs);
         let now = Instant::now();
         if left.is_empty() || now >= deadline {
             return left;
         }
         tokio::time::sleep(PAUSE.min(deadline - now)).await;
-        if Instant::now() >= deadline {
-            return left;
-        }
-        left = look(programs);
     }
-}
-
-/// Programs a request to quit could not check, because it went back: the person did not end
-/// the core by force, the core was not this window's, or it could not be ended. The next
-/// request in this window process checks them too, also when the core has gone by then
-/// (round 14 of the PR #64 review, finding 174).
-static KEPT: Mutex<Vec<ProgramInfo>> = Mutex::new(Vec::new());
-
-/// Keeps `programs` for the next request to quit, each once.
-pub fn keep_for_later(programs: &[ProgramInfo]) {
-    let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    for program in programs {
-        if !kept.contains(program) {
-            kept.push(program.clone());
-        }
-    }
-}
-
-/// `programs` and those kept for this request, each once. What was kept is given once.
-pub fn with_kept(mut programs: Vec<ProgramInfo>) -> Vec<ProgramInfo> {
-    let kept = std::mem::take(&mut *KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-    for program in kept {
-        if !programs.contains(&program) {
-            programs.push(program);
-        }
-    }
-    programs
 }
 
 #[cfg(test)]
@@ -145,59 +116,73 @@ mod tests {
         assert!(left_of(&[program(3)], |_| Liveness::Ended).is_empty());
     }
 
-    /// How many looks started before the deadline, and how many after it.
-    type Counts = std::sync::Arc<Mutex<(u32, u32)>>;
+    /// When each look started, and whether it found the program running.
+    type Looks = std::sync::Arc<std::sync::Mutex<Vec<Instant>>>;
 
-    /// A look that takes `each` and finds a program running every time, and its counts.
-    fn counted(deadline: Instant, each: Duration) -> (impl Fn(&[ProgramInfo]) -> Left, Counts) {
-        let counts = Counts::default();
-        let seen = std::sync::Arc::clone(&counts);
+    /// A look that takes `each` and finds the program running until `ends`, and when each look
+    /// started.
+    fn timed(ends: Instant, each: Duration) -> (impl Fn(&[ProgramInfo]) -> Left, Looks) {
+        let looks = Looks::default();
+        let seen = std::sync::Arc::clone(&looks);
         let look = move |programs: &[ProgramInfo]| {
-            let mut counts = seen.lock().unwrap();
-            if Instant::now() < deadline {
-                counts.0 += 1;
-            } else {
-                counts.1 += 1;
-            }
+            let started = Instant::now();
+            seen.lock().unwrap().push(started);
             std::thread::sleep(each);
-            left_of(programs, |_| Liveness::Running)
+            left_of(programs, |_| {
+                if started < ends {
+                    Liveness::Running
+                } else {
+                    Liveness::Ended
+                }
+            })
         };
-        (look, counts)
+        (look, looks)
     }
 
-    /// No look starts once the time passed, and no pause runs past it: looks of no time at all
-    /// end within a pause of the deadline, and a look that takes longer than the time is the
-    /// only one (round 14 of the PR #64 review, finding 175).
+    /// The last look is the first one that ends once the time passed, and its answer is said;
+    /// no look starts after it, and no pause runs past the time (round 14 of the PR #64
+    /// review, finding 175; round 15, finding 186).
     #[tokio::test]
-    async fn no_look_starts_after_the_time_and_no_pause_runs_past_it() {
+    async fn the_last_look_is_at_the_time_and_none_starts_after_it() {
         let programs = [program(1)];
+        let never = Instant::now() + Duration::from_secs(60);
+
+        // Looks of no time: the last one starts when the time is up, not a pause later.
         let start = Instant::now();
         let deadline = start + Duration::from_millis(500);
-        let (look, counts) = counted(deadline, Duration::ZERO);
+        let (look, looks) = timed(never, Duration::ZERO);
         let left = left_by(&programs, deadline, look).await;
         assert_eq!(left.running, vec![program(1)]);
-        let (before, after) = *counts.lock().unwrap();
-        assert_eq!(after, 0, "a look started after the time");
-        assert!((2..=4).contains(&before), "{before} looks");
+        let looks = looks.lock().unwrap().clone();
+        let at = looks.iter().filter(|started| **started >= deadline).count();
+        assert_eq!(at, 1, "one look at the time, the last: {looks:?}");
+        assert!(*looks.last().unwrap() >= deadline);
         assert!(
             start.elapsed() < Duration::from_millis(500) + PAUSE / 2,
             "{:?}",
             start.elapsed()
         );
 
-        let deadline = Instant::now() + Duration::from_millis(100);
-        let (look, counts) = counted(deadline, Duration::from_millis(300));
-        left_by(&programs, deadline, look).await;
-        assert_eq!(*counts.lock().unwrap(), (1, 0), "only the first look");
-    }
+        // A program that ends during the last pause is not named: the look at the time saw it
+        // ended.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let (look, _) = timed(deadline - Duration::from_millis(50), Duration::ZERO);
+        assert!(left_by(&programs, deadline, look).await.is_empty());
 
-    /// Programs kept by a request that went back are given to the next request once, besides
-    /// its own, each once (round 14 of the PR #64 review, finding 174).
-    #[test]
-    fn programs_kept_by_a_request_that_went_back_are_checked_by_the_next() {
-        keep_for_later(&[program(7), program(8), program(7)]);
-        let next = with_kept(vec![program(8), program(9)]);
-        assert_eq!(next, vec![program(8), program(9), program(7)]);
-        assert!(with_kept(Vec::new()).is_empty(), "given once");
+        // A look that ends past the time is the only one.
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let (look, looks) = timed(never, Duration::from_millis(300));
+        left_by(&programs, deadline, look).await;
+        assert_eq!(looks.lock().unwrap().len(), 1, "only the first look");
+
+        // Called once the time passed: one look, which is the answer.
+        let deadline = Instant::now();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let (look, looks) = timed(never, Duration::ZERO);
+        assert_eq!(
+            left_by(&programs, deadline, look).await.running,
+            vec![program(1)]
+        );
+        assert_eq!(looks.lock().unwrap().len(), 1);
     }
 }

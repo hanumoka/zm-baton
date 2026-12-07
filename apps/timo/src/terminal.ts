@@ -12,7 +12,7 @@ import {
   inputAction,
   textBytes,
 } from './input';
-import { type CoreEvent, disconnectedText, readMessage } from './messages';
+import { CANCEL, type CoreEvent, coreNotice, disconnectedText, readMessage } from './messages';
 import { endRecord, resizeAt, startRecord } from './replay';
 
 interface Hooks {
@@ -23,11 +23,6 @@ interface Hooks {
 /** Same as the core's scrollback (core/src/terminal.rs SCROLLBACK_LINES). */
 const SCROLLBACK_LINES = 2000;
 
-/**
- * CAN, before a notice of the window's own: ends any sequence the shell left unfinished (a
- * title, say), so the notice is shown and not taken into it.
- */
-const CANCEL = '\x18';
 
 /**
  * The terminal in the window. xterm.js draws; the core holds the shell.
@@ -226,15 +221,13 @@ export class TerminalView {
       case 'refused':
         // Said in the terminal, and kept for the warning if the connection then closes.
         this.refused = event.message;
-        this.term.write(`${CANCEL}
-[티모 코어: ${event.message}]
-`);
+        this.term.write(coreNotice(event.message));
         break;
       case 'core_error':
         if (this.shell === 'starting') {
           this.restartFailed(event.message);
         } else {
-          this.term.write(`${CANCEL}\r\n[티모 코어: ${event.message}]\r\n`);
+          this.term.write(coreNotice(event.message));
         }
         break;
     }

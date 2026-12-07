@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { disconnectedText, readMessage } from './messages';
+import { CANCEL, coreNotice, disconnectedText, readMessage } from './messages';
 
 const encoder = new TextEncoder();
 
@@ -23,7 +23,12 @@ describe('disconnectedText', () => {
   it('keeps why the core did not attach the window, before the closed connection', () => {
     const why = '이 터미널을 끝내는 중이라 다시 붙지 않았습니다.';
     const text = disconnectedText(why);
-    expect(text.startsWith(why)).toBe(true);
-    expect(text).toContain('연결이 끊겼습니다');
+    expect(text).toBe(`${why}\n\n그 뒤 티모 코어와 연결이 끊겼습니다. 코어가 끝났을 수 있습니다.`);
+  });
+});
+
+describe('coreNotice', () => {
+  it('starts and ends a line of its own, wherever the cursor was', () => {
+    expect(coreNotice('끝내는 중')).toBe(`${CANCEL}\r\n[티모 코어: 끝내는 중]\r\n`);
   });
 });

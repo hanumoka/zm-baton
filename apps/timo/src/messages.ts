@@ -24,9 +24,21 @@ export type Message = { kind: 'output'; bytes: Uint8Array } | { kind: 'event'; e
  */
 export function disconnectedText(refused: string | null): string {
   const closed = '티모 코어와 연결이 끊겼습니다. 코어가 끝났을 수 있습니다.';
-  return refused === null ? closed : `${refused}
+  return refused === null ? closed : `${refused}\n\n그 뒤 ${closed}`;
+}
 
-그 뒤 ${closed}`;
+/**
+ * CAN, before a notice of the window's own: ends any sequence the shell left unfinished (a
+ * title, say), so the notice is shown and not taken into it.
+ */
+export const CANCEL = '\x18';
+
+/**
+ * A message of the core, written in the terminal on a line of its own: a refusal too, which
+ * began where the cursor was (round 15 of the PR #64 review, finding 184).
+ */
+export function coreNotice(message: string): string {
+  return `${CANCEL}\r\n[티모 코어: ${message}]\r\n`;
 }
 
 const OUTPUT = 0;
