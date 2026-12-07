@@ -99,6 +99,9 @@ pub struct Terminal {
     /// How long `running_programs` waits before it lists: a slow list, in tests.
     #[cfg(test)]
     list_pause: std::time::Duration,
+    /// How many lists `running_programs` began, in tests.
+    #[cfg(test)]
+    lists_made: std::sync::atomic::AtomicUsize,
 }
 
 struct Inner {
@@ -387,6 +390,8 @@ impl Terminal {
             job,
             #[cfg(test)]
             list_pause: std::time::Duration::ZERO,
+            #[cfg(test)]
+            lists_made: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -499,7 +504,11 @@ impl Terminal {
                 .map(|session| Arc::clone(&session.process))
         };
         #[cfg(test)]
-        std::thread::sleep(self.list_pause);
+        {
+            self.lists_made
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(self.list_pause);
+        }
         programs(list_in(&self.job, process.as_deref()).as_deref())
     }
 

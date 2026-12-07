@@ -14,7 +14,8 @@ export type CoreEvent =
   | { type: 'disconnected' }
   | { type: 'core_error'; message: string }
   | { type: 'refused'; message: string }
-  | { type: 'let_go'; message: string };
+  | { type: 'let_go'; message: string }
+  | { type: 'ended'; message: string };
 
 export type Message = { kind: 'output'; bytes: Uint8Array } | { kind: 'event'; event: CoreEvent };
 
@@ -45,11 +46,20 @@ export const CANCEL = '\x18';
 export const PLAIN = '\x1b[0m';
 
 /**
+ * Before a notice, after SGR 0: the ASCII character set in G0 and G0 in use (`ESC ( B`, SI),
+ * and line wrapping on (DECAWM). A program that left the line-drawing set turned the letters
+ * of a notice into other signs, and one that left wrapping off cut the notice at the edge
+ * (round 17 of the PR #64 review, finding 203). Like the attributes, these stay as set here
+ * after the notice.
+ */
+export const READABLE = '\x1b(B\x0f\x1b[?7h';
+
+/**
  * A notice of Timo's own, written in the terminal on a line of its own wherever the cursor
  * was (round 15 of the PR #64 review, finding 184), and readable whatever the program left.
  */
 export function notice(text: string): string {
-  return `${CANCEL}\r\n${PLAIN}[${text}]\r\n`;
+  return `${CANCEL}\r\n${PLAIN}${READABLE}[${text}]\r\n`;
 }
 
 /** A message of the core, a refusal too, as a notice. */

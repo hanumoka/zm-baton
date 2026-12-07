@@ -170,12 +170,17 @@ fn an_output_not_read_to_its_end_is_said_after_the_quit() {
     }
 }
 
-/// With no core of this build, the question says there is no terminal only when no core
-/// of an earlier build runs either (round 11, finding 139).
+/// With no channel of this build, the question says only that: a core that ends closes its
+/// channel before its process ends (round 11, finding 139; round 17, finding 198).
 #[test]
-fn no_terminal_is_said_only_when_no_earlier_core_runs() {
+fn without_a_channel_the_question_says_only_that_it_is_not_open() {
     let (none, ok) = no_core_question(&Earlier::NotRunning);
-    assert!(none.contains("열려 있는 터미널이 없습니다"), "{none}");
+    assert!(none.contains("통로가 열려 있지 않아"), "{none}");
+    assert!(none.contains("끝나는 중"), "{none}");
+    assert!(!none.contains("터미널이 없습니다"), "{none}");
+    assert!(!none.contains("돌고 있지 않아"), "{none}");
+    assert!(!none.contains("  "), "{none}");
+    assert!(!NO_CHANNEL_OWN.contains("열지 않았습니다"));
     assert_eq!(ok, "종료");
     for earlier in [
         Earlier::Running { pid: 4321 },
@@ -184,6 +189,7 @@ fn no_terminal_is_said_only_when_no_earlier_core_runs() {
         let (text, ok) = no_core_question(&earlier);
         assert!(!text.contains("터미널이 없습니다"), "{text}");
         assert!(text.contains("그대로 둡니다"), "{text}");
+        assert!(!text.contains("돌고 있지 않습니다"), "{text}");
         // Neither that it is a core nor that a terminal is open is known (round 13,
         // finding 160).
         assert!(!text.contains("터미널이 열려 있습니다"), "{text}");
@@ -256,8 +262,13 @@ fn long_lists_are_cut_at_five_names() {
 /// Requests that went back keep their programs, each once, and what they could not read;
 /// the next request takes both once (round 14 of the PR #64 review, finding 174; round 15,
 /// findings 182 and 183). Of the output, the worse is kept.
+/// What is kept is the window process's own: tests that use it take turns.
+static KEPT_IN_TESTS: Mutex<()> = Mutex::new(());
+
 #[test]
 fn what_requests_that_went_back_could_not_check_is_kept_for_the_next() {
+    let _turn = KEPT_IN_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+    said();
     let p = |pid: u32| ProgramInfo {
         pid,
         name: format!("p{pid}"),
@@ -350,4 +361,21 @@ fn a_flow_that_stops_on_the_way_goes_back() {
     assert!(guarded(|| true));
     assert!(!guarded(|| false));
     assert!(!guarded(|| panic!("a dialog could not be shown")));
+}
+
+/// What was kept is let go of only once the person saw it: a dialog that was not shown, or
+/// closed without 「확인」, leaves it for the next request, and the app does not end (round 17
+/// of the PR #64 review, finding 201).
+#[test]
+fn what_the_person_may_not_have_seen_is_kept() {
+    let _turn = KEPT_IN_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+    said();
+    keep_for_later(&[program("ping")], Gaps::default());
+    assert!(!told(Some("text".into()), |_| false));
+    assert_eq!(peek_kept().programs, vec![program("ping")], "kept");
+    assert!(told(Some("text".into()), |_| true));
+    assert!(peek_kept().programs.is_empty(), "let go of once seen");
+    keep_for_later(&[program("ping")], Gaps::default());
+    assert!(told(None, |_| unreachable!("nothing to show")));
+    assert!(peek_kept().programs.is_empty());
 }

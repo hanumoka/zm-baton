@@ -1,6 +1,9 @@
 //! One client connection: the handshake, then input, attach, resize, queries and shutdown.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::stream::FuturesOrdered;
@@ -10,6 +13,7 @@ use timo_ipc::{
 };
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::watch;
 use tokio_util::codec::Framed;
 
 use crate::restore::Step;
@@ -24,6 +28,52 @@ const CHUNK: usize = 64 * 1024;
 const ANSWER_WAIT: Duration = Duration::from_secs(1);
 
 type Conn = Framed<BoxConn, FrameCodec>;
+
+/// How many connections are attached to the terminal. The core's end waits until it is
+/// zero: each attached connection gets the rest of the output and `Ended`, and lets go once
+/// the client closed it, so the last output is known to have reached every window attached
+/// (round 17 of the PR #64 review, finding 197).
+pub(crate) type Attached = Arc<watch::Sender<usize>>;
+
+pub(crate) fn attached() -> Attached {
+    Arc::new(watch::Sender::new(0))
+}
+
+/// The answer to a `QueryPrograms`, in its turn.
+type List = Pin<Box<dyn Future<Output = Programs> + Send>>;
+
+fn unknown() -> Programs {
+    Programs {
+        known: false,
+        programs: Vec::new(),
+    }
+}
+
+/// Whether a connection's list is being made, cleared when it is made, also if making it
+/// panicked.
+struct Listing(Arc<AtomicBool>);
+
+impl Drop for Listing {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Held by a connection while it is attached.
+struct Subscribed(Attached);
+
+impl Subscribed {
+    fn new(attached: &Attached) -> Self {
+        attached.send_modify(|count| *count += 1);
+        Self(Arc::clone(attached))
+    }
+}
+
+impl Drop for Subscribed {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
 
 async fn send(conn: &mut Conn, control: Control) -> std::io::Result<()> {
     conn.send(Frame::Control(control)).await
@@ -44,17 +94,18 @@ async fn next_event(events: &mut Option<UnboundedReceiver<Event>>) -> Option<Eve
     }
 }
 
-pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
+pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>, attached: Attached) {
     let mut conn = Framed::new(conn, FrameCodec::new());
     if handshake(&mut conn).await.is_err() {
         return;
     }
     let mut events: Option<UnboundedReceiver<Event>> = None;
-    let mut lists: FuturesOrdered<tokio::task::JoinHandle<Programs>> = FuturesOrdered::new();
+    let mut subscribed: Option<Subscribed> = None;
+    let mut lists: FuturesOrdered<List> = FuturesOrdered::new();
+    let listing = Arc::new(AtomicBool::new(false));
     loop {
         tokio::select! {
             Some(programs) = lists.next(), if !lists.is_empty() => {
-                let programs = programs.unwrap_or(Programs { known: false, programs: Vec::new() });
                 if send(&mut conn, Control::Programs(programs)).await.is_err() {
                     return;
                 }
@@ -71,6 +122,7 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
                     }
                     Frame::Control(Control::Attach {}) => match terminal.attach() {
                         Some(attachment) => {
+                            subscribed.get_or_insert_with(|| Subscribed::new(&attached));
                             events = Some(attachment.events);
                             send_record(&mut conn, attachment.record, attachment.problems).await
                         }
@@ -104,9 +156,22 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
                     // answered in turn below: a `Shutdown` sent behind a slow list is read, and
                     // its end taken, when it comes, and a list that cannot be sent any more
                     // does not drop it (round 16 of the PR #64 review, findings 188 and 190).
+                    // One list at a time: one asked for while the last is being made is
+                    // answered unknown, in its turn. A list that started reads the OS to its
+                    // end, so a connection that ends leaves at most one running (round 17,
+                    // finding 205).
                     Frame::Control(Control::QueryPrograms) => {
-                        let query = Arc::clone(&terminal);
-                        lists.push_back(tokio::task::spawn_blocking(move || query.running_programs()));
+                        if listing.swap(true, Ordering::SeqCst) {
+                            lists.push_back(Box::pin(async { unknown() }));
+                        } else {
+                            let query = Arc::clone(&terminal);
+                            let made = Listing(Arc::clone(&listing));
+                            let list = tokio::task::spawn_blocking(move || {
+                                let _made = made;
+                                query.running_programs()
+                            });
+                            lists.push_back(Box::pin(async move { list.await.unwrap_or_else(|_| unknown()) }));
+                        }
                         Ok(())
                     }
                     Frame::Control(Control::Shutdown) => {
@@ -134,8 +199,16 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
                     Some(Event::ShellStarted) => send(&mut conn, Control::ShellStarted).await,
                     Some(Event::Problem(message)) => send(&mut conn, Control::Error { message }).await,
                     // The terminal was ended and let go of its clients (`Terminal::close_clients`):
-                    // this one has had all of its output.
-                    None => return,
+                    // this one has had all of its output. It is told so, and let go of once the
+                    // client closed the connection, which it does only after it read the rest:
+                    // a write that returned may still be on its way (round 17 of the PR #64
+                    // review, finding 197).
+                    None => {
+                        if send(&mut conn, Control::Ended).await.is_ok() {
+                            while let Some(Ok(_)) = conn.next().await {}
+                        }
+                        return;
+                    }
                 };
                 if result.is_err() {
                     return;
@@ -213,10 +286,7 @@ async fn shutdown(conn: &mut Conn, taken: TakenEnd) {
     let ending = tokio::task::spawn_blocking(move || taken.list()).await;
     let programs = match &ending {
         Ok(ending) => ending.programs.clone(),
-        Err(_) => Programs {
-            known: false,
-            programs: Vec::new(),
-        },
+        Err(_) => unknown(),
     };
     let _ = tokio::time::timeout(ANSWER_WAIT, send(conn, Control::ShuttingDown(programs))).await;
     let output_read_to_end = match ending {

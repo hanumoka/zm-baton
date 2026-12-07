@@ -40,6 +40,9 @@ struct Attachment {
     /// 「완전히 종료」 let go of the terminal to end it (`Session::let_go_to_end`): no attach
     /// until it goes back (`Session::reopen`).
     let_go: bool,
+    /// Connections `stop` let go of whose tasks may not have ended yet: `let_go_to_end` waits
+    /// for them too (round 17 of the PR #64 review, finding 199).
+    stopping: Vec<JoinHandle<()>>,
 }
 
 struct Link {
@@ -61,8 +64,10 @@ impl Session {
     pub fn stop(&self) -> u64 {
         let mut state = self.state();
         state.generation += 1;
+        state.stopping.retain(|task| !task.inner().is_finished());
         if let Some(link) = state.link.take() {
             link.task.abort();
+            state.stopping.push(link.task);
         }
         state.generation
     }
@@ -71,14 +76,20 @@ impl Session {
     /// it is closed, and lets no attach in until `reopen`. Destroying the window only queues
     /// it, and may fail: the connection would stay attached until the window is gone, and
     /// get only part of the last output (round 16 of the PR #64 review, finding 189). A page
-    /// still open is told why it gets no more.
+    /// still open is told why it gets no more. Connections `stop` let go of are waited for too
+    /// (round 17, finding 199). An attach still on its way drops its connection itself, when it
+    /// sees the number changed or `let_go`, before any page gets it; the core then sends that
+    /// connection the rest of the output until it closes (round 17, finding 197).
     pub async fn let_go_to_end(&self) {
-        let link = {
+        let (link, stopping) = {
             let mut state = self.state();
             state.generation += 1;
             state.let_go = true;
-            state.link.take()
+            (state.link.take(), std::mem::take(&mut state.stopping))
         };
+        for task in stopping {
+            let _ = task.await;
+        }
         let Some(link) = link else {
             return;
         };
@@ -143,7 +154,17 @@ pub enum TermEvent {
     LetGo {
         message: String,
     },
+    /// The core ended the terminal and said this connection had all of its output; the
+    /// connection closes next (round 17 of the PR #64 review, finding 197). Kept for the
+    /// warning like a refusal.
+    Ended {
+        message: String,
+    },
 }
+
+/// What a window attached when the terminal ended says: the core sent it everything first.
+const ENDED: &str = "티모 코어가 「완전히 종료」 요청을 받아 끝나면서 이 창의 연결을 닫았습니다. \
+     코어가 이 창에 보낼 출력은 모두 받았습니다.";
 
 /// Why a window still open after 「완전히 종료」 let go of the terminal gets no more of it.
 const LET_GO: &str = "「완전히 종료」가 이 터미널을 끝내려고 이 창을 터미널에서 뗐습니다. \
@@ -245,6 +266,14 @@ pub async fn attach(
                 incoming = conn.next() => {
                     let sent = match incoming {
                         Some(Ok(Frame::Output(bytes))) => on_message.send(message(OUTPUT, &bytes)),
+                        // The core waits for this connection to close before it exits.
+                        Some(Ok(Frame::Control(Control::Ended))) => {
+                            let _ = on_message.send(event(&TermEvent::Ended {
+                                message: ENDED.into(),
+                            }));
+                            let _ = on_message.send(event(&TermEvent::Disconnected));
+                            return;
+                        }
                         Some(Ok(Frame::Control(control))) => match event_for(control) {
                             Some(term_event) => on_message.send(event(&term_event)),
                             None => Ok(()),
@@ -352,6 +381,48 @@ mod tests {
 
         session.reopen();
         assert!(!session.state().let_go);
+    }
+
+    /// A connection `stop` let go of, whose task had not returned yet, is closed too once
+    /// `let_go_to_end` returns (round 17 of the PR #64 review, finding 199).
+    #[tokio::test]
+    async fn a_connection_stop_let_go_of_is_closed_before_the_core_is_asked_to_end() {
+        let session = Session::default();
+        let (held, mut core_side) = tokio::io::duplex(64);
+        let (outgoing, _queue) = unbounded_channel::<Frame>();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let task = tauri::async_runtime::spawn(async move {
+            let _held = held;
+            let _ = started.send(());
+            // Busy where an abort cannot stop it, as a task in the middle of a call is.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::future::pending::<()>().await;
+        });
+        let page = Channel::<Response>::new(|_| Ok(()));
+        session.state().link = Some(Link {
+            outgoing,
+            task,
+            page,
+        });
+        running.await.unwrap();
+        session.stop();
+
+        session.let_go_to_end().await;
+        let mut byte = [0u8; 1];
+        let read = core_side.read(&mut byte).now_or_never();
+        assert!(
+            matches!(read, Some(Ok(0))),
+            "the connection was open: {read:?}"
+        );
+        assert!(session.state().stopping.is_empty());
+    }
+
+    /// `Ended` closes the window's connection, after the page was told why (round 17 of the
+    /// PR #64 review, finding 197).
+    #[test]
+    fn the_end_of_the_output_is_handled_by_the_link_and_said_plainly() {
+        assert!(!ENDED.contains("  "));
+        assert!(event_for(Control::Ended).is_none(), "handled by the link");
     }
 
     #[test]

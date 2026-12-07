@@ -43,10 +43,12 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 /// core's end (round 11 of the PR #64 review, finding 144). The core's fixed waits add up to
 /// five and a half seconds: a second each to send `ShuttingDown` and `Finished`, three in
 /// `timo_core::terminal::Ending::finish` (two for the programs and the output, one for the
-/// job) and half a second for its connections. Four steps have no fixed bound: listing what
-/// runs, a pass that checks whether the listed programs ended (round 12, finding 154), ending
-/// them one by one when the job could not be ended, and waiting for the terminal's output to
-/// end (round 12, finding 147). When they take longer, the eight seconds pass and
+/// job) and half a second for the connections not attached. Five steps have no fixed bound:
+/// listing what runs, a pass that checks whether the listed programs ended (round 12, finding
+/// 154), ending them one by one when the job could not be ended, waiting for the terminal's
+/// output to end (round 12, finding 147), and waiting for each window attached to read the
+/// rest and close its connection (round 17, finding 197). When they take longer, the eight
+/// seconds pass and
 /// 「강제로 끝내기」 is offered.
 const CORE_EXIT_WAIT: Duration = Duration::from_secs(8);
 
@@ -94,11 +96,14 @@ fn let_go(app: &AppHandle) {
 
 /// Returns whether the app should end.
 fn run(app: &AppHandle) -> bool {
+    // What earlier requests kept, read before this one keeps anything of its own (round 17 of
+    // the PR #64 review, finding 202).
+    let earlier = peek_kept();
     let mut core = match block_on(core_client::connect_running()) {
         Ok(core) => core,
         Err(ReachError::Connect(ConnectError::NotRunning)) => {
             return match core_client::started_core() {
-                Some(core) => stuck(app, "티모 창이 띄운 코어가 통로를 열지 않았습니다.", &core),
+                Some(core) => stuck(app, NO_CHANNEL_OWN, &core),
                 None => {
                     let (text, ok) = no_core_question(&block_on(core_client::earlier_core()));
                     closing(app, confirm(app, &text, ok))
@@ -130,8 +135,12 @@ fn run(app: &AppHandle) -> bool {
                 output: Output::from(output_read_to_end),
                 ..gaps(&under, Some(&listed), &shown)
             };
-            report_end(app, watched(&under, &listed, &shown.programs), &gaps);
-            return true;
+            return report_end(
+                app,
+                watched(&under, &listed, &shown.programs),
+                &gaps,
+                earlier,
+            );
         }
         Ending::NotEnded {
             listed,
@@ -160,14 +169,21 @@ fn run(app: &AppHandle) -> bool {
         return false;
     };
     let text = format!("{late}\n{FORCE_QUESTION}");
+    // Kept before it asks again, so a question that stops on the way leaves what this request
+    // learned (round 17 of the PR #64 review, finding 202).
+    keep_for_later(&watch, going_back);
     if !confirm(app, &text, "강제로 끝내기") {
-        keep_for_later(&watch, going_back);
         return false;
     }
     // What the core said before it was ended by force (round 12 of the PR #64 review, finding
     // 153).
-    force_end(app, &own, &under, Some(&listed), &shown, output)
+    force_end(app, &own, &under, Some(&listed), &shown, output, earlier)
 }
+
+/// Said when the core this window started has no channel open: it may not have opened it yet,
+/// or may have closed it as it ends (round 17 of the PR #64 review, finding 198).
+const NO_CHANNEL_OWN: &str = "티모 창이 띄운 코어의 통로가 열려 있지 않습니다. \
+     코어가 아직 통로를 열지 못했거나, 끝나는 중이라 통로를 닫았을 수 있습니다.";
 
 /// What the question to end the core by force says it does (round 13 of the PR #64 review,
 /// finding 165). The window ends the core only: what the core has not ended yet, a program
@@ -274,6 +290,7 @@ fn unreachable_core(app: &AppHandle, error: ReachError) -> bool {
 
 /// Offers to end a core this window started that cannot be asked to end.
 fn stuck(app: &AppHandle, reason: &str, core: &OwnCore) -> bool {
+    let earlier = peek_kept();
     let text = format!("{reason}\n{FORCE_QUESTION}");
     if !confirm(app, &text, "강제로 끝내기") {
         return false;
@@ -286,14 +303,15 @@ fn stuck(app: &AppHandle, reason: &str, core: &OwnCore) -> bool {
         programs: Vec::new(),
         unknown: true,
     };
-    force_end(app, core, &under, None, &shown, Output::NotSaid)
+    force_end(app, core, &under, None, &shown, Output::NotSaid, earlier)
 }
 
 /// Ends the core this window started, then names what still runs a moment later (see
 /// `watched`). The core itself has ended when `end_own_core` says so: the window saw its
 /// child process end. `listed` is what the core listed, None if it was not asked; `output`
-/// what it said of the terminal's output before. Returns whether the app should end: not if
-/// the core could not be ended.
+/// what it said of the terminal's output before; `earlier` what earlier requests kept.
+/// Returns whether the app should end: not if the core could not be ended, or the person may
+/// not have seen what still runs (`report_end`).
 fn force_end(
     app: &AppHandle,
     core: &OwnCore,
@@ -301,6 +319,7 @@ fn force_end(
     listed: Option<&Programs>,
     shown: &Shown,
     output: Output,
+    earlier: Kept,
 ) -> bool {
     let empty = Programs {
         known: true,
@@ -318,8 +337,7 @@ fn force_end(
         inform(app, &format!("{why}\n트레이 아이콘은 남겨 둡니다. {AGAIN}"));
         return false;
     }
-    report_end(app, watch, &gaps);
-    true
+    report_end(app, watch, &gaps, earlier)
 }
 
 /// What requests to quit that went back without ending the core could not check: the
@@ -372,9 +390,9 @@ const EARLIER: &str =
 /// Once the core ended: looks at `watch` and what earlier requests kept, and tells what still
 /// runs, which lists this request could not read (`now`) and which the earlier ones could not.
 /// What this request has is kept too until the person was told, so a request that stops on
-/// the way leaves it for the next (round 16 of the PR #64 review, finding 192).
-fn report_end(app: &AppHandle, mut watch: Vec<ProgramInfo>, now: &Gaps) {
-    let earlier = peek_kept();
+/// the way leaves it for the next (round 16 of the PR #64 review, finding 192). `earlier` was
+/// read before this request kept anything. Returns whether the person was told (`told`).
+fn report_end(app: &AppHandle, mut watch: Vec<ProgramInfo>, now: &Gaps, earlier: Kept) -> bool {
     keep_for_later(&watch, *now);
     for program in earlier.programs {
         if !watch.contains(&program) {
@@ -382,10 +400,22 @@ fn report_end(app: &AppHandle, mut watch: Vec<ProgramInfo>, now: &Gaps) {
         }
     }
     let left = block_on(procs::still_running_after(&watch));
-    if let Some(text) = after_text(&left, now, &earlier.gaps, ENDED) {
-        inform(app, &text);
+    told(after_text(&left, now, &earlier.gaps, ENDED), |text| {
+        inform(app, text)
+    })
+}
+
+/// Shows `text`, if there is one, and lets go of what was kept once the person was told.
+/// Returns whether they were: a dialog closed without 「확인」 and one that could not be shown
+/// both answer false (rfd 0.18.0 gives `Cancel` for each). Then what was kept stays for the
+/// next request, and the app does not end, so that request can say it (round 17 of the PR #64
+/// review, finding 201).
+fn told(text: Option<String>, show: impl FnOnce(&str) -> bool) -> bool {
+    let told = text.is_none_or(|text| show(&text));
+    if told {
+        said();
     }
-    said();
+    told
 }
 
 /// What the person was shown when asked.
@@ -546,22 +576,22 @@ fn gap_lines(gaps: &Gaps) -> Vec<String> {
 
 /// The app ends, if the person `agreed`, with no core to end now: what earlier requests kept
 /// (`keep_for_later`) is checked and said first, also when no program was kept (round 14 of
-/// the PR #64 review, finding 174; round 15, finding 183). If the person does not agree, it is
-/// kept for the next request.
+/// the PR #64 review, finding 174; round 15, finding 183). If the person does not agree, or
+/// may not have seen it (`told`), it is kept for the next request and the app does not end.
 fn closing(app: &AppHandle, agreed: bool) -> bool {
-    if agreed {
-        let kept = peek_kept();
-        let left = if kept.programs.is_empty() {
-            Left::default()
-        } else {
-            block_on(procs::still_running_after(&kept.programs))
-        };
-        if let Some(text) = after_text(&left, &Gaps::default(), &kept.gaps, EARLIER) {
-            inform(app, &text);
-        }
-        said();
+    if !agreed {
+        return false;
     }
-    agreed
+    let kept = peek_kept();
+    let left = if kept.programs.is_empty() {
+        Left::default()
+    } else {
+        block_on(procs::still_running_after(&kept.programs))
+    };
+    told(
+        after_text(&left, &Gaps::default(), &kept.gaps, EARLIER),
+        |text| inform(app, text),
+    )
 }
 
 /// Asks before quitting, always (DEC-0300). Returns what the person was shown, or None if
@@ -598,16 +628,20 @@ fn no_core_question(earlier: &Earlier) -> (String, &'static str) {
     const CLOSE: &str =
         "티모 창과 트레이 아이콘을 닫을까요? 그 통로를 연 프로세스는 그대로 둡니다.";
     match earlier {
+        // Only that the channel is not open is known: a core that ends closes it first, and
+        // its process may still run (round 17 of the PR #64 review, finding 198).
         Earlier::NotRunning => (
-            "티모 코어가 돌고 있지 않아 열려 있는 터미널이 없습니다.\n\
-             티모를 완전히 종료할까요? 창과 트레이 아이콘이 닫힙니다."
+            "티모 코어의 통로가 열려 있지 않아, 이 창이 붙을 터미널을 찾지 못했습니다. \
+             코어가 돌고 있지 않거나, 끝나는 중이라 통로를 닫았을 수 있습니다.\n\
+             티모를 완전히 종료할까요? 창과 트레이 아이콘이 닫힙니다. \
+             끝나는 중인 코어가 있으면 그대로 둡니다."
                 .into(),
             "종료",
         ),
         // Only who serves the pipe is known (round 13 of the PR #64 review, finding 160).
         Earlier::Running { pid } => (
             format!(
-                "이 판의 티모 코어는 돌고 있지 않습니다. 그런데 이전 판의 티모 코어가 쓰던 통로를 \
+                "이 판의 티모 코어 통로는 열려 있지 않습니다. 그런데 이전 판의 티모 코어가 쓰던 통로를 \
                  이 Windows 세션의 프로세스 {pid}가 열고 있습니다. 이전 판의 티모 코어일 수 있지만 \
                  확인하지 않았고, 열려 있는 터미널이 있는지도 알 수 없습니다. \
                  이 창은 그 프로세스에 끝내라고 하지 않습니다.\n{CLOSE}"
@@ -616,7 +650,7 @@ fn no_core_question(earlier: &Earlier) -> (String, &'static str) {
         ),
         Earlier::Unknown(why) => (
             format!(
-                "이 판의 티모 코어는 돌고 있지 않습니다. 이전 판의 티모 코어 통로가 있지만 \
+                "이 판의 티모 코어 통로는 열려 있지 않습니다. 이전 판의 티모 코어 통로가 있지만 \
                  누가 열었는지 확인하지 못해, 열려 있는 터미널이 있는지 알 수 없습니다. ({why})\n{CLOSE}"
             ),
             "닫기",
@@ -675,12 +709,13 @@ fn confirm(app: &AppHandle, text: &str, ok: &str) -> bool {
         .blocking_show()
 }
 
-fn inform(app: &AppHandle, text: &str) {
+/// Shows `text`; returns whether the person pressed 「확인」 (see `told`).
+fn inform(app: &AppHandle, text: &str) -> bool {
     app.dialog()
         .message(text)
         .title("티모")
         .kind(MessageDialogKind::Info)
-        .blocking_show();
+        .blocking_show()
 }
 
 #[cfg(test)]

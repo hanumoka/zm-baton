@@ -224,8 +224,10 @@ export class TerminalView {
         this.term.write(coreNotice(event.message));
         break;
       case 'let_go':
-        // The window let go of the terminal to end it; the connection closes next (round 16
-        // of the PR #64 review, finding 189).
+      // The window let go of the terminal to end it (round 16 of the PR #64 review, finding
+      // 189), or the core ended it and sent this window all of its output first (round 17,
+      // finding 197): the connection closes next.
+      case 'ended':
         this.refused = event.message;
         this.term.write(notice(`티모: ${event.message}`));
         break;

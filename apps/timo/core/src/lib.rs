@@ -23,9 +23,9 @@ use timo_ipc::{BindError, Endpoint, Listener};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
-/// How long the core, once its terminal was ended, gives the connections still open to send
-/// what they have: the last output to a window still attached, the answer to a later
-/// `Shutdown`.
+/// How long the core, once its terminal was ended and every window attached closed its
+/// connection, gives the other connections still open to send what they have: the answer to
+/// a later `Shutdown`.
 const CLIENTS_WAIT: Duration = Duration::from_millis(500);
 
 pub use terminal::{ShellCommand, Terminal};
@@ -65,19 +65,27 @@ impl fmt::Display for ServeError {
 impl std::error::Error for ServeError {}
 
 /// Listens on `endpoint`, starts the shell and serves clients until one sends `Shutdown`.
-/// Then it stops listening, lets go of the terminal's clients (`Terminal::close_clients`), and
-/// waits up to `CLIENTS_WAIT` for the connections still open to send what they have.
+/// Then it stops listening and lets go of the terminal's clients (`Terminal::close_clients`).
+/// It waits, with no time limit, until every connection attached to the terminal had the rest
+/// of the output and closed (round 17 of the PR #64 review, finding 197), then up to
+/// `CLIENTS_WAIT` for the other connections still open to send what they have.
 pub async fn serve(endpoint: &Endpoint, command: ShellCommand) -> Result<(), ServeError> {
     let mut listener = Listener::bind(endpoint).await.map_err(ServeError::Bind)?;
     let terminal =
         Arc::new(Terminal::start(START_ROWS, START_COLS, command).map_err(ServeError::Shell)?);
     let stop = Arc::new(Notify::new());
+    let attached = server::attached();
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok(conn) => {
-                    connections.spawn(server::handle(conn, Arc::clone(&terminal), Arc::clone(&stop)));
+                    connections.spawn(server::handle(
+                        conn,
+                        Arc::clone(&terminal),
+                        Arc::clone(&stop),
+                        Arc::clone(&attached),
+                    ));
                 }
                 Err(e) => {
                     eprintln!("timo-core: accept failed: {e}");
@@ -91,6 +99,7 @@ pub async fn serve(endpoint: &Endpoint, command: ShellCommand) -> Result<(), Ser
     }
     drop(listener);
     terminal.close_clients();
+    let _ = attached.subscribe().wait_for(|count| *count == 0).await;
     let _ = tokio::time::timeout(CLIENTS_WAIT, async {
         while connections.join_next().await.is_some() {}
     })

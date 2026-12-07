@@ -1,7 +1,15 @@
 import { Terminal } from '@xterm/xterm';
 import { describe, expect, it } from 'vitest';
 
-import { CANCEL, coreNotice, disconnectedText, notice, PLAIN, readMessage } from './messages';
+import {
+  CANCEL,
+  coreNotice,
+  disconnectedText,
+  notice,
+  PLAIN,
+  READABLE,
+  readMessage,
+} from './messages';
 
 const encoder = new TextEncoder();
 
@@ -34,7 +42,9 @@ function write(term: Terminal, data: string): Promise<void> {
 
 describe('notice', () => {
   it('starts and ends a line of its own, wherever the cursor was', () => {
-    expect(coreNotice('끝내는 중')).toBe(`${CANCEL}\r\n${PLAIN}[티모 코어: 끝내는 중]\r\n`);
+    expect(coreNotice('끝내는 중')).toBe(
+      `${CANCEL}\r\n${PLAIN}${READABLE}[티모 코어: 끝내는 중]\r\n`,
+    );
   });
 
   it('is readable whatever attributes the program left (round 16, finding 194)', async () => {
@@ -51,5 +61,15 @@ describe('notice', () => {
       expect(cell.isFgDefault() && cell.isBgDefault()).toBe(true);
     }
     expect([buffer.cursorX, buffer.cursorY]).toEqual([0, 2]);
+  });
+
+  it('is readable in the line-drawing set and with wrapping off (round 17, finding 203)', async () => {
+    const term = new Terminal({ cols: 8, rows: 6, allowProposedApi: true });
+    // The line-drawing set in G0, then G1 in use, and wrapping off.
+    await write(term, '\x1b(0\x0e\x1b[?7lqqq');
+    await write(term, notice('Enter ok'));
+    const buffer = term.buffer.active;
+    const lines = [1, 2].map((y) => buffer.getLine(y)!.translateToString(true));
+    expect(lines.join('')).toBe('[Enter ok]');
   });
 });

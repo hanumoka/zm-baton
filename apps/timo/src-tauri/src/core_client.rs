@@ -574,23 +574,47 @@ impl Core {
     /// the window has closed the one that was, so this is where it learns whether the
     /// terminal's last output was read (round 11 of the PR #64 review, finding 138).
     async fn ask_to_end(&mut self, listed: &mut Option<Programs>, read: &mut Option<bool>) {
-        // Before it is sent: once part of it may have gone, the core may take it.
-        if let Some(pid) = self.pid {
-            *asked() = Some(Asked {
+        // Before it is sent: once part of it may have gone, the core may take it. A send that
+        // failed did not hand the whole request over, and a core can take only a whole one:
+        // that core is not remembered as asked, so the window may attach to it again (round
+        // 17 of the PR #64 review, finding 200).
+        let before = self.pid.map(|pid| {
+            asked().replace(Asked {
                 pid,
                 start_time: start_time(pid),
-            });
-        }
+            })
+        });
+        let forget = || {
+            if let Some(before) = before {
+                *asked() = before;
+            }
+        };
         if self.send(Control::Shutdown).await.is_err() {
+            forget();
             return;
         }
-        while let Some(Ok(frame)) = self.conn.next().await {
-            match frame {
-                Frame::Control(Control::ShuttingDown(programs)) => *listed = Some(programs),
-                Frame::Control(Control::Finished { output_read_to_end }) => {
+        loop {
+            match self.conn.next().await {
+                Some(Ok(Frame::Control(Control::ShuttingDown(programs)))) => {
+                    *listed = Some(programs);
+                }
+                Some(Ok(Frame::Control(Control::Finished { output_read_to_end }))) => {
                     *read = Some(output_read_to_end);
                 }
-                _ => {}
+                Some(Ok(_)) => {}
+                // The core closed the connection, so it reads nothing more from it. A core that
+                // took the request attaches no window itself (`ATTACH_WHILE_ENDING`); one that
+                // closed with no answer may not have read it, and then never will. Either way
+                // the window need not remember it, and a request that was lost does not keep
+                // the window from that core (round 17 of the PR #64 review, finding 200). A
+                // read that failed is not that: the core may still read the request.
+                None => {
+                    if listed.is_none() && read.is_none() {
+                        forget();
+                    }
+                    return;
+                }
+                Some(Err(_)) => return,
             }
         }
     }
@@ -713,14 +737,71 @@ mod tests {
         drop(done);
     }
 
+    /// A request to end that could not be sent, or whose core closed the connection with no
+    /// answer, leaves no memory of the core as asked, so the window may attach to it again.
+    /// One still on its way, or answered, does (round 17 of the PR #64 review, finding 200).
+    /// The memory is the window process's own, so this test alone sets it.
+    #[tokio::test]
+    async fn a_core_is_remembered_as_asked_only_while_it_may_still_take_the_request() {
+        let pid = std::process::id();
+        let gone = |pid| {
+            let (window_side, core_side) = tokio::io::duplex(64);
+            drop(core_side);
+            Core {
+                conn: Framed::new(Box::new(window_side), FrameCodec::new()),
+                pid: Some(pid),
+            }
+        };
+        let mut core = gone(pid);
+        let (listed, read) = core.ask_to_end_unchecked(Duration::from_millis(300)).await;
+        assert!(listed.is_none() && read.is_none());
+        assert!(!core.was_asked_to_end(), "not sent: not asked");
+
+        let (window_side, core_side) = tokio::io::duplex(64 * 1024);
+        let mut sent = Core {
+            conn: Framed::new(Box::new(window_side), FrameCodec::new()),
+            pid: Some(pid),
+        };
+        let _ = sent.ask_to_end_unchecked(Duration::from_millis(100)).await;
+        assert!(sent.was_asked_to_end(), "on its way: asked");
+        drop(core_side);
+        *asked() = None;
+
+        // The core reads the request and closes, with no answer or with one.
+        for answer in [None, Some(Control::ShuttingDown(unknown()))] {
+            let (window_side, core_side) = tokio::io::duplex(64 * 1024);
+            let answered = answer.is_some();
+            let core = tokio::spawn(async move {
+                let mut conn = Framed::new(core_side, FrameCodec::new());
+                let request = conn.next().await;
+                assert!(
+                    matches!(request, Some(Ok(Frame::Control(Control::Shutdown)))),
+                    "{request:?}"
+                );
+                if let Some(answer) = answer {
+                    conn.send(Frame::Control(answer)).await.unwrap();
+                }
+            });
+            let mut closed = Core {
+                conn: Framed::new(Box::new(window_side), FrameCodec::new()),
+                pid: Some(pid),
+            };
+            let (listed, _) = closed.ask_to_end_unchecked(Duration::from_secs(5)).await;
+            core.await.unwrap();
+            assert_eq!(listed.is_some(), answered);
+            assert_eq!(closed.was_asked_to_end(), answered, "answered: {answered}");
+            *asked() = None;
+        }
+    }
+
     /// A core of another protocol version answers the handshake: the window refuses it and
     /// sends it nothing more, so it never asks that core to shut down. Version 5 is the core
     /// that attaches a window while it ends its terminal (round 14 of the PR #64 review,
     /// finding 166); version 6 reads no request while it lists what runs (round 16, finding
-    /// 188).
+    /// 188); version 7 exits without waiting for the windows attached (round 17, finding 197).
     #[tokio::test]
     async fn a_core_of_another_version_is_refused_and_asked_nothing() {
-        for protocol in [5, 6, PROTOCOL_VERSION + 1] {
+        for protocol in [5, 6, 7, PROTOCOL_VERSION + 1] {
             refused_and_asked_nothing(protocol).await;
         }
     }

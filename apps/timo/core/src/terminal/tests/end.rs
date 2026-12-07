@@ -114,6 +114,7 @@ async fn quit_through_server(terminal: Terminal) -> Vec<timo_ipc::Control> {
         Box::new(core),
         Arc::new(terminal),
         Arc::clone(&stop),
+        crate::server::attached(),
     ));
     let mut conn = Framed::new(client, FrameCodec::new());
     let hello = Control::Hello {
@@ -374,6 +375,7 @@ async fn a_window_that_attaches_while_the_terminal_ends_is_told_why_and_gets_not
             Box::new(core),
             Arc::clone(terminal),
             Arc::clone(&stop),
+            crate::server::attached(),
         ));
         (Framed::new(client, FrameCodec::new()), server)
     };
@@ -533,6 +535,7 @@ async fn a_shutdown_behind_a_slow_list_takes_the_end_when_it_comes() {
         Box::new(core),
         Arc::clone(&terminal),
         Arc::clone(&stop),
+        crate::server::attached(),
     ));
     let mut conn = Framed::new(client, FrameCodec::new());
     let hello = Control::Hello {
@@ -590,4 +593,73 @@ fn an_end_is_listed_with_the_job_of_its_own_terminal() {
         Some(Vec::new())
     });
     assert!(ending.finish());
+}
+
+/// One list at a time for each connection: a list asked for while the last is being made is
+/// answered unknown at once, but after the one before it; once that one is made, the next is
+/// made again (round 17 of the PR #64 review, finding 205).
+#[tokio::test]
+async fn a_connection_gets_one_list_at_a_time_in_turn() {
+    use futures_util::{SinkExt, StreamExt};
+    use timo_ipc::{Control, Frame, FrameCodec, PROTOCOL_VERSION};
+    use tokio_util::codec::Framed;
+
+    let (mut terminal, _keys, _seen) = terminal();
+    terminal.list_pause = Duration::from_millis(400);
+    let terminal = Arc::new(terminal);
+    let made = || {
+        terminal
+            .lists_made
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let (client, core) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(crate::server::handle(
+        Box::new(core),
+        Arc::clone(&terminal),
+        Arc::new(tokio::sync::Notify::new()),
+        crate::server::attached(),
+    ));
+    let mut conn = Framed::new(client, FrameCodec::new());
+    let hello = Control::Hello {
+        protocol: PROTOCOL_VERSION,
+        client: "test".into(),
+    };
+    conn.send(Frame::Control(hello)).await.unwrap();
+    async fn lists(
+        conn: &mut Framed<tokio::io::DuplexStream, FrameCodec>,
+        count: usize,
+    ) -> Vec<timo_ipc::Programs> {
+        let mut got = Vec::new();
+        while got.len() < count {
+            let frame = tokio::time::timeout(Duration::from_secs(5), conn.next())
+                .await
+                .expect("an answer in time");
+            if let Some(Ok(Frame::Control(Control::Programs(programs)))) = frame {
+                got.push(programs);
+            }
+        }
+        got
+    }
+
+    let start = std::time::Instant::now();
+    for _ in 0..2 {
+        conn.send(Frame::Control(Control::QueryPrograms))
+            .await
+            .unwrap();
+    }
+    let answers = lists(&mut conn, 2).await;
+    assert!(
+        start.elapsed() >= Duration::from_millis(400),
+        "the second came before the first was made"
+    );
+    assert_eq!(made(), 1, "one list made for two requests");
+    assert!(!answers[1].known, "asked while it was made: {answers:?}");
+
+    conn.send(Frame::Control(Control::QueryPrograms))
+        .await
+        .unwrap();
+    lists(&mut conn, 1).await;
+    assert_eq!(made(), 2, "made again once the last was made");
+    drop(conn);
+    server.await.unwrap();
 }

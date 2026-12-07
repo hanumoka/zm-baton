@@ -47,14 +47,24 @@ use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 /// 7: the core reads the next request while it lists what runs, so a `Shutdown` sent behind a
 /// slow `QueryPrograms` takes the end when it comes, and the window process remembers a core
 /// it asked to end and does not attach to it again, also before that core read the request
-/// (round 15, finding 177). A version 6 window does not remember it: it could attach again to
-/// a core that had not read its request yet and lose the last output (round 16, finding 188).
-pub const PROTOCOL_VERSION: u32 = 7;
+/// (round 15, finding 177). Version 6 was two builds. The window of `f45f8bf` does not
+/// remember it: it could attach again to a core that had not read its request yet and lose
+/// the last output (round 16, finding 188). The window of `75d86bd` does, for as long as its
+/// process runs. The number does not tell them apart, so both are refused (round 17, finding
+/// 206).
+///
+/// 8: once the terminal ended, the core tells each client attached that it has had all of the
+/// output (`Ended`), and exits only once each one closed its connection, with no time limit.
+/// So a window that attached before the core read a request to end gets the last output too,
+/// also when it is a new window process that does not know of the request (round 17,
+/// finding 197). A version 7 window does not close its connection on `Ended`: the core would
+/// wait for it until that window went.
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// The message of the `Error` a core answers `Attach` with once it accepted a request to end
-/// its terminal. A window attached then would get the last output only for the half second the
-/// core gives its connections at its end, so it is told why instead and gets nothing more
-/// (round 13 of the PR #64 review, finding 156). The window says it in its own words.
+/// its terminal: the window would only see the terminal end, so it is told why instead and
+/// gets nothing more (round 13 of the PR #64 review, finding 156). The window says it in its
+/// own words.
 pub const ATTACH_WHILE_ENDING: &str =
     "the terminal is being ended: Timo does not attach to it any more";
 
@@ -137,6 +147,11 @@ pub enum Control {
     /// was read to the end before it. False also when the end could not be carried out. The
     /// core then closes the connection and exits. A client that does not know it ignores it.
     Finished { output_read_to_end: bool },
+    /// Core to a client attached to the terminal, once the terminal ended and the core let go
+    /// of its clients: every byte of the output it had for this client was sent before this.
+    /// The client closes the connection; the core exits only once each attached client did,
+    /// so it knows the last output reached them (round 17 of the PR #64 review, finding 197).
+    Ended,
     /// Core to client: a request failed, or something went wrong with the shell that the core
     /// cannot repair: the terminal's output can no longer be read, or whether the shell ended
     /// cannot be found out. A client that attaches later gets the latter right after `Live`.

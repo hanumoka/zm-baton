@@ -30,6 +30,7 @@ pub struct Left {
 }
 
 impl Left {
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.running.is_empty() && self.unknown.is_empty()
     }
@@ -47,9 +48,12 @@ const PAUSE: Duration = Duration::from_millis(200);
 /// 1. The first pass starts at once, and the next ones 0.2 seconds after the one before ends.
 ///    A program seen ended is not looked at again.
 /// 2. No pause runs past the two seconds: if a pause reaches them, a pass starts right then.
-/// 3. Once a pass ends after the two seconds, the programs it saw running or not described by
-///    a look that started before them are looked at again at once. A pass whose looks all
-///    started at the two seconds or later is the last, and its answer is what is said.
+/// 3. A program seen running, or not described, by a look that started at the two seconds or
+///    later is not looked at again: that is its answer. One seen so by a look that started
+///    before them is looked at again in the next pass, at once if that pass ended after them
+///    (round 17, finding 204: a pass looked again at every program if any one look started
+///    early).
+/// 4. Once no program is left to look at again, what was seen is said, in the order given.
 ///
 /// So each program named was seen running, or not described, by a look that started when the
 /// two seconds were up or later. A look that started is not stopped: the answer can come later
@@ -63,33 +67,43 @@ async fn left_by(
     deadline: Instant,
     liveness: impl Fn(&ProgramInfo) -> Liveness,
 ) -> Left {
-    let mut pending: Vec<ProgramInfo> = Vec::new();
+    let mut given: Vec<ProgramInfo> = Vec::new();
     for program in programs {
-        if !pending.contains(program) {
-            pending.push(program.clone());
+        if !given.contains(program) {
+            given.push(program.clone());
         }
     }
+    let mut pending = given.clone();
+    // What a look that started at the time or later saw, for each program it saw not ended.
+    let mut seen: Vec<(ProgramInfo, Liveness)> = Vec::new();
     loop {
-        let mut left = Left::default();
-        let mut early = false;
-        for program in &pending {
+        let mut again = Vec::new();
+        for program in pending {
             let started = Instant::now();
-            match liveness(program) {
-                Liveness::Ended => continue,
-                Liveness::Running => left.running.push(program.clone()),
-                Liveness::Unknown => left.unknown.push(program.clone()),
+            match liveness(&program) {
+                Liveness::Ended => {}
+                now if started >= deadline => seen.push((program, now)),
+                _ => again.push(program),
             }
-            early |= started < deadline;
+        }
+        pending = again;
+        if pending.is_empty() {
+            break;
         }
         let now = Instant::now();
-        if left.is_empty() || (now >= deadline && !early) {
-            return left;
-        }
         if now < deadline {
             tokio::time::sleep(PAUSE.min(deadline - now)).await;
         }
-        pending.retain(|program| left.running.contains(program) || left.unknown.contains(program));
     }
+    let mut left = Left::default();
+    for program in given {
+        match seen.iter().find(|(seen, _)| *seen == program) {
+            Some((_, Liveness::Running)) => left.running.push(program),
+            Some((_, Liveness::Unknown)) => left.unknown.push(program),
+            _ => {}
+        }
+    }
+    left
 }
 
 #[cfg(test)]
@@ -223,5 +237,36 @@ mod tests {
             .collect();
         assert_eq!(after, vec![1, 2], "{looks:?}");
         assert_eq!(looks.len(), 4, "{looks:?}");
+    }
+
+    /// A program first looked at once the time was up is not looked at again because another
+    /// was looked at early (round 17 of the PR #64 review, finding 204). Three programs not
+    /// described, each look 50 ms, the time 80 ms: the third is looked at once, the others
+    /// twice, and all three are named in the order given.
+    #[tokio::test]
+    async fn only_a_program_looked_at_early_is_looked_at_again() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(80);
+        let looks = Looks::default();
+        let seen = std::sync::Arc::clone(&looks);
+        let look = move |program: &ProgramInfo| {
+            seen.lock().unwrap().push((program.pid, Instant::now()));
+            std::thread::sleep(Duration::from_millis(50));
+            Liveness::Unknown
+        };
+        let programs = [program(1), program(2), program(3)];
+        let left = left_by(&programs, deadline, look).await;
+        assert_eq!(left.unknown, programs.to_vec());
+        assert!(left.running.is_empty());
+        let looks = looks.lock().unwrap().clone();
+        let order: Vec<(u32, bool)> = looks
+            .iter()
+            .map(|(pid, started)| (*pid, *started >= deadline))
+            .collect();
+        assert_eq!(
+            order,
+            vec![(1, false), (2, false), (3, true), (1, true), (2, true)],
+            "{looks:?}"
+        );
     }
 }

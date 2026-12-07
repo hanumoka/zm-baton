@@ -451,12 +451,26 @@ async fn exit_code_follows_the_last_output() {
     assert!(later.text().contains("timo-last"), "{}", later.text());
     assert_eq!(ended, Some(Some(7)));
 
-    // 4. Nothing runs: the core says so and ends.
+    // 4. Nothing runs: the core says so and ends. The window still attached is told that it
+    // had all of the output, and the core exits only once it closed its connection (round 17
+    // of the PR #64 review, finding 197).
     let reported = shut_down(&mut second).await;
     assert!(
         reported.known && reported.programs.is_empty(),
         "{reported:?}"
     );
+    timeout(WAIT, async {
+        loop {
+            match first.next().await {
+                Some(Ok(Frame::Control(Control::Ended))) => return,
+                Some(Ok(_)) => {}
+                other => panic!("expected Ended, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the window attached was not told that the output ended");
+    drop(first);
     timeout(WAIT, core)
         .await
         .expect("the core did not stop")
@@ -610,4 +624,86 @@ async fn started_outside_the_console() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// A window attached when the core takes the end gets all of the last output, however slowly
+/// it reads, also when it is not the window that asked to end: the core tells it that it had
+/// all of the output (`Ended`) and exits only once it closed its connection (round 17 of the
+/// PR #64 review, finding 197: such a window got 73,728 of 1,048,589 bytes in the half second
+/// the core gave its connections).
+#[test]
+fn a_window_attached_at_the_end_gets_all_of_the_last_output_however_slowly_it_reads() {
+    within_two_minutes(a_slow_window_gets_the_last_output());
+}
+
+async fn a_slow_window_gets_the_last_output() {
+    let endpoint = Endpoint::for_test(&format!("e2e-slow-{}", std::process::id())).unwrap();
+    let core = {
+        let endpoint = endpoint.clone();
+        tokio::spawn(async move { serve(&endpoint, default_shell()).await })
+    };
+    // A window that reads at once, to see when the output is all there.
+    let mut fast = open(&endpoint).await;
+    let mut screen = attach(&mut fast).await;
+    // A window that reads nothing until well after the core took the end.
+    let mut slow = open(&endpoint).await;
+    slow.send(Frame::Control(Control::Attach {})).await.unwrap();
+    // About a megabyte of output, then a marker the typed line does not show.
+    fast.send(Frame::Input(
+        "1..16000 | % { 'x' * 60 }; 'timo-' + 'end-197'\r".into(),
+    ))
+    .await
+    .unwrap();
+    read_until(&mut fast, &mut screen, |text| text.contains("timo-end-197")).await;
+
+    let mut asking = open(&endpoint).await;
+    shut_down(&mut asking).await;
+    assert!(
+        finished(&mut asking).await,
+        "the output was read to its end"
+    );
+    // Four times the half second the core gave its connections before.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !core.is_finished(),
+        "the core waits for the windows attached"
+    );
+
+    let mut bytes = Vec::new();
+    timeout(WAIT, async {
+        loop {
+            match slow.next().await {
+                Some(Ok(Frame::Output(output))) => bytes.extend_from_slice(&output),
+                Some(Ok(Frame::Control(Control::Ended))) => return,
+                Some(Ok(_)) => {}
+                other => panic!("ended after {} bytes: {other:?}", bytes.len()),
+            }
+        }
+    })
+    .await
+    .expect("the slow window was not told that the output ended");
+    let marker = b"timo-end-197";
+    assert!(
+        bytes.windows(marker.len()).any(|piece| piece == marker),
+        "the last output is missing from {} bytes",
+        bytes.len()
+    );
+    assert!(bytes.len() > 900_000, "{} bytes", bytes.len());
+    timeout(WAIT, async {
+        while let Some(Ok(frame)) = fast.next().await {
+            if frame == Frame::Control(Control::Ended) {
+                return;
+            }
+        }
+        panic!("the fast window was not told that the output ended");
+    })
+    .await
+    .expect("no Ended for the fast window");
+    drop(slow);
+    drop(fast);
+    timeout(WAIT, core)
+        .await
+        .expect("the core did not stop once the windows closed")
+        .unwrap()
+        .unwrap();
 }

@@ -104,6 +104,7 @@ fn terminal_with(drained: Arc<Drained>) -> (Terminal, mpsc::Receiver<Vec<u8>>, P
         command: Arc::new(|| Command::new("timo-test-no-such-shell")),
         job: Arc::new(Job::new().unwrap()),
         list_pause: Duration::ZERO,
+        lists_made: std::sync::atomic::AtomicUsize::new(0),
     };
     (terminal, keys, seen)
 }
