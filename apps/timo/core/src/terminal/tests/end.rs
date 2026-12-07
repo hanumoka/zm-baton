@@ -442,15 +442,18 @@ async fn a_window_that_attaches_while_the_terminal_ends_is_told_why_and_gets_not
         .send(Frame::Control(Control::Attach {}))
         .await
         .unwrap();
-    let listed = next(&mut reopened).await;
+    // A list is answered from a thread of its own (round 16, finding 188), so the two answers
+    // may come in either order.
+    let answers = [next(&mut reopened).await, next(&mut reopened).await];
     assert!(
-        matches!(&listed, Frame::Control(Control::Programs(programs)) if !programs.known),
-        "{listed:?}"
+        answers.iter().any(
+            |frame| matches!(frame, Frame::Control(Control::Programs(programs)) if !programs.known)
+        ),
+        "{answers:?}"
     );
-    let again = next(&mut reopened).await;
     assert!(
-        matches!(&again, Frame::Control(Control::Error { message }) if message == ATTACH_WHILE_ENDING),
-        "{again:?}"
+        answers.iter().any(|frame| matches!(frame, Frame::Control(Control::Error { message }) if message == ATTACH_WHILE_ENDING)),
+        "{answers:?}"
     );
 
     late.send(b"late".to_vec()).unwrap();
@@ -502,11 +505,89 @@ fn once_the_end_is_taken_no_window_attaches_while_what_runs_is_listed() {
         assert!(inner.subscribers.is_empty(), "a window is attached");
     }
     let later = terminal.take_end();
-    let ending = terminal.list_end_with(taken, |_| Some(Vec::new()));
+    let ending = taken.list_with(|_| Some(Vec::new()));
     assert!(terminal.attach().is_none());
-    let later = terminal.list_end_with(later, |_| panic!("a later request lists nothing"));
+    let later = later.list_with(|_| panic!("a later request lists nothing"));
     assert!(ending.programs.known && later.programs.known);
     assert!(ending.finish());
     assert!(later.finish());
     assert!(keys.try_recv().is_err(), "a key reached the shell");
+}
+
+/// A `Shutdown` sent behind a list that takes a while is read when it comes, through the
+/// server: the end is taken at once, so no window attaches while the list runs, and the
+/// request is answered although the list is not (round 16 of the PR #64 review, findings 188
+/// and 190).
+#[tokio::test]
+async fn a_shutdown_behind_a_slow_list_takes_the_end_when_it_comes() {
+    use futures_util::{SinkExt, StreamExt};
+    use timo_ipc::{Control, Frame, FrameCodec, PROTOCOL_VERSION};
+    use tokio_util::codec::Framed;
+
+    let (mut terminal, _keys, _seen) = terminal();
+    terminal.list_pause = Duration::from_secs(2);
+    let terminal = Arc::new(terminal);
+    let (client, core) = tokio::io::duplex(64 * 1024);
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let server = tokio::spawn(crate::server::handle(
+        Box::new(core),
+        Arc::clone(&terminal),
+        Arc::clone(&stop),
+    ));
+    let mut conn = Framed::new(client, FrameCodec::new());
+    let hello = Control::Hello {
+        protocol: PROTOCOL_VERSION,
+        client: "test".into(),
+    };
+    conn.send(Frame::Control(hello)).await.unwrap();
+    conn.send(Frame::Control(Control::QueryPrograms))
+        .await
+        .unwrap();
+    conn.send(Frame::Control(Control::Shutdown)).await.unwrap();
+
+    let sent = std::time::Instant::now();
+    while lock(&terminal.shared).quit.is_none() {
+        assert!(
+            sent.elapsed() < Duration::from_secs(1),
+            "the end was not taken while the list ran"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        terminal.attach().is_none(),
+        "a window attached while the list ran"
+    );
+
+    let mut told = Vec::new();
+    while let Some(Ok(frame)) = conn.next().await {
+        if let Frame::Control(control) = frame {
+            told.push(control);
+        }
+    }
+    server.await.unwrap();
+    assert!(
+        told.iter()
+            .any(|control| matches!(control, Control::ShuttingDown(_))),
+        "{told:?}"
+    );
+    assert!(
+        told.iter()
+            .any(|control| matches!(control, Control::Finished { .. })),
+        "{told:?}"
+    );
+}
+
+/// What an end takes is listed, and ended, with the job of the terminal it was taken from
+/// (round 16 of the PR #64 review, finding 195).
+#[test]
+fn an_end_is_listed_with_the_job_of_its_own_terminal() {
+    let (own, _own_keys, _own_seen) = terminal();
+    let (other, _other_keys, _other_seen) = terminal();
+    let taken = own.take_end();
+    let ending = taken.list_with_job(|job, _| {
+        assert!(std::ptr::eq(job, &*own.job), "not its own job");
+        assert!(!std::ptr::eq(job, &*other.job), "another terminal's job");
+        Some(Vec::new())
+    });
+    assert!(ending.finish());
 }

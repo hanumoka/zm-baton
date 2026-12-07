@@ -27,12 +27,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use tauri::AppHandle;
 use tauri::async_runtime::block_on;
+use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use timo_core::procs::Liveness;
 use timo_ipc::{ConnectError, Earlier, ProgramInfo, Programs};
 
+use crate::commands::Session;
 use crate::core_client::{self, Core, Ending, OwnCore, ReachError};
 use crate::procs::{self, Left};
 use crate::window;
@@ -61,8 +62,12 @@ pub fn start(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         let no_start = core_client::STARTING.blocking_lock();
-        let end = run(&app);
+        // A flow that stops on the way (a dialog that could not be shown, say) goes back like
+        // one the person declined: the tray stays, and what it had not said yet is kept for
+        // the next request (round 16 of the PR #64 review, finding 192).
+        let end = guarded(|| run(&app));
         if !end {
+            app.state::<Session>().reopen();
             // Before a start waiting for the lock can see the flag.
             QUITTING.store(false, Ordering::SeqCst);
         }
@@ -71,6 +76,20 @@ pub fn start(app: &AppHandle) {
             app.exit(0);
         }
     });
+}
+
+/// What `run` returned, or false if it stopped on the way.
+fn guarded(run: impl FnOnce() -> bool) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or(false)
+}
+
+/// Closes the window and lets go of the terminal, and returns once the window's connection
+/// is closed: only then is the core asked to end. Destroying the window only queues it, so the
+/// connection could still be attached when the core ends, and get part of the last output
+/// (round 16 of the PR #64 review, finding 189).
+fn let_go(app: &AppHandle) {
+    window::close(app);
+    block_on(app.state::<Session>().let_go_to_end());
 }
 
 /// Returns whether the app should end.
@@ -101,7 +120,7 @@ fn run(app: &AppHandle) -> bool {
     // Read now: a core that does not end cannot say, and a process whose parent ends is
     // moved under another and would not be found under the core afterwards.
     let under = procs::under_core(&core_process);
-    window::close(app);
+    let_go(app);
     let (listed, output, last) = match block_on(core.shutdown(CORE_EXIT_WAIT, &core_process)) {
         Ending::Ended {
             listed,
@@ -213,7 +232,7 @@ fn not_read_text(output: Output) -> &'static str {
 /// The OS did not report the process behind the channel, or it is not `timo-core`: the
 /// core can be asked to end, and whether it did cannot be checked.
 fn unidentified(app: &AppHandle, mut core: Core, shown: &Shown) -> bool {
-    window::close(app);
+    let_go(app);
     let (listed, read) = block_on(core.ask_to_end_unchecked(CORE_EXIT_WAIT));
     let output = Output::from(read);
     // What the core listed is kept too (round 15 of the PR #64 review, finding 182).
@@ -260,8 +279,14 @@ fn stuck(app: &AppHandle, reason: &str, core: &OwnCore) -> bool {
         return false;
     }
     let under = core.process.as_ref().and_then(procs::under_core);
-    window::close(app);
-    force_end(app, core, &under, None, &Shown::default(), Output::NotSaid)
+    let_go(app);
+    // The person was asked without the list: it could not be read (round 16 of the PR #64
+    // review, finding 191).
+    let shown = Shown {
+        programs: Vec::new(),
+        unknown: true,
+    };
+    force_end(app, core, &under, None, &shown, Output::NotSaid)
 }
 
 /// Ends the core this window started, then names what still runs a moment later (see
@@ -301,8 +326,10 @@ fn force_end(
 /// programs to look at, and the lists they could not read and what they learned of the
 /// output. The next request in this window process checks the programs and says the rest,
 /// also when the core has gone by then (round 14 of the PR #64 review, finding 174; round 15,
-/// findings 182 and 183).
-#[derive(Debug, Default)]
+/// findings 182 and 183). It is let go of only once the person was told (`said`): a request
+/// that stops before that leaves it, and what it had itself, for the next (round 16, finding
+/// 192).
+#[derive(Debug, Default, Clone)]
 struct Kept {
     programs: Vec<ProgramInfo>,
     gaps: Gaps,
@@ -326,9 +353,14 @@ fn keep_for_later(programs: &[ProgramInfo], gaps: Gaps) {
     kept.gaps = kept.gaps.or(gaps);
 }
 
-/// What was kept, given once.
-fn take_kept() -> Kept {
-    kept().take().unwrap_or_default()
+/// What is kept now, still kept.
+fn peek_kept() -> Kept {
+    kept().clone().unwrap_or_default()
+}
+
+/// The person was told what was kept: it is let go of.
+fn said() {
+    kept().take();
 }
 
 /// The lead of the list of what still runs once this request ended the core.
@@ -339,17 +371,21 @@ const EARLIER: &str =
 
 /// Once the core ended: looks at `watch` and what earlier requests kept, and tells what still
 /// runs, which lists this request could not read (`now`) and which the earlier ones could not.
+/// What this request has is kept too until the person was told, so a request that stops on
+/// the way leaves it for the next (round 16 of the PR #64 review, finding 192).
 fn report_end(app: &AppHandle, mut watch: Vec<ProgramInfo>, now: &Gaps) {
-    let kept = take_kept();
-    for program in kept.programs {
+    let earlier = peek_kept();
+    keep_for_later(&watch, *now);
+    for program in earlier.programs {
         if !watch.contains(&program) {
             watch.push(program);
         }
     }
     let left = block_on(procs::still_running_after(&watch));
-    if let Some(text) = after_text(&left, now, &kept.gaps, ENDED) {
+    if let Some(text) = after_text(&left, now, &earlier.gaps, ENDED) {
         inform(app, &text);
     }
+    said();
 }
 
 /// What the person was shown when asked.
@@ -457,7 +493,7 @@ fn after_text(left: &Left, now: &Gaps, earlier: &Gaps, lead: &str) -> Option<Str
     let before = gap_lines(earlier);
     if !before.is_empty() {
         lines.push(format!(
-            "앞서 「완전히 종료」를 눌렀다가 되돌아갔을 때 확인하지 못한 것도 있습니다.\n{}",
+            "앞서 「완전히 종료」를 눌렀을 때 확인하지 못한 것도 있습니다.\n{}",
             before.join("\n")
         ));
     }
@@ -514,7 +550,7 @@ fn gap_lines(gaps: &Gaps) -> Vec<String> {
 /// kept for the next request.
 fn closing(app: &AppHandle, agreed: bool) -> bool {
     if agreed {
-        let kept = take_kept();
+        let kept = peek_kept();
         let left = if kept.programs.is_empty() {
             Left::default()
         } else {
@@ -523,6 +559,7 @@ fn closing(app: &AppHandle, agreed: bool) -> bool {
         if let Some(text) = after_text(&left, &Gaps::default(), &kept.gaps, EARLIER) {
             inform(app, &text);
         }
+        said();
     }
     agreed
 }

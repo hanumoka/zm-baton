@@ -13,7 +13,8 @@ export type CoreEvent =
   | { type: 'shell_started' }
   | { type: 'disconnected' }
   | { type: 'core_error'; message: string }
-  | { type: 'refused'; message: string };
+  | { type: 'refused'; message: string }
+  | { type: 'let_go'; message: string };
 
 export type Message = { kind: 'output'; bytes: Uint8Array } | { kind: 'event'; event: CoreEvent };
 
@@ -34,11 +35,26 @@ export function disconnectedText(refused: string | null): string {
 export const CANCEL = '\x18';
 
 /**
- * A message of the core, written in the terminal on a line of its own: a refusal too, which
- * began where the cursor was (round 15 of the PR #64 review, finding 184).
+ * SGR 0, before a notice: it is shown with the default attributes, also after a program hid
+ * its text (SGR 8) or left colours that make it unreadable (round 16 of the PR #64 review,
+ * finding 194). xterm.js 6.0.0 cannot keep the program's attributes across it (it does not
+ * read XTPUSHSGR and XTPOPSGR; measured), so what the program writes after a notice has the
+ * default attributes until it sets its own. A notice comes in the middle of a program's
+ * output only for a problem of the core.
  */
+export const PLAIN = '\x1b[0m';
+
+/**
+ * A notice of Timo's own, written in the terminal on a line of its own wherever the cursor
+ * was (round 15 of the PR #64 review, finding 184), and readable whatever the program left.
+ */
+export function notice(text: string): string {
+  return `${CANCEL}\r\n${PLAIN}[${text}]\r\n`;
+}
+
+/** A message of the core, a refusal too, as a notice. */
 export function coreNotice(message: string): string {
-  return `${CANCEL}\r\n[티모 코어: ${message}]\r\n`;
+  return notice(`티모 코어: ${message}`);
 }
 
 const OUTPUT = 0;

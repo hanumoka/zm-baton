@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::stream::FuturesOrdered;
 use futures_util::{SinkExt, StreamExt};
 use timo_ipc::{
     ATTACH_WHILE_ENDING, BoxConn, Control, Frame, FrameCodec, PROTOCOL_VERSION, Programs,
@@ -49,8 +50,15 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
         return;
     }
     let mut events: Option<UnboundedReceiver<Event>> = None;
+    let mut lists: FuturesOrdered<tokio::task::JoinHandle<Programs>> = FuturesOrdered::new();
     loop {
         tokio::select! {
+            Some(programs) = lists.next(), if !lists.is_empty() => {
+                let programs = programs.unwrap_or(Programs { known: false, programs: Vec::new() });
+                if send(&mut conn, Control::Programs(programs)).await.is_err() {
+                    return;
+                }
+            }
             frame = conn.next() => {
                 let frame = match frame {
                     Some(Ok(frame)) => frame,
@@ -92,19 +100,22 @@ pub async fn handle(conn: BoxConn, terminal: Arc<Terminal>, stop: Arc<Notify>) {
                             send(&mut conn, Control::Error { message: format!("cannot start the shell: {e}") }).await
                         }
                     },
+                    // Listed on a thread of its own while the next requests are read, and
+                    // answered in turn below: a `Shutdown` sent behind a slow list is read, and
+                    // its end taken, when it comes, and a list that cannot be sent any more
+                    // does not drop it (round 16 of the PR #64 review, findings 188 and 190).
                     Frame::Control(Control::QueryPrograms) => {
                         let query = Arc::clone(&terminal);
-                        let programs = tokio::task::spawn_blocking(move || query.running_programs())
-                            .await
-                            .unwrap_or(Programs { known: false, programs: Vec::new() });
-                        send(&mut conn, Control::Programs(programs)).await
+                        lists.push_back(tokio::task::spawn_blocking(move || query.running_programs()));
+                        Ok(())
                     }
                     Frame::Control(Control::Shutdown) => {
                         // Taken as the request is read, under the terminal's lock: no window
                         // attaches after it, also while what runs is listed (round 15 of the
-                        // PR #64 review, finding 177).
+                        // PR #64 review, finding 177). Lists not answered yet are not: the
+                        // end tells what ran.
                         let taken = terminal.take_end();
-                        shutdown(&mut conn, &terminal, taken).await;
+                        shutdown(&mut conn, taken).await;
                         stop.notify_one();
                         return;
                     }
@@ -198,9 +209,8 @@ async fn handshake(conn: &mut Conn) -> std::io::Result<()> {
 /// client by then, so this is where it learns that (round 11 of the PR #64 review, finding
 /// 138). The core stops afterwards even if taking the terminal failed: no shell can start in
 /// it any more.
-async fn shutdown(conn: &mut Conn, terminal: &Arc<Terminal>, taken: TakenEnd) {
-    let list = Arc::clone(terminal);
-    let ending = tokio::task::spawn_blocking(move || list.list_end(taken)).await;
+async fn shutdown(conn: &mut Conn, taken: TakenEnd) {
+    let ending = tokio::task::spawn_blocking(move || taken.list()).await;
     let programs = match &ending {
         Ok(ending) => ending.programs.clone(),
         Err(_) => Programs {

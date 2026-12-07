@@ -12,7 +12,7 @@ import {
   inputAction,
   textBytes,
 } from './input';
-import { CANCEL, type CoreEvent, coreNotice, disconnectedText, readMessage } from './messages';
+import { type CoreEvent, coreNotice, disconnectedText, notice, readMessage } from './messages';
 import { endRecord, resizeAt, startRecord } from './replay';
 
 interface Hooks {
@@ -204,7 +204,7 @@ export class TerminalView {
         // wraps the notice the same way for every window.
         this.shell = 'ended';
         const code = event.code === null ? '' : ` (종료 코드 ${event.code})`;
-        this.term.write(`${CANCEL}\r\n[셸이 끝났습니다${code}. Enter를 누르면 새 셸을 엽니다.]\r\n`);
+        this.term.write(notice(`셸이 끝났습니다${code}. Enter를 누르면 새 셸을 엽니다.`));
         break;
       }
       case 'disconnected':
@@ -223,6 +223,12 @@ export class TerminalView {
         this.refused = event.message;
         this.term.write(coreNotice(event.message));
         break;
+      case 'let_go':
+        // The window let go of the terminal to end it; the connection closes next (round 16
+        // of the PR #64 review, finding 189).
+        this.refused = event.message;
+        this.term.write(notice(`티모: ${event.message}`));
+        break;
       case 'core_error':
         if (this.shell === 'starting') {
           this.restartFailed(event.message);
@@ -236,6 +242,6 @@ export class TerminalView {
   /** A new shell could not be started: Enter tries again. */
   private restartFailed(message: string): void {
     this.shell = 'ended';
-    this.term.write(`${CANCEL}\r\n[새 셸을 열지 못했습니다: ${message}. Enter를 누르면 다시 시도합니다.]\r\n`);
+    this.term.write(notice(`새 셸을 열지 못했습니다: ${message}. Enter를 누르면 다시 시도합니다.`));
   }
 }

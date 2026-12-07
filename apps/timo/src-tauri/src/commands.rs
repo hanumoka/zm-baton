@@ -37,11 +37,16 @@ struct Attachment {
     /// Bumped by every attach and every stop.
     generation: u64,
     link: Option<Link>,
+    /// 「완전히 종료」 let go of the terminal to end it (`Session::let_go_to_end`): no attach
+    /// until it goes back (`Session::reopen`).
+    let_go: bool,
 }
 
 struct Link {
     outgoing: UnboundedSender<Frame>,
     task: JoinHandle<()>,
+    /// The page's channel, to tell it why it no longer gets the terminal.
+    page: Channel<Response>,
 }
 
 impl Session {
@@ -60,6 +65,36 @@ impl Session {
             link.task.abort();
         }
         state.generation
+    }
+
+    /// For 「완전히 종료」, before it asks the core to end: drops the connection and returns once
+    /// it is closed, and lets no attach in until `reopen`. Destroying the window only queues
+    /// it, and may fail: the connection would stay attached until the window is gone, and
+    /// get only part of the last output (round 16 of the PR #64 review, finding 189). A page
+    /// still open is told why it gets no more.
+    pub async fn let_go_to_end(&self) {
+        let link = {
+            let mut state = self.state();
+            state.generation += 1;
+            state.let_go = true;
+            state.link.take()
+        };
+        let Some(link) = link else {
+            return;
+        };
+        link.task.abort();
+        // Returns once the task's future, and the connection it holds, were dropped.
+        let _ = link.task.await;
+        let _ = link.page.send(event(&TermEvent::LetGo {
+            message: LET_GO.into(),
+        }));
+        let _ = link.page.send(event(&TermEvent::Disconnected));
+    }
+
+    /// 「완전히 종료」 went back without ending the core: the window may attach again. Not to
+    /// a core it asked to end (`core_client::Core::was_asked_to_end`).
+    pub fn reopen(&self) {
+        self.state().let_go = false;
     }
 
     fn send(&self, frame: Frame) -> Result<(), String> {
@@ -103,7 +138,16 @@ pub enum TermEvent {
     Refused {
         message: String,
     },
+    /// The window let go of the terminal to end it, and the connection closes next: why, in
+    /// Korean, kept for the warning like a refusal (round 16, finding 189).
+    LetGo {
+        message: String,
+    },
 }
+
+/// Why a window still open after 「완전히 종료」 let go of the terminal gets no more of it.
+const LET_GO: &str = "「완전히 종료」가 이 터미널을 끝내려고 이 창을 터미널에서 뗐습니다. \
+     그 뒤에 나온 출력은 이 창에 보이지 않습니다.";
 
 /// What pressing 「완전히 종료」 again does: a request that went back keeps what it could not
 /// check for the next one (`quit::keep_for_later`, round 14 of the PR #64 review, finding 174;
@@ -162,6 +206,9 @@ pub async fn attach(
     session: State<'_, Session>,
     on_message: Channel<Response>,
 ) -> Result<(), String> {
+    if session.state().let_go {
+        return Err(LET_GO.into());
+    }
     let generation = session.stop();
     let mut core = core_client::connect_or_start().await?;
     if core.was_asked_to_end() {
@@ -171,13 +218,18 @@ pub async fn attach(
         .await
         .map_err(|e| format!("티모 코어에 붙지 못했습니다. ({e})"))?;
 
-    // Checked and stored under one lock, so a stop cannot come between.
+    // Checked and stored under one lock, so a stop or a let go cannot come between: one
+    // that came meanwhile changed the number.
     let mut state = session.state();
+    if state.let_go {
+        return Err(LET_GO.into());
+    }
     if state.generation != generation {
         return Err("창이 닫히거나 다시 붙어, 이 연결은 쓰지 않았습니다.".into());
     }
     let (outgoing, mut queue) = unbounded_channel::<Frame>();
     let mut conn = core.conn;
+    let page = on_message.clone();
     let task = tauri::async_runtime::spawn(async move {
         loop {
             tokio::select! {
@@ -210,7 +262,11 @@ pub async fn attach(
             }
         }
     });
-    state.link = Some(Link { outgoing, task });
+    state.link = Some(Link {
+        outgoing,
+        task,
+        page,
+    });
     Ok(())
 }
 
@@ -231,7 +287,72 @@ pub fn restart_shell(session: State<'_, Session>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use futures_util::FutureExt;
+    use tauri::ipc::InvokeResponseBody;
+    use tokio::io::AsyncReadExt;
+
     use super::*;
+
+    /// 「완전히 종료」 lets go of the terminal before it asks the core to end: once
+    /// `let_go_to_end` returns, the connection is closed, also while the window is still open
+    /// (its destruction is only queued, or failed); the page is told why and then that the
+    /// connection closed; and no attach gets in until the flow goes back (round 16 of the
+    /// PR #64 review, finding 189).
+    #[tokio::test]
+    async fn the_connection_is_closed_before_the_core_is_asked_to_end() {
+        let session = Session::default();
+        let (held, mut core_side) = tokio::io::duplex(64);
+        let (outgoing, _queue) = unbounded_channel::<Frame>();
+        let task = tauri::async_runtime::spawn(async move {
+            let _held = held;
+            std::future::pending::<()>().await;
+        });
+        let told = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&told);
+        let page = Channel::<Response>::new(move |body| {
+            if let InvokeResponseBody::Raw(bytes) = body {
+                let text = String::from_utf8_lossy(&bytes[1..]).into_owned();
+                seen.lock().unwrap().push(text);
+            }
+            Ok(())
+        });
+        let before = {
+            let mut state = session.state();
+            state.link = Some(Link {
+                outgoing,
+                task,
+                page,
+            });
+            state.generation
+        };
+
+        session.let_go_to_end().await;
+        let mut byte = [0u8; 1];
+        let read = core_side.read(&mut byte).now_or_never();
+        assert!(
+            matches!(read, Some(Ok(0))),
+            "the connection was open: {read:?}"
+        );
+        let told = told.lock().unwrap().clone();
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(
+            told[0].starts_with(r#"{"type":"let_go","message":"#),
+            "{told:?}"
+        );
+        assert!(told[0].contains("뗐습니다"), "{told:?}");
+        assert_eq!(told[1], r#"{"type":"disconnected"}"#);
+        {
+            let state = session.state();
+            assert!(state.let_go && state.link.is_none());
+            assert!(state.generation > before, "an attach on its way is dropped");
+        }
+        assert!(!LET_GO.contains("  "));
+
+        session.reopen();
+        assert!(!session.state().let_go);
+    }
 
     #[test]
     fn events_are_json_after_their_kind_byte() {

@@ -1,6 +1,7 @@
+import { Terminal } from '@xterm/xterm';
 import { describe, expect, it } from 'vitest';
 
-import { CANCEL, coreNotice, disconnectedText, readMessage } from './messages';
+import { CANCEL, coreNotice, disconnectedText, notice, PLAIN, readMessage } from './messages';
 
 const encoder = new TextEncoder();
 
@@ -27,8 +28,28 @@ describe('disconnectedText', () => {
   });
 });
 
-describe('coreNotice', () => {
+function write(term: Terminal, data: string): Promise<void> {
+  return new Promise((done) => term.write(data, () => done()));
+}
+
+describe('notice', () => {
   it('starts and ends a line of its own, wherever the cursor was', () => {
-    expect(coreNotice('끝내는 중')).toBe(`${CANCEL}\r\n[티모 코어: 끝내는 중]\r\n`);
+    expect(coreNotice('끝내는 중')).toBe(`${CANCEL}\r\n${PLAIN}[티모 코어: 끝내는 중]\r\n`);
+  });
+
+  it('is readable whatever attributes the program left (round 16, finding 194)', async () => {
+    const term = new Terminal({ cols: 40, rows: 6, allowProposedApi: true });
+    // Hidden text, blue on blue, from column 0 to 7, then an unfinished title.
+    await write(term, '\x1b[8;34;44mhidden!\x1b]0;unfinished');
+    await write(term, notice('알림'));
+    const buffer = term.buffer.active;
+    const line = buffer.getLine(1)!;
+    expect(line.translateToString(true)).toBe('[알림]');
+    for (let x = 0; x < 6; x++) {
+      const cell = line.getCell(x)!;
+      expect(cell.isInvisible()).toBe(0);
+      expect(cell.isFgDefault() && cell.isBgDefault()).toBe(true);
+    }
+    expect([buffer.cursorX, buffer.cursorY]).toEqual([0, 2]);
   });
 });

@@ -103,6 +103,7 @@ fn terminal_with(drained: Arc<Drained>) -> (Terminal, mpsc::Receiver<Vec<u8>>, P
         shared: Arc::new(Mutex::new(inner)),
         command: Arc::new(|| Command::new("timo-test-no-such-shell")),
         job: Arc::new(Job::new().unwrap()),
+        list_pause: Duration::ZERO,
     };
     (terminal, keys, seen)
 }

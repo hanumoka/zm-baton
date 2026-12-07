@@ -43,7 +43,13 @@ use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 /// one, which then gets the last output only for the half second the core gives its
 /// connections at its end, so a window of this build must not use it (round 14, finding 166).
 /// A version 5 window, which shows that answer in English, is refused too.
-pub const PROTOCOL_VERSION: u32 = 6;
+///
+/// 7: the core reads the next request while it lists what runs, so a `Shutdown` sent behind a
+/// slow `QueryPrograms` takes the end when it comes, and the window process remembers a core
+/// it asked to end and does not attach to it again, also before that core read the request
+/// (round 15, finding 177). A version 6 window does not remember it: it could attach again to
+/// a core that had not read its request yet and lose the last output (round 16, finding 188).
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// The message of the `Error` a core answers `Attach` with once it accepted a request to end
 /// its terminal. A window attached then would get the last output only for the half second the

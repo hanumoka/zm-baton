@@ -279,7 +279,7 @@ fn what_requests_that_went_back_could_not_check_is_kept_for_the_next() {
             ..Gaps::default()
         },
     );
-    let kept = take_kept();
+    let kept = peek_kept();
     assert_eq!(kept.programs, vec![p(7), p(8), p(9)]);
     assert_eq!(
         kept.gaps,
@@ -290,7 +290,10 @@ fn what_requests_that_went_back_could_not_check_is_kept_for_the_next() {
             output: Output::NotSaid,
         }
     );
-    let again = take_kept();
+    // Kept until the person was told (round 16, finding 192), then given once.
+    assert_eq!(peek_kept().programs, kept.programs, "kept until said");
+    said();
+    let again = peek_kept();
     assert!(
         again.programs.is_empty() && again.gaps == Gaps::default(),
         "given once"
@@ -315,9 +318,7 @@ fn what_an_earlier_request_could_not_check_is_said_apart() {
     };
     let text = after_text(&Left::default(), &Gaps::default(), &earlier, EARLIER).unwrap();
     assert!(
-        text.starts_with(
-            "앞서 「완전히 종료」를 눌렀다가 되돌아갔을 때 확인하지 못한 것도 있습니다.\n"
-        ),
+        text.starts_with("앞서 「완전히 종료」를 눌렀을 때 확인하지 못한 것도 있습니다.\n"),
         "{text}"
     );
     assert!(text.contains("목록을 코어에게서 받지 못했습니다"), "{text}");
@@ -339,4 +340,14 @@ fn what_an_earlier_request_could_not_check_is_said_apart() {
         ),
         None
     );
+}
+
+/// A flow that stops on the way goes back like one the person declined: the app does not
+/// end, and what was kept is still kept for the next request (round 16 of the PR #64 review,
+/// finding 192).
+#[test]
+fn a_flow_that_stops_on_the_way_goes_back() {
+    assert!(guarded(|| true));
+    assert!(!guarded(|| false));
+    assert!(!guarded(|| panic!("a dialog could not be shown")));
 }
